@@ -1,0 +1,37 @@
+[Unit]
+Description=BeamSpeak server %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# Sets BEAMSPEAK_ARGS. Files to keep belong in /var/lib/beamspeak/%i.
+EnvironmentFile=/etc/beamspeak/%i.env
+# Owners change the copy.
+ExecStartPre=/bin/sh -c 'test -e /var/lib/beamspeak/%i/tower.json || test ! -e /etc/beamspeak/%i.tower.json || cp /etc/beamspeak/%i.tower.json /var/lib/beamspeak/%i/tower.json'
+ExecStart=/usr/bin/beamspeak-server $BEAMSPEAK_ARGS
+Restart=always
+RestartSec=2
+# A user of its own, who cannot see the files of other servers here.
+# The default name would be the same for all.
+DynamicUser=yes
+User=beamspeak-%i
+StateDirectory=beamspeak/%i
+StateDirectoryMode=0700
+# So that a crowd on one leaves room for the others.
+MemoryMax=500M
+LimitNOFILE=65536
+# Cloud metadata, which includes the machine's keys.
+IPAddressDeny=169.254.0.0/16
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

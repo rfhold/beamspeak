@@ -1,0 +1,216 @@
+// Accounts with passkeys, in Firefox with a pretend security key: signing in
+// from the web client and from a native one, invites, and signing out. Run
+// through scripts/test-browser.sh.
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { launch, sleep, until } from "./firefox.mjs";
+
+const [PRIVATE, PRIVATE_WEB, PUBLIC, PUBLIC_WEB, ACCOUNTS] = [18820, 18821, 18822, 18823, 18824];
+const accounts = `http://localhost:${ACCOUNTS}`;
+const url = (port) => `ws://127.0.0.1:${port}`;
+const web = (port) => `http://127.0.0.1:${port}/`;
+const folder = mkdtempSync(join(tmpdir(), "beamspeak-accounts-"));
+const children = [];
+const step = (name) => console.log(`ok - ${name}`);
+
+function run(program, args, env = {}) {
+  const options = { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, ...env } };
+  const child = spawn(program, args, options);
+  children.push(child);
+  const running = { log: "" };
+  child.stdout.on("data", (chunk) => (running.log += chunk));
+  return running;
+}
+const manage = (...args) =>
+  execFileSync("target/debug/beamspeak-accounts", ["--data", folder, ...args], { encoding: "utf8" });
+
+const ready = (page) =>
+  until("form", () => page.eval(`document.activeElement?.id === "server"`));
+// These also wait for the page on which it will be true.
+const holds = (what, page, expression) =>
+  until(what, () => page.eval(expression).catch(() => false));
+const status = (page, wanted) =>
+  holds(`"${wanted}"`, page, `document.getElementById("status")?.textContent === ${JSON.stringify(wanted)}`);
+const connect = async (page, address) => {
+  await ready(page);
+  await page.selectAll();
+  await page.keys(address, "Enter");
+};
+const shows = (page, id) =>
+  holds(id, page, `!(document.getElementById(${JSON.stringify(id)})?.hidden ?? true)`);
+const press = (page, id) => page.eval(`void document.getElementById(${JSON.stringify(id)}).click()`);
+const trouble = (page, text) =>
+  holds(text, page, `document.body.textContent.includes(${JSON.stringify(text)})`);
+
+let firefox;
+try {
+  const issuer = manage("public-key").trim();
+  const service = run("target/debug/beamspeak-accounts", [
+    "--data", folder, "serve", `127.0.0.1:${ACCOUNTS}`, "--url", accounts, "--domain", "localhost",
+    "--server", url(PRIVATE), "--server", url(PUBLIC),
+  ]);
+  const serve = (port, webPort, ...options) =>
+    run("target/debug/beamspeak-server", [
+      `127.0.0.1:${port}`, "--web-dir", "target/web", "--web-addr", `127.0.0.1:${webPort}`,
+      "--trust-issuer", issuer, "--accounts", accounts, ...options,
+    ]);
+  const hidden = serve(PRIVATE, PRIVATE_WEB, "--members", join(folder, "members"));
+  const open = serve(PUBLIC, PUBLIC_WEB);
+  await until("servers", () =>
+    service.log && [hidden, open].every((it) => it.log.includes("web client")));
+  const claim = hidden.log.match(/become the owner: (\S+)/)[1];
+
+  firefox = await launch(18825, {}, { passkeys: true });
+  const page = await firefox.page(web(PRIVATE_WEB));
+  await connect(page, claim);
+  await shows(page, "start");
+  await page.eval(`void (document.getElementById("name").value = "Ann")`);
+  await press(page, "create");
+  await status(page, "Connected");
+  assert.equal(await page.eval("location.hash"), "", "the code leaves the address bar");
+  await shows(page, "inviting");
+  step("a new account becomes the owner, with the link that the server printed");
+
+  await page.reload();
+  await connect(page, url(PRIVATE));
+  await status(page, "Connected");
+  await page.reload();
+  await connect(page, url(PUBLIC));
+  await status(page, "Connected");
+  step("the account works on both servers, without signing in again");
+
+  await page.eval("localStorage.clear()");
+  await page.reload();
+  await connect(page, url(PRIVATE));
+  await shows(page, "start");
+  await press(page, "login");
+  await status(page, "Connected");
+  await shows(page, "inviting");
+  step("another device needs the passkey, but no invite");
+
+  // Stands in for the user's browser, by writing down what it should open.
+  const opened = join(folder, "opened");
+  const fake = join(folder, "xdg-open");
+  writeFileSync(fake, `#!/bin/sh\nprintf %s "$1" >"${opened}.new" && mv "${opened}.new" "${opened}"\n`);
+  chmodSync(fake, 0o755);
+  const native = run(
+    "target/debug/examples/probe",
+    [url(PUBLIC), "--seconds", "300", "--sign-in"],
+    { PATH: `${folder}:${process.env.PATH}` },
+  );
+  await until("native client to open a browser", () => existsSync(opened));
+  const browser = await firefox.page(readFileSync(opened, "utf8"));
+  await shows(browser, "start");
+  assert.match(await browser.text("purpose"), /Desktop/);
+  await press(browser, "login");
+  await until("native client", () => native.log.includes("status connected"));
+  await trouble(browser, "go back to BeamSpeak");
+  step("a native client signs in through the browser");
+
+  const lure = `${accounts}/#key=${"ab".repeat(32)}&return=${encodeURIComponent("https://evil.example/?code=")}`;
+  await browser.navigate("about:blank");
+  await browser.navigate(lure);
+  await shows(browser, "start");
+  await press(browser, "login");
+  await trouble(browser, "BeamSpeak did not ask for this");
+  step("codes go only to BeamSpeak");
+
+  await browser.navigate("about:blank");
+  await browser.navigate(accounts);
+  await shows(browser, "start");
+  await press(browser, "login");
+  await shows(browser, "account");
+  assert.equal(await browser.text("who"), "Ann");
+  assert.equal(await browser.count("#devices li"), 3);
+  await browser.eval(`void (window.confirm = () => true)`);
+  await browser.eval(`void [...document.querySelectorAll("#devices li button")].forEach((it, i) => i === 1 && it.click())`);
+  await until("one less", async () => (await browser.count("#devices li")) === 2);
+  await page.reload();
+  await connect(page, url(PRIVATE));
+  await shows(page, "start");
+  step("a device can be signed out");
+
+  await browser.activate();
+  await press(browser, "add-device");
+  await until("QR code", async () => (await browser.count("#picture svg path")) > 0);
+  const addition = await browser.eval(`document.getElementById("link").value`);
+  await firefox.newKey();
+  await browser.navigate("about:blank");
+  await browser.navigate(addition);
+  await shows(browser, "start");
+  await press(browser, "create");
+  await shows(browser, "account");
+  assert.equal(await browser.text("who"), "Ann");
+  assert.equal(await browser.count("#passkeys li"), 2);
+  assert.equal(await browser.count("#servers a"), 0, "none has https here");
+  step("a link lets another device make a passkey for the account");
+
+  const recovery = manage("recover", "Ann", "--url", accounts).match(/http\S+/)[0];
+  await browser.navigate("about:blank");
+  await browser.navigate(recovery);
+  await shows(browser, "start");
+  await press(browser, "create");
+  await trouble(browser, "already has a passkey");
+  await firefox.newKey();
+  await press(browser, "create");
+  await shows(browser, "account");
+  assert.equal(await browser.count("#passkeys li"), 3);
+  step("a recovery link gives the account another passkey");
+
+  await page.activate();
+  await shows(page, "start");
+  await press(page, "login");
+  await status(page, "Connected");
+  await shows(page, "inviting");
+  await press(page, "invite");
+  const invite = await until("invite", () => page.eval(`document.getElementById("link").value`));
+  await page.eval("localStorage.clear()");
+  await page.navigate(`${web(PRIVATE_WEB)}tower.html?server=${encodeURIComponent(url(PRIVATE))}`);
+  await shows(page, "start");
+  await press(page, "login");
+  await until("the tower", () => page.eval("location.pathname").then((it) => it === "/tower.html"));
+  await holds("code to be used", page, `sessionStorage.getItem("beamspeak.sign-in") === null`);
+  await sleep(3000);
+  await page.navigate(web(PRIVATE_WEB));
+  await connect(page, url(PRIVATE));
+  await status(page, "Connected");
+  step("the 3D client leads to signing in, and back");
+
+  // The port sets apart what the two pages store.
+  const guest = await firefox.page(web(PUBLIC_WEB));
+  await guest.eval("localStorage.clear()");
+  await guest.reload();
+  await connect(guest, invite);
+  await shows(guest, "start");
+  await guest.eval(`void (document.getElementById("name").value = "Bob")`);
+  await press(guest, "create");
+  await status(guest, "Connected");
+  assert.equal(await guest.eval(`document.getElementById("inviting").hidden`), true);
+  step("an invited person makes an account and is let in");
+
+  await page.activate();
+  await page.eval(`void (window.confirm = () => true)`);
+  await until("someone to remove", async () => (await page.count("#people li button")) === 1);
+  await page.eval(`void document.querySelector("#people li button").click()`);
+  await trouble(guest, "turned you away");
+  await until("empty", async () => (await page.count("#people li")) === 1);
+  step("the owner removes them again");
+
+  manage("block", "Bob");
+  await guest.reload();
+  await connect(guest, url(PUBLIC));
+  await trouble(guest, "blocked");
+  step("a blocked account gets no passes");
+  console.log("PASS");
+} catch (error) {
+  console.error(error);
+  process.exitCode = 1;
+} finally {
+  await firefox?.close();
+  for (const child of children) child.kill();
+  rmSync(folder, { recursive: true, force: true });
+}
+process.exit();

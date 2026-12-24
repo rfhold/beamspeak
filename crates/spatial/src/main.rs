@@ -15,6 +15,7 @@ mod world;
 
 #[cfg(target_arch = "wasm32")]
 use beamspeak_browser::Engine;
+use beamspeak_core::Status;
 #[cfg(not(target_arch = "wasm32"))]
 use beamspeak_native::Engine;
 use bevy::prelude::*;
@@ -30,7 +31,9 @@ fn main() {
 }
 
 /// Everything but the window.
-fn add_client(app: &mut App, engine: Engine) {
+fn add_client(app: &mut App, engine: Engine, sign_in: bool) {
+    app.insert_resource(SignIn(sign_in));
+    app.add_systems(Update, sign_in_first);
     app.insert_non_send(world::Client(engine)).add_plugins((
         look::plugin,
         world::plugin,
@@ -41,4 +44,20 @@ fn add_client(app: &mut App, engine: Engine) {
         hud::plugin,
         arrange::plugin,
     ));
+}
+
+/// Whether connecting includes signing in, because the user just asked for it.
+#[derive(Resource)]
+struct SignIn(bool);
+
+fn sign_in_first(client: NonSend<world::Client>, mut wanted: ResMut<SignIn>) {
+    if !wanted.0 {
+        return;
+    }
+    let status = client.0.state.borrow().status.clone();
+    if let Status::Online | Status::SignIn(_) = status {
+        wanted.0 = false;
+        // Does nothing while online.
+        client.0.sign_in();
+    }
 }

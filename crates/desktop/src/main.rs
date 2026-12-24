@@ -3,7 +3,7 @@
 mod mic_check;
 
 use anyhow::Result;
-use beamspeak_core::{Identity, hex};
+use beamspeak_core::{Identity, Status, hex};
 use beamspeak_desktop::{Command, Icons, Start, Update};
 use beamspeak_native::Engine;
 use beamspeak_native::cli::{ClientArgs, DEFAULT_SERVER};
@@ -47,6 +47,7 @@ fn main() -> Result<()> {
         connect: args.client.url.is_some(),
         direct_voice: args.client.direct_voice,
         through: args.client.through.clone(),
+        alias: args.client.load_alias(),
         server: args.client.url.as_deref().unwrap_or(DEFAULT_SERVER).into(),
         channels: args.channels,
     };
@@ -58,6 +59,7 @@ fn main() -> Result<()> {
             args: args.client,
             identity,
             engine: None,
+            sign_in: false,
             updates,
         };
         cx.spawn(async |_| client.run(commands).await).detach();
@@ -72,6 +74,8 @@ struct Client {
     args: ClientArgs,
     identity: Identity,
     engine: Option<Engine>,
+    /// Whether connecting includes signing in, because the user just asked for it.
+    sign_in: bool,
     updates: UnboundedSender<Update>,
 }
 
@@ -83,7 +87,10 @@ impl Client {
                     Some(command) => self.obey(command),
                     None => return,
                 },
-                update = news(&mut self.engine) => self.report(update),
+                update = news(&mut self.engine) => {
+                    self.sign_in(&update);
+                    self.report(update);
+                }
             }
         }
     }
@@ -93,11 +100,16 @@ impl Client {
             Command::Connect {
                 server,
                 channel,
+                alias,
                 through,
                 direct_voice,
             } => {
+                if let Err(err) = self.args.save_alias(&alias) {
+                    eprintln!("cannot remember the alias: {err:#}");
+                }
                 let args = ClientArgs {
                     url: Some(server),
+                    alias: Some(alias),
                     through,
                     direct_voice,
                     ..self.args.clone()
@@ -109,6 +121,16 @@ impl Client {
             Command::Say(text) => self.update(move |session| session.say(&text)),
             Command::SetVoice(on) => self.update(move |session| session.set_voice(on)),
             Command::SetMuted(on) => self.update(move |session| session.set_muted(on)),
+            Command::SignIn => {
+                if let Some(engine) = &self.engine {
+                    engine.sign_in();
+                }
+            }
+            Command::RemoveMember(user) => {
+                self.update(move |session| session.remove_member(user));
+            }
+            Command::Invite => self.update(|session| session.create_invite()),
+            Command::DismissInvite => self.update(|session| session.dismiss_invite()),
             Command::SetCaptions(on) => {
                 // Also after connecting again.
                 self.args.captions = on;
@@ -117,13 +139,26 @@ impl Client {
         }
     }
 
+    /// Opens the browser if that is what connecting takes.
+    fn sign_in(&mut self, update: &Update) {
+        let (Update::State(state), Some(engine)) = (update, &self.engine) else {
+            return;
+        };
+        match state.status {
+            Status::Online => self.sign_in = false,
+            Status::SignIn(_) if std::mem::take(&mut self.sign_in) => engine.sign_in(),
+            _ => {}
+        }
+    }
+
     fn connect(&mut self, args: ClientArgs, channel: String) {
+        self.sign_in = true;
         // Lets go of the sound devices before they are opened again.
         self.engine = None;
         match Engine::start(args.config(self.identity.clone(), None)) {
             Ok(engine) => {
                 engine.update(move |session| session.join(&channel));
-                self.report(Update::State(engine.state.borrow().clone()));
+                self.report(Update::State(Box::new(engine.state.borrow().clone())));
                 self.engine = Some(engine);
             }
             Err(err) => self.report(Update::Problem(format!("{err:#}"))),
@@ -149,7 +184,7 @@ async fn news(engine: &mut Option<Engine>) -> Update {
     tokio::select! {
         Some(chat) = engine.chat.recv() => Update::Chat(chat),
         Ok(()) = engine.state.changed() => {
-            Update::State(engine.state.borrow_and_update().clone())
+            Update::State(Box::new(engine.state.borrow_and_update().clone()))
         }
         else => std::future::pending().await,
     }

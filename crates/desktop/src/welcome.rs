@@ -33,7 +33,9 @@ impl BeamSpeak {
                     .text_color(theme.muted_foreground)
                     .child("Talk and write with everyone on a server."),
             )
-            .child(div().text_sm().child("Server address"))
+            .child(div().text_sm().child("Your name (optional)"))
+            .child(Input::new(&self.alias).aria_label("Your name"))
+            .child(div().text_sm().child("Server address or invite link"))
             .child(Input::new(&self.server).aria_label("Server address"))
             .child(div().text_sm().child("Through (optional)"))
             .child(Input::new(&self.through).aria_label("Through"))

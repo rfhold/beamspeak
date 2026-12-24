@@ -6,7 +6,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use beamspeak_core::Identity;
+use beamspeak_core::{Identity, clean_alias};
 use beamspeak_voice::proximity::Hearing;
 use beamspeak_voice::vad::VoiceGate;
 
@@ -17,7 +17,7 @@ pub const DEFAULT_SERVER: &str = "ws://127.0.0.1:8080";
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct ClientArgs {
-    /// Server to connect to, `ws://` or `wss://`.
+    /// Server to connect to, `ws://` or `wss://`, or an invite link.
     /// [default: ws://127.0.0.1:8080]
     pub url: Option<String>,
 
@@ -30,6 +30,10 @@ pub struct ClientArgs {
     /// is you. [default: beamspeak/identity.key in your config directory]
     #[arg(long)]
     pub identity: Option<PathBuf>,
+
+    /// What others should call you. Remembered for the next time.
+    #[arg(long)]
+    pub alias: Option<String>,
 
     /// How loud you must be to transmit, in decibels below full scale.
     #[arg(long, default_value_t = VoiceGate::DEFAULT_DB, allow_negative_numbers = true)]
@@ -53,11 +57,32 @@ pub struct ClientArgs {
 
 impl ClientArgs {
     pub fn load_identity(&self) -> Result<Identity> {
-        let path = match &self.identity {
-            Some(path) => path.clone(),
-            None => default_path().context("no home directory; use --identity")?,
-        };
+        let path = self.identity_path()?;
         load_or_create(&path).with_context(|| path.display().to_string())
+    }
+
+    fn identity_path(&self) -> Result<PathBuf> {
+        let path = self.identity.clone().or_else(default_path);
+        path.context("no home directory; use --identity")
+    }
+
+    /// The alias to use, which is kept next to the key it belongs to.
+    pub fn load_alias(&self) -> String {
+        if let Some(alias) = &self.alias {
+            return clean_alias(alias);
+        }
+        let path = self
+            .identity_path()
+            .map(|path| path.with_extension("alias"));
+        let saved = path.ok().and_then(|path| fs::read_to_string(path).ok());
+        clean_alias(&saved.unwrap_or_default())
+    }
+
+    pub fn save_alias(&self, alias: &str) -> Result<()> {
+        Ok(fs::write(
+            self.identity_path()?.with_extension("alias"),
+            clean_alias(alias),
+        )?)
     }
 
     fn recognizer(&self) -> Box<dyn Recognizer> {
@@ -71,10 +96,12 @@ impl ClientArgs {
     /// Settings for an engine that uses the system's sound devices.
     pub fn config(self, identity: Identity, hearing: Option<Hearing>) -> Config {
         let recognizer = Some(self.recognizer());
+        let alias = self.load_alias();
         Config {
             url: self.url.unwrap_or_else(|| DEFAULT_SERVER.into()),
             through: self.through,
             identity,
+            alias,
             pass: None,
             audio: Box::new(SystemAudio),
             recognizer,

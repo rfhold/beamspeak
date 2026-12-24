@@ -1,0 +1,137 @@
+//! Runs the account service, and helps those who run it.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, Result, bail};
+use beamspeak_accounts::{Account, Config, Store, app, hex, load_issuer};
+use clap::{Args, Parser, Subcommand};
+
+/// Accounts with passkeys, for the users of BeamSpeak servers
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    /// Directory for the accounts.
+    #[arg(long, default_value = ".")]
+    data: PathBuf,
+
+    /// The key that signs passes, which is created if missing. Whoever has it
+    /// can be anyone. [default: issuer.key beside the accounts]
+    #[arg(long, value_name = "FILE")]
+    issuer_key: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+#[derive(Subcommand)]
+enum Command {
+    Serve(Serve),
+    /// Print the key that servers need as their `--trust-issuer`.
+    PublicKey,
+    /// List everyone.
+    List,
+    /// Print a link with which someone can add a passkey to their account. Make
+    /// sure that it is theirs.
+    Recover {
+        /// Name, or the start of the id.
+        account: String,
+        /// Where browsers find this service.
+        #[arg(long)]
+        url: String,
+    },
+    /// Keep an account out of all servers, within 15 minutes.
+    Block {
+        account: String,
+    },
+    Unblock {
+        account: String,
+    },
+}
+
+/// Run the service. It needs a TLS proxy in front, except on localhost.
+#[derive(Args)]
+struct Serve {
+    #[arg(default_value = "127.0.0.1:8082")]
+    addr: SocketAddr,
+
+    /// Where browsers find this service, such as `https://id.example.com`.
+    #[arg(long)]
+    url: String,
+
+    /// The domain that passkeys belong to, such as `example.com`. Changing it
+    /// makes all of them useless.
+    #[arg(long)]
+    domain: String,
+
+    /// A server to make passes for, such as `wss://voice.example.com`. May be
+    /// repeated.
+    #[arg(long = "server", value_name = "URL", required = true)]
+    servers: Vec<String>,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let issuer = || {
+        let path = cli.issuer_key.clone();
+        let path = path.unwrap_or_else(|| cli.data.join("issuer.key"));
+        load_issuer(&path).with_context(|| path.display().to_string())
+    };
+    let path = cli.data.join("accounts.db");
+    let store = || Store::open(&path).with_context(|| path.display().to_string());
+    match cli.command {
+        Command::PublicKey => println!("{}", hex(issuer()?.public_key().as_bytes())),
+        Command::Serve(args) => {
+            let config = Config {
+                url: args.url.trim_end_matches('/').into(),
+                domain: args.domain,
+                servers: args.servers,
+                issuer: issuer()?,
+            };
+            let app = app(config, store()?)?;
+            let listener = tokio::net::TcpListener::bind(args.addr).await?;
+            println!("accounts: http://{}", listener.local_addr()?);
+            tokio::select! {
+                result = async { axum::serve(listener, app).await } => result?,
+                result = tokio::signal::ctrl_c() => result?,
+            }
+        }
+        Command::List => {
+            for Account { id, name, blocked } in store()?.accounts()? {
+                println!(
+                    "{} {name}{}",
+                    hex(&id),
+                    if blocked { " (blocked)" } else { "" }
+                );
+            }
+        }
+        Command::Recover { account, url } => {
+            let store = store()?;
+            let account = find(&store, &account)?;
+            let code = store.add_recovery(&account.id, SystemTime::now() + DAY)?;
+            println!("For {}, once, within a day:", account.name);
+            println!("{}/#recover={code}", url.trim_end_matches('/'));
+        }
+        Command::Block { account } => block(&store()?, &account, true)?,
+        Command::Unblock { account } => block(&store()?, &account, false)?,
+    }
+    Ok(())
+}
+
+fn block(store: &Store, account: &str, blocked: bool) -> Result<()> {
+    store.block(&find(store, account)?.id, blocked)
+}
+
+fn find(store: &Store, text: &str) -> Result<Account> {
+    let mut found = store.accounts()?;
+    found.retain(|it| it.name == text || text.len() >= 8 && hex(&it.id).starts_with(text));
+    match <[Account; 1]>::try_from(found) {
+        Ok([account]) => Ok(account),
+        Err(found) if found.is_empty() => bail!("nobody goes by {text}; see `list`"),
+        Err(_) => bail!("several people go by {text}, so use the id; see `list`"),
+    }
+}

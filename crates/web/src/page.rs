@@ -3,8 +3,10 @@
 
 use std::collections::HashMap;
 
-use beamspeak_browser::default_server;
-use beamspeak_core::{Chat, Entry, LinkPhase, MAX_TEXT_BYTES, Member, State, Status, name_hue};
+use beamspeak_browser::{default_server, window};
+use beamspeak_core::{
+    Chat, Entry, LinkPhase, MAX_TEXT_BYTES, Member, State, Status, clean_alias, hex, name_hue,
+};
 use wasm_bindgen::prelude::*;
 use web_sys::{
     Element, HtmlButtonElement, HtmlElement, HtmlInputElement, HtmlOptionElement,
@@ -21,6 +23,9 @@ pub struct Page {
     logs: HashMap<String, Log>,
     /// Who is listed.
     people: Vec<(&'static str, Vec<Member>)>,
+    /// Whether people can be removed from the server, and shown as such.
+    can_remove: bool,
+    shown_removable: bool,
     /// What is shown now. Absent until the user connects.
     state: Option<State>,
 }
@@ -34,10 +39,16 @@ struct Log {
 
 impl Page {
     /// Lets the user begin.
-    pub fn new() -> Self {
+    pub fn new(alias: &str) -> Self {
+        get::<HtmlInputElement>("alias").set_value(alias);
         let server = get::<HtmlInputElement>("server");
+        let hash = window().location().hash().unwrap_or_default();
+        if hash.starts_with("#invite=") {
+            server.set_value(&format!("{}/{hash}", default_server()));
+            // Keeps the code out of the address bar and the history.
+            let _ = window().location().replace("#");
         // Browsers may restore the previous address on reload.
-        if server.value().is_empty() {
+        } else if server.value().is_empty() {
             server.set_value(&default_server());
         }
         get::<HtmlButtonElement>("enter").set_disabled(false);
@@ -46,6 +57,8 @@ impl Page {
             channels: ["lobby", "general", "music"].map(Into::into).into(),
             logs: HashMap::new(),
             people: Vec::new(),
+            can_remove: false,
+            shown_removable: false,
             state: None,
         }
     }
@@ -97,15 +110,18 @@ impl Page {
         status.set_class_name(match state.status {
             Status::Online => "online",
             Status::Refused(_) => "refused",
-            Status::Connecting | Status::Offline(_) => "",
+            Status::Connecting | Status::Offline(_) | Status::SignIn(_) => "",
         });
         set_text(&status, state.status.label());
         let trouble = state.status.trouble();
-        get::<HtmlElement>("trouble").set_hidden(trouble.is_none());
+        get::<HtmlElement>("notice").set_hidden(trouble.is_none());
+        let sign_in = matches!(state.status, Status::SignIn(_));
+        get::<HtmlElement>("sign-in").set_hidden(!sign_in);
         set_text(&get("trouble"), &trouble.unwrap_or_default());
         set_text(&get("count"), &state.head_count());
         self.show_people(state);
         self.show_controls(state);
+        show_invite(state);
         show_captions(state);
         self.check_message();
     }
@@ -138,14 +154,16 @@ impl Page {
 
     fn show_people(&mut self, state: &State) {
         let mut groups = state.groups();
+        self.can_remove = state.can_invite && state.is_online();
         for member in groups.iter_mut().flat_map(|(_, members)| members) {
             // Shown elsewhere, and changes often.
             member.remark = None;
         }
-        if self.people == groups {
+        if self.people == groups && self.shown_removable == self.can_remove {
             return;
         }
         self.people = groups;
+        self.shown_removable = self.can_remove;
         let people = get::<Element>("people");
         people.set_text_content(None);
         for (name, members) in &self.people {
@@ -153,7 +171,16 @@ impl Page {
             append(&people, &labelled("h2", "", &heading));
             let list = create("ul", "");
             for member in members {
-                append(&list, &person(member));
+                let row = person(member);
+                // The user has no entry of their own.
+                if self.can_remove && member.user != [0; 32] {
+                    let button = labelled("button", "quiet", "Remove");
+                    set(&button, "data-user", &hex(&member.user));
+                    set(&button, "data-name", &member.name);
+                    set(&button, "aria-label", &format!("Remove {}", member.name));
+                    append(&row, &button);
+                }
+                append(&list, &row);
             }
             append(&people, &list);
         }
@@ -300,6 +327,31 @@ fn row(entry: &Entry, heading: bool) -> Element {
     row
 }
 
+/// For owners: a link to send to someone.
+fn show_invite(state: &State) {
+    let allowed = state.can_invite && state.is_online();
+    get::<HtmlElement>("inviting").set_hidden(!allowed);
+    get::<HtmlElement>("invite").set_hidden(state.invite.is_some());
+    get::<HtmlElement>("invitation").set_hidden(state.invite.is_none());
+    let link = get::<HtmlInputElement>("link");
+    let shown = state.invite.as_deref().unwrap_or_default();
+    if link.value() != shown {
+        link.set_value(shown);
+        set_text(&get("copy"), "Copy link");
+    }
+}
+
+pub fn copy_invite() {
+    let link = get::<HtmlInputElement>("link");
+    link.select();
+    // Only there on https and localhost. Otherwise the link is selected now.
+    let clipboard = js_sys::Reflect::get(&window().navigator(), &"clipboard".into());
+    if clipboard.is_ok_and(|it| !it.is_undefined()) {
+        let _ = window().navigator().clipboard().write_text(&link.value());
+        set_text(&get("copy"), "Copied");
+    }
+}
+
 /// Shows what people say without it going into the chat.
 fn show_captions(state: &State) {
     let list = get::<Element>("captions");
@@ -396,6 +448,47 @@ pub fn focus(id: &str) {
 fn time(timestamp_ms: i64) -> String {
     let date = js_sys::Date::new(&(timestamp_ms as f64).into());
     format!("{:02}:{:02}", date.get_hours(), date.get_minutes())
+}
+
+/// What the user wants to be called.
+pub fn alias() -> String {
+    clean_alias(&get::<HtmlInputElement>("alias").value())
+}
+
+/// Where to go on after signing in.
+const FORM: &str = "beamspeak.form";
+const FIELDS: [&str; 2] = ["server", "through"];
+
+/// Keeps what was entered, for [`restore_form`].
+pub fn save_form() {
+    let Ok(Some(storage)) = window().session_storage() else {
+        return;
+    };
+    for id in FIELDS {
+        let value = get::<HtmlInputElement>(id).value();
+        let _ = storage.set_item(&format!("{FORM}.{id}"), &value);
+    }
+    let direct = get::<HtmlInputElement>("direct").checked();
+    let _ = storage.set_item(&format!("{FORM}.direct"), &direct.to_string());
+}
+
+pub fn restore_form() {
+    let Ok(Some(storage)) = window().session_storage() else {
+        return;
+    };
+    let take = |id: &str| {
+        let name = format!("{FORM}.{id}");
+        let value = storage.get_item(&name).ok()?;
+        let _ = storage.remove_item(&name);
+        value
+    };
+    for id in FIELDS {
+        if let Some(value) = take(id) {
+            get::<HtmlInputElement>(id).set_value(&value);
+        }
+    }
+    let direct = take("direct").is_some_and(|direct| direct == "true");
+    get::<HtmlInputElement>("direct").set_checked(direct);
 }
 
 /// Goes to the page with the 3D client.

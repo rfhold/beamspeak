@@ -23,6 +23,7 @@ impl Tester {
         let (updates, receiver) = unbounded();
         let start = Start {
             server: "ws://here".into(),
+            alias: "Ann".into(),
             connect,
             direct_voice: false,
             through: None,
@@ -45,7 +46,7 @@ impl Tester {
     fn online() -> Self {
         let mut tester = Self::new(true);
         assert!(matches!(tester.command(), Some(Command::Connect { .. })));
-        tester.update(Update::State(state()));
+        tester.update(Update::State(Box::new(state())));
         tester
     }
 
@@ -103,16 +104,17 @@ fn connecting_and_leaving() {
     let connect = Command::Connect {
         server: "ws://here".into(),
         channel: "lobby".into(),
+        alias: "Ann".into(),
         through: None,
         direct_voice: false,
     };
     assert_eq!(tester.command(), Some(connect.clone()));
-    tester.update(Update::State(state()));
+    tester.update(Update::State(Box::new(state())));
     tester.act(|window, cx| window.click("disconnect", cx));
     assert_eq!(tester.command(), Some(Command::Disconnect));
 
     // News from the server just left does not bring it back.
-    tester.update(Update::State(state()));
+    tester.update(Update::State(Box::new(state())));
     tester.act(|window, cx| window.click("connect", cx));
     assert_eq!(tester.command(), Some(connect));
     tester.update(Update::Problem("bad address".into()));
@@ -144,13 +146,13 @@ fn messages_are_sent_on_enter_and_kept_while_offline() {
         status: Status::Offline("gone".into()),
         ..state()
     };
-    tester.update(Update::State(offline));
+    tester.update(Update::State(Box::new(offline)));
     tester.act(|window, cx| {
         window.input("later", cx);
         window.press("enter", cx);
     });
     assert_eq!(tester.command(), None);
-    tester.update(Update::State(state()));
+    tester.update(Update::State(Box::new(state())));
     tester.act(|window, cx| window.press("enter", cx));
     assert_eq!(tester.command(), Some(Command::Say("later".into())));
 }
@@ -167,7 +169,7 @@ fn voice_by_button_and_by_key() {
         in_voice: true,
         ..state()
     };
-    tester.update(Update::State(talking));
+    tester.update(Update::State(Box::new(talking)));
     tester.act(|window, cx| window.click("mute", cx));
     assert_eq!(tester.command(), Some(Command::SetMuted(true)));
     tester.act(|window, cx| window.press("f4", cx));
@@ -243,4 +245,20 @@ fn long_histories_stay_quick() {
     let frame = start.elapsed() / 40;
     println!("{frame:?} per frame");
     assert!(frame.as_millis() < 100, "{frame:?} per frame");
+}
+
+#[test]
+fn only_owners_see_invites() {
+    let mut tester = Tester::online();
+    let owner = State {
+        can_invite: true,
+        ..state()
+    };
+    tester.update(Update::State(Box::new(owner.clone())));
+    tester.act(|window, cx| window.click("invite", cx));
+    assert_eq!(tester.command(), Some(Command::Invite));
+    let invite = Some("https://here/#invite=1".into());
+    tester.update(Update::State(Box::new(State { invite, ..owner })));
+    tester.act(|window, cx| window.click("copy-invite", cx));
+    assert_eq!(tester.command(), Some(Command::DismissInvite));
 }

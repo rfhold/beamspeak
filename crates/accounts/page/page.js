@@ -1,0 +1,195 @@
+const get = (id) => document.getElementById(id);
+const wanted = new URLSearchParams(location.hash.slice(1));
+// Keeps codes out of the address bar and the history.
+history.replaceState(null, "", location.pathname);
+const recovery = wanted.get("recover") ?? undefined;
+const linking = wanted.has("key");
+let session;
+
+const NO_PASSKEY =
+  `No passkey was used. If yours is on another device, open ${location.host} there, sign in, ` +
+  "and choose “Use BeamSpeak on another device”.";
+const NOT_MADE =
+  "No passkey was made. If nothing opened, check that this device has a screen lock and a " +
+  "password manager that is allowed to keep passkeys.";
+const HAS_ONE = "This device already has a passkey for your account. Sign in with that.";
+
+// Says what a failure of the passkey dialog means. Browsers have only one name
+// for most, and hide the details in their own message.
+function explain(error, cancelled) {
+  if (error.name === "InvalidStateError") return new Error(HAS_ONE);
+  if (error.name === "NotAllowedError") return new Error(`${cancelled} (${error.message})`);
+  return error;
+}
+
+function show(id) {
+  for (const section of document.querySelectorAll("section")) section.hidden = section.id !== id;
+}
+
+async function call(path, request = {}) {
+  const response = await fetch(`/api/${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(request),
+  });
+  const answer = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(answer.error ?? "The account service is not working.");
+  return answer;
+}
+
+// Asks the service for a challenge ahead of time. Browsers open the passkey
+// dialog only right after a click, so nothing slow may come in between.
+function prepare(path, request) {
+  const FRESH = 4 * 60 * 1000;
+  let asked, answer;
+  const ask = () => {
+    asked = Date.now();
+    answer = call(path, request?.() ?? {});
+    // Whoever clicks gets to see the problem.
+    answer.catch(() => (asked = 0));
+  };
+  return {
+    ask,
+    // Each is good for one attempt.
+    take() {
+      if (!asked || Date.now() - asked > FRESH) ask();
+      asked = 0;
+      return answer;
+    },
+  };
+}
+const loggingIn = prepare("login");
+const registering = prepare("register", () => ({ session, recovery }));
+
+async function logIn() {
+  const { ceremony, options } = await loggingIn.take();
+  const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(options);
+  const credential = await navigator.credentials.get({ publicKey }).catch((error) => {
+    loggingIn.ask();
+    throw explain(error, NO_PASSKEY);
+  });
+  ({ session } = await call("login/finish", { ceremony, credential: credential.toJSON() }));
+}
+
+async function register(name = "") {
+  const { ceremony, options } = await registering.take();
+  const publicKey = PublicKeyCredential.parseCreationOptionsFromJSON(options);
+  if (name) publicKey.user.name = publicKey.user.displayName = name;
+  const credential = await navigator.credentials.create({ publicKey }).catch((error) => {
+    registering.ask();
+    throw explain(error, NOT_MADE);
+  });
+  const request = { ceremony, name, credential: credential.toJSON() };
+  ({ session } = await call("register/finish", request));
+}
+
+async function goOn() {
+  if (!linking) return showAccount();
+  const { go } = await call("approve", {
+    session,
+    key: wanted.get("key"),
+    device: wanted.get("device") ?? "",
+    return: wanted.get("return") ?? "",
+  });
+  show("done");
+  location.replace(go);
+}
+
+async function showAccount() {
+  const account = await call("account", { session });
+  get("who").textContent = account.name;
+  get("id").textContent = account.id;
+  list("passkeys", account.passkeys, "Remove");
+  list("devices", account.devices, "Sign out");
+  get("servers").replaceChildren(...account.servers.map((url) => {
+    const row = document.createElement("li");
+    const link = document.createElement("a");
+    link.href = url;
+    link.textContent = `Open ${new URL(url).host}`;
+    row.append(link);
+    return row;
+  }));
+  show("account");
+  registering.ask();
+}
+
+function list(kind, items, action) {
+  get(kind).replaceChildren(...items.map(({ id, name, added }) => {
+    const row = document.createElement("li");
+    const label = document.createElement("span");
+    const date = document.createElement("small");
+    const button = document.createElement("button");
+    label.textContent = `${name} `;
+    date.textContent = `since ${new Date(added * 1000).toLocaleDateString()}`;
+    button.textContent = action;
+    button.setAttribute("aria-label", `${action} ${name}`);
+    button.hidden = kind === "passkeys" && items.length === 1;
+    listen(button, "click", async () => {
+      if (!confirm(`${action} ${name}?`)) return;
+      await call(`${kind}/remove`, { session, id });
+      await showAccount();
+    });
+    label.append(date);
+    row.append(label, button);
+    return row;
+  }));
+}
+
+// Runs one thing at a time, and says what went wrong. The page must stay usable
+// meanwhile, because password managers put their dialogs into it.
+let busy = false;
+function listen(element, event, action) {
+  element.addEventListener(event, async (event) => {
+    event.preventDefault();
+    get("problem").textContent = "";
+    if (busy) return;
+    busy = true;
+    try {
+      await action();
+    } catch (error) {
+      get("problem").textContent = error.message;
+    } finally {
+      busy = false;
+    }
+  });
+}
+
+listen(get("login"), "click", async () => {
+  await logIn();
+  await goOn();
+});
+listen(get("new"), "submit", async () => {
+  await register(recovery ? "" : get("name").value.trim());
+  await goOn();
+});
+listen(get("add"), "click", async () => {
+  await register();
+  await showAccount();
+});
+listen(get("add-device"), "click", async () => {
+  const { link, picture } = await call("devices/add", { session });
+  const svg = new DOMParser().parseFromString(picture, "image/svg+xml").documentElement;
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "The link as a QR code");
+  get("picture").replaceChildren(svg);
+  get("link").value = link;
+  get("addition").hidden = false;
+});
+listen(get("link"), "focus", () => get("link").select());
+
+if (linking) {
+  get("purpose").textContent = `Sign in to use BeamSpeak: ${wanted.get("device") || "this device"}.`;
+  get("name").value = wanted.get("name") ?? "";
+}
+if (recovery) {
+  get("purpose").textContent = "Make a passkey on this device to use your account here.";
+  get("login").hidden = get("or").hidden = get("name").hidden = get("name-label").hidden = true;
+  get("create").textContent = "Make a passkey";
+}
+show("start");
+if (!window.PublicKeyCredential?.parseRequestOptionsFromJSON) {
+  get("problem").textContent = "This browser is too old for passkeys, or is part of another app. Open this page in your usual browser.";
+} else {
+  loggingIn.ask();
+  registering.ask();
+}

@@ -100,6 +100,7 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
     let (updates, receiver) = unbounded();
     let start = Start {
         server: "ws://127.0.0.1:8080".into(),
+        alias: String::new(),
         connect: state.is_some(),
         direct_voice: false,
         through: None,
@@ -108,7 +109,7 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
     cx.update(|cx| beamspeak_desktop::open(cx, start, commands, receiver));
     cx.run_until_parked();
     if let Some(state) = state {
-        let _ = updates.unbounded_send(Update::State(state));
+        let _ = updates.unbounded_send(Update::State(Box::new(state)));
         for (index, (name, text)) in (0..).zip(CHAT) {
             let entry = Entry::Message {
                 name: name.into(),

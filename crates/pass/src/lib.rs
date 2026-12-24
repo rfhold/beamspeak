@@ -26,11 +26,19 @@ impl Issuer {
         self.0.verifying_key()
     }
 
-    /// Lets a user into the servers at these URLs. Invalid URLs are left out.
-    pub fn issue(&self, user: [u8; 32], urls: &[&str], expires: SystemTime) -> Vec<u8> {
+    /// Lets whoever holds `key` into the servers at these URLs. Invalid URLs
+    /// are left out. People with several keys have an `account`.
+    pub fn issue(
+        &self,
+        key: [u8; 32],
+        account: Option<[u8; 32]>,
+        urls: &[&str],
+        expires: SystemTime,
+    ) -> Vec<u8> {
         let since = expires.duration_since(UNIX_EPOCH).unwrap_or_default();
         let pass = pb::Pass {
-            public_key: user.to_vec().into(),
+            public_key: key.to_vec().into(),
+            account: account.map(Vec::from).unwrap_or_default().into(),
             servers: urls.iter().filter_map(|url| pb::address(url)).collect(),
             expires_ms: since.as_millis() as u64,
         };
@@ -67,15 +75,23 @@ impl fmt::Display for Problem {
 
 impl std::error::Error for Problem {}
 
-/// Whether `pass` lets `user` into the server at `address`, and until when.
-/// The user must have proven separately that they hold their key.
+/// What a good pass says.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Holder {
+    /// Their account, or else their key.
+    pub user: [u8; 32],
+    pub expires: SystemTime,
+}
+
+/// Whether `pass` lets whoever holds `key` into the server at `address`. They
+/// must have proven separately that they do.
 pub fn check(
     pass: &[u8],
     issuers: &[VerifyingKey],
-    user: &[u8; 32],
+    key: &[u8; 32],
     address: &str,
     now: SystemTime,
-) -> Result<SystemTime, Problem> {
+) -> Result<Holder, Problem> {
     let signed = pb::SignedPass::decode(pass).map_err(|_| Problem::Malformed)?;
     let signature = Signature::from_slice(&signed.signature).map_err(|_| Problem::Malformed)?;
     let payload = pb::pass_payload(&signed.pass);
@@ -86,14 +102,18 @@ pub fn check(
     let pass = pb::Pass::decode(signed.pass).map_err(|_| Problem::Malformed)?;
     let expires = UNIX_EPOCH.checked_add(Duration::from_millis(pass.expires_ms));
     let expires = expires.ok_or(Problem::Malformed)?;
-    if pass.public_key != user[..] {
+    let user = match &pass.account[..] {
+        [] => *key,
+        account => account.try_into().map_err(|_| Problem::Malformed)?,
+    };
+    if pass.public_key != key[..] {
         Err(Problem::OtherUser)
     } else if !pass.servers.iter().any(|server| server == address) {
         Err(Problem::OtherServer)
     } else if expires <= now {
         Err(Problem::Expired)
     } else {
-        Ok(expires)
+        Ok(Holder { user, expires })
     }
 }
 
@@ -110,10 +130,14 @@ mod tests {
         let trusted = [Issuer::from_seed([6; 32]).public_key(), issuer.public_key()];
         let now = UNIX_EPOCH + Duration::from_secs(1000);
         let expires = now + Duration::from_secs(60);
-        let pass = issuer.issue(USER, &["wss://World1.example/"], expires);
+        let account = Some([9; 32]);
+        let pass = issuer.issue(USER, account, &["wss://World1.example/"], expires);
 
         let check = |pass: &[u8], user, address, now| check(pass, &trusted, user, address, now);
-        assert_eq!(check(&pass, &USER, HERE, now), Ok(expires));
+        let holder = |user| Ok(Holder { user, expires });
+        assert_eq!(check(&pass, &USER, HERE, now), holder([9; 32]));
+        let plain = issuer.issue(USER, None, &["wss://world1.example"], expires);
+        assert_eq!(check(&plain, &USER, HERE, now), holder(USER));
         let expired = check(&pass, &USER, HERE, expires);
         assert_eq!(expired, Err(Problem::Expired));
         let stolen = check(&pass, &[2; 32], HERE, now);
@@ -121,7 +145,8 @@ mod tests {
         let elsewhere = check(&pass, &USER, "world2.example:443", now);
         assert_eq!(elsewhere, Err(Problem::OtherServer));
 
-        let forged = Issuer::from_seed([7; 32]).issue(USER, &["wss://world1.example"], expires);
+        let forged =
+            Issuer::from_seed([7; 32]).issue(USER, None, &["wss://world1.example"], expires);
         let forged = check(&forged, &USER, HERE, now);
         assert_eq!(forged, Err(Problem::UnknownIssuer));
         assert_eq!(check(b"junk", &USER, HERE, now), Err(Problem::Malformed));
@@ -132,7 +157,7 @@ mod tests {
     fn no_byte_of_a_pass_can_be_changed() {
         let issuer = Issuer::from_seed([5; 32]);
         let expires = UNIX_EPOCH + Duration::from_secs(60);
-        let pass = issuer.issue(USER, &["wss://world1.example"], expires);
+        let pass = issuer.issue(USER, None, &["wss://world1.example"], expires);
         let trusted = [issuer.public_key()];
         for index in 0..pass.len() {
             let mut changed = pass.clone();

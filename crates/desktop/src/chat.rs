@@ -2,7 +2,7 @@
 
 use beamspeak_core::{Entry, MAX_TEXT_BYTES, Member, State, Status, is_web};
 use chrono::{DateTime, Local};
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::message_scroller::MessageScroller;
 use gpui_kit::component::text::{MarkdownExtensions, TextView};
@@ -53,7 +53,7 @@ impl BeamSpeak {
             .min_w_0()
             .h_full()
             .child(heading)
-            .children(trouble(&state.status, cx))
+            .children(self.trouble(&state.status, cx))
             .child(
                 div()
                     .flex_1()
@@ -155,20 +155,29 @@ fn captions(state: &State, cx: &App) -> Option<impl IntoElement + use<>> {
     })
 }
 
-/// Explains why nothing is happening, if that is so.
-fn trouble(status: &Status, cx: &App) -> Option<impl IntoElement + use<>> {
-    let text = status.trouble()?;
-    let color = cx.theme().warning;
-    let banner = h_flex()
-        .flex_none()
-        .px_5()
-        .py_2()
-        .gap_2()
-        .text_sm()
-        .bg(color.opacity(0.12))
-        .child(Icon::new(Glyph::Warning).small().text_color(color))
-        .child(div().flex_1().min_w_0().child(text));
-    Some(banner)
+impl BeamSpeak {
+    /// Explains why nothing is happening, if that is so.
+    fn trouble(&self, status: &Status, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let text = status.trouble()?;
+        let color = cx.theme().warning;
+        let banner = h_flex()
+            .flex_none()
+            .px_5()
+            .py_2()
+            .gap_2()
+            .text_sm()
+            .bg(color.opacity(0.12))
+            .child(Icon::new(Glyph::Warning).small().text_color(color))
+            .child(div().flex_1().min_w_0().child(text));
+        let sign_in = matches!(status, Status::SignIn(_)).then(|| {
+            Button::new("sign-in")
+                .primary()
+                .small()
+                .label("Sign in with your browser")
+                .on_click(cx.listener(|this, _, _, _| this.sign_in()))
+        });
+        Some(banner.children(sign_in))
+    }
 }
 
 fn draw(row: &Row, cx: &App) -> AnyElement {

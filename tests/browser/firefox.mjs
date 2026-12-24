@@ -1,5 +1,6 @@
 // Minimal WebDriver BiDi driver for headless Firefox.
 import { spawn } from "node:child_process";
+import { createConnection } from "node:net";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,22 +18,49 @@ export async function until(what, check, seconds = 20) {
   throw new Error(`timed out waiting for ${what}`);
 }
 
-export async function launch(port, prefs) {
+// With `passkeys`, the browser also gets a pretend device that keeps some and
+// always agrees to use them.
+export async function launch(port, prefs, { passkeys = false } = {}) {
   // Set by scripts/virtual-audio.sh once routing is confirmed.
   if (!process.env.PULSE_SINK) throw new Error("refusing to use the real speakers");
   const profile = mkdtempSync(join(tmpdir(), "beamspeak-firefox-"));
+  if (passkeys) {
+    prefs = {
+      ...prefs,
+      "marionette.port": port + 1,
+      "security.webauth.webauthn_enable_softtoken": true,
+      "security.webauth.webauthn_enable_usbtoken": false,
+    };
+  }
   const lines = Object.entries(prefs).map(
     ([key, value]) => `user_pref(${JSON.stringify(key)}, ${JSON.stringify(value)});`,
   );
   writeFileSync(join(profile, "user.js"), lines.join("\n"));
   const child = spawn(
     "firefox",
-    ["--headless", "--no-remote", "--profile", profile, `--remote-debugging-port=${port}`],
+    ["--headless", "--no-remote", "--profile", profile, `--remote-debugging-port=${port}`,
+      ...(passkeys ? ["--marionette"] : [])],
     { stdio: "ignore" },
   );
   const exited = new Promise((resolve) => child.once("exit", resolve));
 
-  const socket = await until("Firefox", () => open(`ws://127.0.0.1:${port}/session`), 30);
+  // Only this older protocol has pretend devices. The session is the same.
+  const marionette = passkeys ? await connectMarionette(port + 1) : null;
+  const url = marionette
+    ? (await marionette("WebDriver:NewSession", { webSocketUrl: true })).capabilities.webSocketUrl
+    : `ws://127.0.0.1:${port}/session`;
+  let key;
+  // Exchanges the pretend device for one without passkeys.
+  const newKey = async () => {
+    if (key) await marionette("WebAuthn:RemoveVirtualAuthenticator", { authenticatorId: key });
+    const added = await marionette("WebAuthn:AddVirtualAuthenticator", {
+      protocol: "ctap2", transport: "internal", hasResidentKey: true,
+      hasUserVerification: true, isUserConsenting: true, isUserVerified: true,
+    });
+    key = added.value ?? added;
+  };
+  if (passkeys) await newKey();
+  const socket = await until("Firefox", () => open(url), 30);
   const pending = new Map();
   let next = 0;
   socket.onmessage = ({ data }) => {
@@ -49,10 +77,10 @@ export async function launch(port, prefs) {
       pending.set(id, { resolve, reject });
       socket.send(JSON.stringify({ id, method, params }));
     });
-  const session = await send("session.new", { capabilities: {} });
+  if (!marionette) await send("session.new", { capabilities: {} });
 
   return {
-    version: session.capabilities.browserVersion,
+    newKey,
     async page(url) {
       const { context } = await send("browsingContext.create", { type: "window" });
       await send("browsingContext.setViewport", { context, viewport: { width: 1080, height: 720 } });
@@ -66,6 +94,41 @@ export async function launch(port, prefs) {
       rmSync(profile, { recursive: true, force: true });
     },
   };
+}
+
+async function connectMarionette(port) {
+  const connect = () =>
+    new Promise((resolve) => {
+      const socket = createConnection(port, "127.0.0.1", () => resolve(socket));
+      socket.on("error", () => resolve(null));
+    });
+  const socket = await until("Firefox", connect, 30);
+  const pending = new Map();
+  let next = 0;
+  let received = Buffer.alloc(0);
+  // Every message comes after its length and a colon.
+  socket.on("data", (chunk) => {
+    received = Buffer.concat([received, chunk]);
+    for (;;) {
+      const colon = received.indexOf(":");
+      const end = colon + 1 + Number(received.subarray(0, colon));
+      if (colon < 0 || received.length < end) return;
+      const message = JSON.parse(received.subarray(colon + 1, end));
+      received = received.subarray(end);
+      if (!Array.isArray(message)) continue;
+      const [, id, error, result] = message;
+      const { resolve, reject } = pending.get(id);
+      if (error) reject(new Error(error.message));
+      else resolve(result);
+    }
+  });
+  return (name, params) =>
+    new Promise((resolve, reject) => {
+      const id = ++next;
+      pending.set(id, { resolve, reject });
+      const text = JSON.stringify([0, id, name, params]);
+      socket.write(`${Buffer.byteLength(text)}:${text}`);
+    });
 }
 
 function open(url) {
@@ -193,6 +256,15 @@ class Page {
   async screenshot() {
     const { data } = await this.send("browsingContext.captureScreenshot", { context: this.context });
     return data;
+  }
+
+  // Brings the page to the front, which some features need.
+  activate() {
+    return this.send("browsingContext.activate", { context: this.context });
+  }
+
+  navigate(url) {
+    return this.send("browsingContext.navigate", { context: this.context, url, wait: "complete" });
   }
 
   reload() {

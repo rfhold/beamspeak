@@ -12,7 +12,15 @@ pub struct State {
     pub status: Status,
     /// This connection's participant id. Empty until online.
     pub id: String,
+    /// What to show: the alias, made unique in this channel, or else a part of
+    /// the key.
     pub name: String,
+    /// What the user wants to be called. May be empty.
+    pub alias: String,
+    /// Whether the user may invite others to this server.
+    pub can_invite: bool,
+    /// A link that lets one person in, once asked for.
+    pub invite: Option<String>,
     pub channel: String,
     pub in_voice: bool,
     pub muted: bool,
@@ -39,13 +47,17 @@ pub enum Status {
     Offline(String),
     /// Turned away for this reason. Trying again would not help.
     Refused(String),
+    /// The user has to sign in at this service first.
+    SignIn(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Member {
+    /// As in [`State::name`].
     pub name: String,
-    /// Their public key. Stays the same everywhere.
-    pub key: [u8; 32],
+    pub alias: String,
+    /// Their account, or else their public key. Stays the same everywhere.
+    pub user: [u8; 32],
     pub pose: Option<Pose>,
     pub in_voice: bool,
     pub speaking: bool,
@@ -178,6 +190,7 @@ impl Status {
             Self::Online => "Connected",
             Self::Offline(_) => "Reconnecting",
             Self::Refused(_) => "Refused",
+            Self::SignIn(_) => "Signed out",
         }
     }
 
@@ -187,6 +200,7 @@ impl Status {
             Self::Connecting | Self::Online => None,
             Self::Offline(reason) => Some(format!("No connection. Trying again. ({reason})")),
             Self::Refused(reason) => Some(format!("The server turned you away: {reason}")),
+            Self::SignIn(_) => Some("Sign in to continue.".into()),
         }
     }
 }
@@ -205,6 +219,7 @@ impl fmt::Display for Status {
             Self::Online => write!(f, "connected"),
             Self::Offline(reason) => write!(f, "reconnecting ({reason})"),
             Self::Refused(reason) => write!(f, "refused ({reason})"),
+            Self::SignIn(accounts) => write!(f, "signed out ({accounts})"),
         }
     }
 }

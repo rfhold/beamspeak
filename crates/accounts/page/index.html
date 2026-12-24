@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BeamSpeak account</title>
+<link rel="stylesheet" href="page.css">
+<script type="module" src="page.js"></script>
+</head>
+<body>
+<main>
+  <h1>BeamSpeak</h1>
+
+  <section id="start" hidden>
+    <p id="purpose">Sign in to see your account.</p>
+    <button id="login" class="primary">Sign in with a passkey</button>
+    <hr id="or">
+    <form id="new">
+      <label for="name" id="name-label">New here? Choose a name.</label>
+      <input id="name" maxlength="32" autocomplete="username webauthn" placeholder="What others call you">
+      <button id="create">Create an account</button>
+    </form>
+    <p class="hint">Your account is a passkey: your fingerprint, face, PIN or security key. There is no password, and nothing personal is stored here.</p>
+  </section>
+
+  <section id="done" hidden>
+    <p>You are signed in. You can go back to BeamSpeak and close this page.</p>
+  </section>
+
+  <section id="account" hidden>
+    <p>Signed in as <strong id="who"></strong></p>
+    <p class="hint">Account id <code id="id"></code></p>
+    <ul id="servers"></ul>
+    <button id="add-device" class="primary">Use BeamSpeak on another device</button>
+    <div id="addition" hidden>
+      <p>Scan this with your phone's camera, or open the link on the other device. It works once, within 15 minutes. Whoever opens it can use your account, so show it to nobody.</p>
+      <div id="picture"></div>
+      <input id="link" readonly aria-label="Link for the other device">
+    </div>
+    <h2>Passkeys</h2>
+    <ul id="passkeys"></ul>
+    <button id="add">Add another passkey here</button>
+    <p class="hint">Have a second one in case you lose the first.</p>
+    <h2>Devices</h2>
+    <ul id="devices"></ul>
+    <p class="hint">Where you use BeamSpeak. One that you sign out leaves within 15 minutes.</p>
+  </section>
+
+  <p id="problem" role="alert"></p>
+</main>
+</body>
+</html>

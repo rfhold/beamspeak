@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use beamspeak_core::{Call, Chat, Client, Guest, Identity, Object, Output, State, TICK};
+use beamspeak_core::{
+    Call, Chat, Client, Guest, Identity, Object, Output, State, Status, TICK, hex, parse_server,
+};
 use beamspeak_voice::proximity::Hearing;
 use gloo_timers::callback::Interval;
 use gloo_timers::future::sleep;
@@ -15,14 +17,20 @@ use web_sys::{AudioContext, AudioContextState};
 
 use crate::link::{Link, LinkEvent};
 use crate::microphone::{self, Microphone};
+use crate::sign_in::{self, SignIn};
 use crate::socket::{Socket, SocketEvent};
 
 pub struct Config {
+    /// The server, or an invite link to it.
     pub url: String,
     /// Another server to go through, so that the one at `url` never sees the
     /// user's IP address.
     pub through: Option<String>,
     pub identity: Identity,
+    /// From [`crate::returned`].
+    pub sign_in: Option<SignIn>,
+    /// What others should call the user. May be empty.
+    pub alias: String,
     /// Whether to use voice on servers without a relay, where others in voice
     /// can see the user's IP address.
     pub direct_voice: bool,
@@ -47,12 +55,16 @@ pub struct Engine {
 impl Engine {
     /// Fails if the address is not usable.
     pub fn start(config: Config) -> Result<Self, String> {
+        let (server, invite) = parse_server(&config.url);
         let (url, behind) = match config.through {
-            Some(gateway) => (gateway, Some(config.url)),
-            None => (config.url, None),
+            Some(gateway) => (parse_server(&gateway).0, Some(server)),
+            None => (server, None),
         };
+        let key = hex(&config.identity.public_key());
         let mut client = Client::new(config.identity, config.hearing, behind);
         client.allow_direct_voice(config.direct_voice);
+        client.set_alias(&config.alias);
+        client.set_invite(invite.unwrap_or_default());
         let (state_sender, state) = watch::channel(client.state().clone());
         let (chat_sender, chat) = mpsc::unbounded_channel();
         let (guests_sender, guests) = watch::channel(Vec::new());
@@ -60,6 +72,8 @@ impl Engine {
         let (microphones_sender, microphones) = watch::channel(Vec::new());
         let driver = Handle(Rc::new(RefCell::new(Driver {
             url,
+            key,
+            sign_in: config.sign_in,
             client,
             spatial: config.hearing.is_some(),
             state: state_sender,
@@ -96,6 +110,16 @@ impl Engine {
         self.driver.update(|driver| change(&mut driver.client));
     }
 
+    /// Has the user sign in, if [`Status::SignIn`] asks for that. This leaves
+    /// the page; see [`crate::returned`].
+    pub fn sign_in(&self) {
+        let driver = self.driver.0.borrow();
+        let state = driver.client.state();
+        if let Status::SignIn(accounts) = &state.status {
+            sign_in::leave(accounts, &driver.key, &state.alias);
+        }
+    }
+
     /// Uses the microphone with this id. Empty for the default one.
     pub fn choose_microphone(&self, id: String) {
         self.driver.update(|driver| driver.device = id);
@@ -118,6 +142,9 @@ impl Drop for Engine {
 
 struct Driver {
     url: String,
+    /// The user's public key, in hexadecimal.
+    key: String,
+    sign_in: Option<SignIn>,
     client: Client,
     /// Whether voices come from a direction.
     spatial: bool,
@@ -165,9 +192,20 @@ impl Handle {
                 Output::Close { link } => drop(driver.links.remove(&link)),
                 Output::Chat(chat) => drop(driver.chat.send(chat)),
                 Output::Object(object) => drop(driver.objects.send(object)),
+                Output::GetPass(accounts) => self.get_pass(&mut driver, accounts),
             }
         }
         driver.publish();
+    }
+
+    fn get_pass(&self, driver: &mut Driver, accounts: String) {
+        let sign_in = driver.sign_in.take_if(|it| it.accounts == accounts);
+        let (key, handle) = (driver.key.clone(), self.clone());
+        spawn_local(async move {
+            let code = sign_in.as_ref().map(|it| it.code.as_str());
+            let pass = sign_in::get_pass(&accounts, &key, code).await;
+            handle.update(|driver| driver.client.got_pass(&accounts, pass));
+        });
     }
 
     fn dial(&self) -> Result<(), String> {

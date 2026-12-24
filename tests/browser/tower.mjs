@@ -116,13 +116,34 @@ try {
   assert.equal(floors()[1].right, undefined);
   assert.equal(floors()[0].left.name, "Home");
   step("an owner drags a server elsewhere, and the home server keeps it");
+  writeFileSync("target/tower-browser.png", Buffer.from(await page.screenshot(), "base64"));
+  await firefox.close();
+
+  // As in LibreWolf, which claims a small texture size and a dense screen.
+  firefox = await launch(18797, {
+    "privacy.resistFingerprinting": true,
+    "webgl.force-enabled": true,
+  });
+  const before = mate.log.length;
+  page = await firefox.page(`http://127.0.0.1:${WEB}/tower.html?server=${encodeURIComponent(url(HOME))}`);
+  await until("arrival", () => /^joined/m.test(mate.log.slice(before)), 60);
+  await sleep(3000);
+  const { width, shown, trouble } = JSON.parse(await page.eval(`JSON.stringify({
+    width: document.getElementById("tower").width,
+    shown: Math.round(document.getElementById("tower").getBoundingClientRect().width - innerWidth),
+    trouble: !document.getElementById("problem").hidden,
+  })`));
+  // The default, if it never got to drawing, is 300.
+  assert.ok(width > 900 && width <= 2048, `${width} pixels`);
+  assert.deepEqual([shown, trouble], [0, false]);
+  step("the 3D client copes with browsers that hide what hardware they run on");
   console.log("PASS");
 } catch (error) {
   console.error(error);
   process.exitCode = 1;
 } finally {
   const picture = await page?.screenshot().catch(() => null);
-  if (picture) writeFileSync("target/tower-browser.png", Buffer.from(picture, "base64"));
+  if (picture) writeFileSync("target/tower-last.png", Buffer.from(picture, "base64"));
   await firefox?.close();
   for (const child of children) child.kill();
 }

@@ -17,6 +17,7 @@ pub use rtc_signal::Signal;
 pub const VERSION: u32 = 4;
 /// The longest message a server accepts.
 pub const MAX_TEXT_BYTES: usize = 4096;
+pub const MAX_ALIAS_CHARS: usize = 32;
 
 impl Envelope {
     pub fn new(request_id: u64, body: Body) -> Self {
@@ -42,6 +43,36 @@ pub fn login_payload(address: &str, gateway: &str, challenge: &[u8], public_key:
 /// The bytes a service signs to issue a pass.
 pub fn pass_payload(pass: &[u8]) -> Vec<u8> {
     [b"beamspeak-pass-v1\0", pass].concat()
+}
+
+/// Comes before the code in the links that [`invite_link`] makes.
+pub const INVITE_MARK: &str = "#invite=";
+
+/// What to send someone, to let them into the server at `url`. For servers
+/// with TLS, the page behind it is the browser client.
+pub fn invite_link(url: &str, code: &str) -> String {
+    let url = url.trim_end_matches('/');
+    let page = match url.strip_prefix("wss://") {
+        Some(host) => format!("https://{host}"),
+        None => url.into(),
+    };
+    format!("{page}/{INVITE_MARK}{code}")
+}
+
+/// What is allowed of an alias. Servers accept only what this leaves alone.
+pub fn clean_alias(text: &str) -> String {
+    // `#` sets apart what clients add. The rest is invisible or changes the
+    // direction of text, which could make one name look like another.
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '#' | '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{3164}'
+                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
+    };
+    let shown: String = text.chars().filter(|c| !hidden(*c)).collect();
+    let words: Vec<&str> = shown.split_whitespace().collect();
+    let short: String = words.join(" ").chars().take(MAX_ALIAS_CHARS).collect();
+    short.trim_end().into()
 }
 
 /// The part of a server's URL that logins are bound to: `host:port`.
@@ -103,6 +134,21 @@ mod tests {
         ] {
             assert_eq!(address(url), None, "{url}");
         }
+    }
+
+    #[test]
+    fn aliases_are_cleaned_once_and_for_all() {
+        for (text, expected) in [
+            ("  Ann  Lee ", "Ann Lee"),
+            ("J\u{f6}rg \u{1f980}", "J\u{f6}rg \u{1f980}"),
+            ("a\u{202e}b\u{200b}\n#1", "ab1"),
+            (" \t", ""),
+        ] {
+            assert_eq!(clean_alias(text), expected);
+        }
+        let long = clean_alias(&format!("{} {}", "a".repeat(31), "b".repeat(9)));
+        assert_eq!(long, "a".repeat(31));
+        assert_eq!(clean_alias(&long), long);
     }
 
     #[test]

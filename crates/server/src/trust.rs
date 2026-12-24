@@ -20,17 +20,17 @@ pub enum Trust {
 }
 
 impl Trust {
-    /// Whether a user may use this server, known to them as `address`, and
-    /// until when if their pass limits that.
+    /// Who holds this key, if they may use this server, known to them as
+    /// `address`. And until when, if their pass limits that.
     pub(crate) fn admit(
         &self,
-        user: &[u8; 32],
+        key: &[u8; 32],
         address: &str,
         pass: &[u8],
-    ) -> Result<Option<SystemTime>, Refusal> {
+    ) -> Result<([u8; 32], Option<SystemTime>), Refusal> {
         let issuers = match self {
-            Self::Anyone => return Ok(None),
-            Self::Only { keys, .. } if keys.contains(user) => return Ok(None),
+            Self::Anyone => return Ok((*key, None)),
+            Self::Only { keys, .. } if keys.contains(key) => return Ok((*key, None)),
             Self::Only { issuers, .. } => issuers,
         };
         if issuers.is_empty() {
@@ -39,8 +39,8 @@ impl Trust {
         if pass.is_empty() {
             return refuse("pass_required", "this server needs a pass");
         }
-        match beamspeak_pass::check(pass, issuers, user, address, SystemTime::now()) {
-            Ok(expires) => Ok(Some(expires)),
+        match beamspeak_pass::check(pass, issuers, key, address, SystemTime::now()) {
+            Ok(holder) => Ok((holder.user, Some(holder.expires))),
             Err(Problem::Expired) => refuse("pass_expired", Problem::Expired.to_string()),
             Err(problem) => refuse("invalid_pass", problem.to_string()),
         }
@@ -65,7 +65,7 @@ impl Trust {
     }
 }
 
-fn parse_key(text: &str) -> Option<[u8; 32]> {
+pub(crate) fn parse_key(text: &str) -> Option<[u8; 32]> {
     let digits: Option<Vec<u32>> = text.chars().map(|c| c.to_digit(16)).collect();
     let digits: [u32; 64] = digits?.try_into().ok()?;
     let (pairs, _) = digits.as_chunks::<2>();

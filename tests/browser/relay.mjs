@@ -35,7 +35,6 @@ try {
     "browser.shell.checkDefaultBrowser": false,
     "datareporting.policy.dataSubmissionEnabled": false,
   });
-  console.log(`# Firefox ${firefox.version}`);
   const page = await firefox.page("http://127.0.0.1:18797/");
   await page.eval(`(() => {
     window.context = new AudioContext();

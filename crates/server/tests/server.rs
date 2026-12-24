@@ -7,7 +7,7 @@ use beamspeak_core::Identity;
 use beamspeak_pass::Issuer;
 use beamspeak_protocol as pb;
 use beamspeak_protocol::{Body, Envelope, Message, Signal};
-use beamspeak_server::{Config, Server, Trust};
+use beamspeak_server::{Config, Members, Server, Trust};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
@@ -166,6 +166,7 @@ fn proof_through(
         address,
         gateway: gateway.into(),
         pass: pass.to_vec().into(),
+        ..Default::default()
     })
 }
 
@@ -242,7 +243,7 @@ async fn members_learn_who_is_there_and_who_leaves() {
 
     let seen = bob.presence().await;
     assert_eq!((&seen.participant_id, seen.present), (&alice.id, true));
-    assert_eq!(seen.public_key.as_ref(), identity.public_key());
+    assert_eq!(seen.user.as_ref(), identity.public_key());
 
     let joined = alice.presence().await;
     assert_eq!((&joined.participant_id, joined.present), (&bob.id, true));
@@ -392,7 +393,7 @@ async fn passes_admit_until_they_expire() {
     let user = Identity::generate().unwrap();
     let pass = |url: &str, ms| {
         let expires = SystemTime::now() + Duration::from_millis(ms);
-        issuer.issue(user.public_key(), &[url], expires)
+        issuer.issue(user.public_key(), None, &[url], expires)
     };
     let enter = async |identity: &Identity, pass: &[u8]| {
         let mut client = Client::connect(&url).await;
@@ -717,4 +718,157 @@ fn relay() -> beamspeak_relay::Config {
             slots: 3,
         },
     }
+}
+
+async fn alias_of(client: &mut Client, id: &str) -> String {
+    loop {
+        let event = client.presence().await;
+        if event.present && event.participant_id == id {
+            return event.alias;
+        }
+    }
+}
+
+#[tokio::test]
+async fn aliases_reach_newcomers_and_those_already_here() {
+    let url = start(Config::default()).await;
+    let profile = |alias: &str| {
+        Body::Profile(pb::Profile {
+            alias: alias.into(),
+        })
+    };
+    let mut ann = Client::login(&url, &Identity::generate().unwrap()).await;
+    ann.request(profile("Ann")).await.unwrap();
+    ann.request(subscribe("lobby")).await.unwrap();
+
+    let mut bob = Client::login(&url, &Identity::generate().unwrap()).await;
+    bob.send(subscribe("lobby")).await;
+    assert_eq!(alias_of(&mut bob, &ann.id).await, "Ann");
+    ann.request(profile("Anna")).await.unwrap();
+    assert_eq!(alias_of(&mut bob, &ann.id).await, "Anna");
+
+    for bad in ["a#b", " a", "a\u{202e}b", &"a".repeat(33)] {
+        let refused = ann.request(profile(bad)).await;
+        assert_eq!(refused.unwrap_err(), "invalid_alias");
+    }
+}
+
+#[tokio::test]
+async fn owners_invite_one_person_at_a_time() {
+    let path = std::env::temp_dir().join(format!("beamspeak-invites-{}", std::process::id()));
+    let owner = Identity::generate().unwrap();
+    let config = || Config {
+        members: Some(Members::open(&path).unwrap().into()),
+        owners: [owner.public_key()].into(),
+        ..Config::default()
+    };
+    let url = start(config()).await;
+    let invite = || Body::InviteCreate(pb::InviteCreate {});
+    let mut host = Client::login(&url, &owner).await;
+    host.send(invite()).await;
+    let code = host
+        .until(|body| match body {
+            Body::Invite(invite) => Some(invite.code),
+            _ => None,
+        })
+        .await;
+    host.until(|body| matches!(body, Body::Ack(_)).then_some(()))
+        .await;
+
+    let attempt = async |url: &str, identity: &Identity, code: &str| {
+        let mut client = Client::connect(url).await;
+        let hello = client.hello(identity).await;
+        let Body::AuthProof(mut proof) = proof(url, identity, &hello) else {
+            unreachable!()
+        };
+        proof.invite = code.into();
+        client.send(Body::AuthProof(proof)).await;
+        match client.next().await {
+            Some(Body::SessionReady(ready)) => {
+                assert!(!ready.can_invite);
+                Ok(client)
+            }
+            Some(Body::Error(error)) => Err(error.code),
+            other => panic!("{other:?}"),
+        }
+    };
+    let (guest, stranger) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let refused = attempt(&url, &guest, "").await.err();
+    assert_eq!(refused.unwrap(), "invite_required");
+    let mut client = attempt(&url, &guest, &code).await.ok().unwrap();
+    assert_eq!(client.request(invite()).await.unwrap_err(), "not_allowed");
+    let refused = attempt(&url, &stranger, &code).await.err();
+    assert_eq!(refused.unwrap(), "invalid_invite");
+
+    let remove = |user: [u8; 32]| {
+        let user = user.to_vec().into();
+        Body::MemberRemove(pb::MemberRemove { user })
+    };
+    let own = remove(owner.public_key());
+    assert_eq!(
+        client.request(own.clone()).await.unwrap_err(),
+        "not_allowed"
+    );
+    assert_eq!(host.request(own).await.unwrap_err(), "not_allowed");
+    assert_eq!(
+        host.request(remove([1; 32])).await.unwrap_err(),
+        "not_removed"
+    );
+
+    // Members stay members after a restart, with or without the spent code.
+    let url = start(config()).await;
+    let mut client = attempt(&url, &guest, &code).await.ok().unwrap();
+    let mut host = Client::login(&url, &owner).await;
+    host.request(remove(guest.public_key())).await.unwrap();
+    client.assert_thrown_out("removed").await;
+    let refused = attempt(&url, &guest, "").await.err();
+    assert_eq!(refused.unwrap(), "invite_required");
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[tokio::test]
+async fn devices_of_one_account_are_one_user() {
+    let issuer = Issuer::from_seed([5; 32]);
+    let accounts = "https://id.example";
+    let url = start(Config {
+        trust: Trust::Only {
+            keys: HashSet::new(),
+            issuers: vec![issuer.public_key()],
+        },
+        accounts: accounts.into(),
+        ..Config::default()
+    })
+    .await;
+    let pass = |identity: &Identity, account| {
+        let expires = SystemTime::now() + Duration::from_secs(60);
+        issuer.issue(identity.public_key(), Some(account), &[&url], expires)
+    };
+    for device in [Identity::generate().unwrap(), Identity::generate().unwrap()] {
+        let mut client = Client::connect(&url).await;
+        let hello = client.hello(&device).await;
+        assert_eq!(hello.accounts, accounts);
+        let proof = proof_with_pass(&url, &device, &hello, &pass(&device, [9; 32]));
+        client.send(proof).await;
+        let Some(Body::SessionReady(ready)) = client.next().await else {
+            panic!("not let in");
+        };
+        assert_eq!(ready.user.as_ref(), [9; 32]);
+        let other = pass(&device, [8; 32]).into();
+        let renewal = Body::PassRenewal(pb::PassRenewal { pass: other });
+        assert_eq!(client.request(renewal).await.unwrap_err(), "other_user");
+    }
+}
+
+#[tokio::test]
+async fn a_full_server_turns_clients_away() {
+    let url = start(Config {
+        max_clients: Some(1),
+        ..Config::default()
+    })
+    .await;
+    let first = Client::join(&url, "lobby").await;
+    assert!(connect_async(&url).await.is_err());
+    drop(first);
+    sleep(Duration::from_millis(200)).await;
+    Client::join(&url, "lobby").await;
 }

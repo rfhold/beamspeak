@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use beamspeak_core::{Entry, Identity, Member};
+use beamspeak_core::{Entry, Identity, Member, Status};
 use beamspeak_native::synthetic::ToneAudio;
 use beamspeak_native::{Config, Engine};
 use beamspeak_voice::proximity::{Falloff, Pose};
@@ -30,6 +30,9 @@ struct Args {
     /// Use voice even without a relay.
     #[arg(long)]
     direct_voice: bool,
+    /// Use the browser to sign in, if the server wants that.
+    #[arg(long)]
+    sign_in: bool,
     /// Say this whenever someone arrives.
     #[arg(long)]
     greet: Option<String>,
@@ -55,6 +58,7 @@ async fn main() -> Result<()> {
         far: 20.0,
     };
     let mut engine = Engine::start(Config {
+        alias: String::new(),
         url: args.url,
         through: args.through,
         identity: Identity::generate()?,
@@ -77,6 +81,7 @@ async fn main() -> Result<()> {
     let run = async {
         let mut members = BTreeMap::new();
         let mut linked = 0;
+        let mut status = Status::Connecting;
         let mut second = interval(Duration::from_secs(1));
         loop {
             tokio::select! {
@@ -91,6 +96,13 @@ async fn main() -> Result<()> {
                 },
                 Ok(()) = engine.state.changed() => {
                     let state = engine.state.borrow_and_update().clone();
+                    if state.status != status {
+                        println!("status {}", state.status);
+                        if args.sign_in && matches!(state.status, Status::SignIn(_)) {
+                            engine.sign_in();
+                        }
+                        status = state.status.clone();
+                    }
                     if print_changes(&state.id, &members, &state.members) {
                         let (greeting, words) = (args.greet.clone(), args.utter.clone());
                         engine.update(move |client| {

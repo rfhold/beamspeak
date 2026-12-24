@@ -1,9 +1,36 @@
 import init from "./beamspeak-spatial.js";
 
 const problem = document.getElementById("problem");
-try {
-  await init();
-  if (problem.textContent === "Loading the tower") problem.hidden = true;
-} catch (error) {
-  problem.textContent = `The tower failed to load: ${error}`;
+const view = document.getElementById("view");
+
+function fail(why) {
+  problem.textContent = why;
+  problem.hidden = false;
+}
+
+// Browsers limit the size of pictures, and those that hide what hardware they
+// run on claim a low limit. Beyond it, this draws fewer pixels and enlarges them.
+const gl = document.createElement("canvas").getContext("webgl2");
+const limit = gl?.getParameter(gl.MAX_TEXTURE_SIZE);
+gl?.getExtension("WEBGL_lose_context")?.loseContext();
+function fit() {
+  const pixels = Math.max(innerWidth, innerHeight) * devicePixelRatio;
+  const scale = Math.max(1, pixels / (limit - 8));
+  view.style.width = `${innerWidth / scale}px`;
+  view.style.height = `${innerHeight / scale}px`;
+  view.style.transform = `scale(${scale})`;
+}
+
+if (gl) {
+  fit();
+  addEventListener("resize", fit);
+  addEventListener("error", ({ message }) => fail(`The tower stopped working: ${message}`));
+  try {
+    await init();
+    if (problem.textContent === "Loading the tower") problem.hidden = true;
+  } catch (error) {
+    fail(`The tower failed to load: ${error}`);
+  }
+} else {
+  fail("The tower needs WebGL, which is turned off in this browser. The plain client works without.");
 }

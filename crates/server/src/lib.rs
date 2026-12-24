@@ -10,13 +10,14 @@
 mod connection;
 pub mod gateway;
 mod hub;
+mod members;
 mod trust;
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use beamspeak_protocol::IceServer;
@@ -24,13 +25,22 @@ use beamspeak_relay::Relay;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
+use connection::{Refusal, refuse};
 use gateway::Gateway;
 use hub::Hub;
+pub use members::Members;
 pub use trust::Trust;
 
 #[derive(Clone, Default)]
 pub struct Config {
     pub trust: Trust,
+    /// Of those whom `trust` admits, only these and the owners may enter. The
+    /// owners can invite more.
+    pub members: Option<Arc<Members>>,
+    /// Where users get passes, for clients to show.
+    pub accounts: String,
+    /// How many clients may be connected. `None` for any number.
+    pub max_clients: Option<usize>,
     /// Where clients connect to, as [`beamspeak_protocol::address`] writes
     /// it. Without any, clients must use this machine's IP addresses.
     pub addresses: Vec<String>,
@@ -42,7 +52,7 @@ pub struct Config {
     /// Lets clients reach other servers without showing them their address.
     pub gateway: Option<gateway::Config>,
     /// Servers, as in `addresses`, through which users may log in here.
-    /// `None` for any, or for none if `trust` is limited, since whoever runs
+    /// `None` for any, or for none if not everyone may join, since whoever runs
     /// such a server can act as those users.
     pub trusted_gateways: Option<Vec<String>>,
     /// Things that everyone in a scope shares.
@@ -68,12 +78,43 @@ pub struct Object {
 
 impl Config {
     fn accepts_gateway(&self, address: &str) -> bool {
-        let open = matches!(self.trust, Trust::Anyone);
+        let open = matches!(self.trust, Trust::Anyone) && self.members.is_none();
         match &self.trusted_gateways {
             _ if address.is_empty() => true,
             Some(trusted) => trusted.iter().any(|it| it == address),
             None => open,
         }
+    }
+
+    /// Who holds this key, if they may use this server. And until when, if that
+    /// is limited. This may use up their invite.
+    fn admit(
+        &self,
+        key: &[u8; 32],
+        address: &str,
+        pass: &[u8],
+        invite: &str,
+    ) -> Result<([u8; 32], Option<SystemTime>), Refusal> {
+        let (user, expires) = self.trust.admit(key, address, pass)?;
+        if !self.is_welcome(&user) {
+            let Some(members) = self.members.as_ref().filter(|_| !invite.is_empty()) else {
+                return refuse("invite_required", "you need an invite to this server");
+            };
+            if let Err(err) = members.redeem(invite, &user, SystemTime::now()) {
+                return refuse("invalid_invite", err.to_string());
+            }
+        }
+        Ok((user, expires))
+    }
+
+    fn is_welcome(&self, user: &[u8; 32]) -> bool {
+        let known = |members: &Arc<Members>| members.contains(user);
+        self.members.as_ref().is_none_or(known) || self.owners.contains(user)
+    }
+
+    fn is_owner(&self, user: &[u8; 32]) -> bool {
+        let owns = |members: &Arc<Members>| members.is_owner(user);
+        self.owners.contains(user) || self.members.as_ref().is_some_and(owns)
     }
 
     /// How far utterances carry between people with a position.
@@ -149,6 +190,8 @@ impl Server {
         loop {
             tokio::select! {
                 accepted = self.listener.accept() => match accepted {
+                    // They try again later.
+                    Ok(_) if self.shared.config.max_clients.is_some_and(|max| connections.len() >= max) => {}
                     Ok((tcp, _)) => {
                         connections.spawn(connection::serve(tcp, Arc::clone(&self.shared)));
                     }
@@ -162,4 +205,8 @@ impl Server {
             }
         }
     }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

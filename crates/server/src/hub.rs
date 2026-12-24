@@ -86,9 +86,12 @@ fn encode(request_id: u64, body: Body) -> Frame {
 pub struct Member {
     pub id: String,
     pub outbox: Outbox,
-    pub public_key: [u8; 32],
+    /// Their account, or else their key.
+    pub user: [u8; 32],
     /// The relay's number for them.
     pub voice_id: PlayerId,
+    /// What others should call them. May be empty.
+    pub alias: String,
     stream_id: Option<String>,
     /// How loud others should play them.
     volume: Option<f32>,
@@ -96,12 +99,13 @@ pub struct Member {
 }
 
 impl Member {
-    pub fn new(id: String, public_key: [u8; 32], voice_id: PlayerId, outbox: Outbox) -> Self {
+    pub fn new(id: String, user: [u8; 32], voice_id: PlayerId, outbox: Outbox) -> Self {
         Self {
             id,
             outbox,
-            public_key,
+            user,
             voice_id,
+            alias: String::new(),
             stream_id: None,
             volume: None,
             pose: None,
@@ -118,7 +122,8 @@ impl Member {
             scope: scope.into(),
             participant_id: self.id.clone(),
             present,
-            public_key: self.public_key.to_vec().into(),
+            user: self.user.to_vec().into(),
+            alias: self.alias.clone(),
         })
     }
 
@@ -175,13 +180,23 @@ impl Hub {
         self.objects.entry(scope).or_default().insert(name, object);
     }
 
+    pub fn rename(&mut self, scope_name: &str, id: &str, alias: &str) {
+        if let Some(scope) = self.scopes.get_mut(scope_name)
+            && let Some(member) = scope.members.get_mut(id)
+        {
+            member.alias = alias.into();
+            let news = member.presence(scope_name, true);
+            scope.tell_others(id, news);
+        }
+    }
+
     pub fn change_object(
         &mut self,
         update: pb::ObjectPublish,
         id: &str,
         is_owner: impl Fn(&[u8; 32]) -> bool,
     ) -> Result<(), Refusal> {
-        let user = self.member(&update.scope, id)?.public_key;
+        let user = self.member(&update.scope, id)?.user;
         let objects = self.objects.get_mut(&update.scope);
         let Some(object) = objects.and_then(|it| it.get_mut(&update.name)) else {
             return refuse("unknown_object", "there is no such thing here");
@@ -194,7 +209,7 @@ impl Hub {
         let event = |is_owner| encode(0, object.event(&update.scope, &update.name, is_owner));
         let (for_owners, for_others) = (event(true), event(false));
         for member in self.scopes[&update.scope].members.values() {
-            let frame = if is_owner(&member.public_key) {
+            let frame = if is_owner(&member.user) {
                 &for_owners
             } else {
                 &for_others

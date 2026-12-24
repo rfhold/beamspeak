@@ -4,16 +4,21 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::Result;
-use beamspeak_core::{Call, Chat, Client, Guest, Identity, Object, Output, State, TICK};
+use beamspeak_core::{
+    Call, Chat, Client, Guest, Identity, Object, Output, PassProblem, State, Status, TICK, hex,
+    parse_server,
+};
 use beamspeak_voice::codec::Encoder;
 use beamspeak_voice::mixer::Mixer;
 use beamspeak_voice::proximity::Hearing;
 use tokio::sync::{mpsc, watch};
+use tokio::task::AbortHandle;
 use tokio::time::{MissedTickBehavior, interval};
 
 use crate::audio::{Audio, AudioEvent, AudioThread, Wanted};
 use crate::captions::{self, Caption, CaptionThread, Recognizer};
 use crate::link::{Link, LinkCommand, LinkEvent};
+use crate::sign_in;
 use crate::socket::{self, SocketEvent};
 
 /// Packets waiting for one voice link. A stalled link loses audio rather
@@ -22,11 +27,14 @@ const LINK_QUEUE: usize = 32;
 const INPUT_BATCH: usize = 64;
 
 pub struct Config {
+    /// The server, or an invite link to it.
     pub url: String,
     /// Another server to go through, so that the one at `url` never sees this
     /// machine's IP address.
     pub through: Option<String>,
     pub identity: Identity,
+    /// What others should call the user. May be empty.
+    pub alias: String,
     /// For servers that need one. Replace it with [`Client::set_pass`]
     /// before it expires.
     pub pass: Option<Vec<u8>>,
@@ -58,12 +66,16 @@ pub struct Engine {
 
 impl Engine {
     pub fn start(config: Config) -> Result<Self> {
+        let (server, invite) = parse_server(&config.url);
         let (url, behind) = match config.through {
-            Some(gateway) => (gateway, Some(config.url)),
-            None => (config.url, None),
+            Some(gateway) => (parse_server(&gateway).0, Some(server)),
+            None => (server, None),
         };
+        let key = hex(&config.identity.public_key());
         let mut client = Client::new(config.identity, config.hearing, behind);
         client.allow_direct_voice(config.direct_voice);
+        client.set_alias(&config.alias);
+        client.set_invite(invite.unwrap_or_default());
         client.set_captions(config.captions && config.recognizer.is_some());
         if let Some(pass) = config.pass {
             client.set_pass(pass);
@@ -96,6 +108,10 @@ impl Engine {
         };
         let driver = Driver {
             url,
+            key,
+            code: None,
+            signing_in: None,
+            connection: 0,
             client,
             state: state_sender,
             chat: chat_sender,
@@ -141,6 +157,12 @@ impl Engine {
         })
     }
 
+    /// Has the user sign in with their browser, if [`Status::SignIn`] asks for
+    /// that, and then connects again.
+    pub fn sign_in(&self) {
+        let _ = self.inputs.send(Input::SignIn);
+    }
+
     /// Applies what the user wants, soon.
     pub fn update(&self, change: impl FnOnce(&mut Client) + Send + 'static) {
         let _ = self.inputs.send(Input::Update(Box::new(change)));
@@ -161,7 +183,13 @@ type Inputs = mpsc::UnboundedSender<Input>;
 /// Everything that can happen to a client.
 enum Input {
     Update(Box<dyn FnOnce(&mut Client) + Send>),
-    Socket(SocketEvent),
+    /// By the number of the connection.
+    Socket(u64, SocketEvent),
+    /// From the account service at this URL.
+    Pass(String, Result<Vec<u8>, PassProblem>),
+    SignIn,
+    /// The user did, at this URL, and came back with a code.
+    SignedIn(String, String),
     Link(u64, LinkEvent),
     Audio(AudioEvent),
     Caption(Caption),
@@ -171,6 +199,14 @@ enum Input {
 /// Feeds the client and carries out what it asks for.
 struct Driver {
     url: String,
+    /// The user's public key, in hexadecimal.
+    key: String,
+    /// Links this device at an account service, the next time that one is asked
+    /// for a pass.
+    code: Option<(String, String)>,
+    signing_in: Option<AbortHandle>,
+    /// Counts connections, so that news from an earlier one can be ignored.
+    connection: u64,
     client: Client,
     state: watch::Sender<State>,
     chat: mpsc::UnboundedSender<Chat>,
@@ -210,7 +246,17 @@ impl Driver {
     fn handle(&mut self, input: Input) {
         match input {
             Input::Update(change) => change(&mut self.client),
-            Input::Socket(event) => self.socket_event(event),
+            Input::Socket(connection, event) if connection == self.connection => {
+                self.socket_event(event);
+            }
+            Input::Socket(..) => {}
+            Input::Pass(accounts, pass) => self.client.got_pass(&accounts, pass),
+            Input::SignIn => self.sign_in(),
+            Input::SignedIn(accounts, code) => {
+                self.code = Some((accounts, code));
+                self.client.closed("signing in");
+                self.dial(Duration::ZERO);
+            }
             Input::Link(link, event) => self.link_event(link, event),
             Input::Audio(event) => self.audio_event(event),
             Input::Caption(Caption::Text { text, done }) => self.client.caption(&text, done),
@@ -267,8 +313,39 @@ impl Driver {
                 Output::Close { link } => drop(self.links.remove(&link)),
                 Output::Chat(chat) => drop(self.chat.send(chat)),
                 Output::Object(object) => drop(self.objects.send(object)),
+                Output::GetPass(accounts) => self.get_pass(accounts),
             }
         }
+    }
+
+    fn get_pass(&mut self, accounts: String) {
+        let code = self.code.take_if(|(from, _)| *from == accounts);
+        let (key, inputs) = (self.key.clone(), self.inputs.clone());
+        tokio::task::spawn_blocking(move || {
+            let code = code.as_ref().map(|(_, code)| code.as_str());
+            let pass = sign_in::get_pass(&accounts, &key, code);
+            let _ = inputs.send(Input::Pass(accounts, pass));
+        });
+    }
+
+    fn sign_in(&mut self) {
+        let state = self.client.state();
+        let Status::SignIn(accounts) = state.status.clone() else {
+            return;
+        };
+        // Whoever asks again has probably closed the page.
+        if let Some(earlier) = self.signing_in.take() {
+            earlier.abort();
+        }
+        let (key, alias) = (self.key.clone(), state.alias.clone());
+        let inputs = self.inputs.clone();
+        let task = tokio::spawn(async move {
+            match sign_in::sign_in(&accounts, &key, &alias).await {
+                Ok(code) => drop(inputs.send(Input::SignedIn(accounts, code))),
+                Err(err) => eprintln!("cannot sign in: {err:#}"),
+            }
+        });
+        self.signing_in = Some(task.abort_handle());
     }
 
     /// Shares the new state with everyone who depends on it.
@@ -306,10 +383,12 @@ impl Driver {
     fn dial(&mut self, delay: Duration) {
         let (socket, outgoing) = mpsc::unbounded_channel();
         self.socket = socket;
+        self.connection += 1;
+        let connection = self.connection;
         let (url, inputs) = (self.url.clone(), self.inputs.clone());
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
-            let report = |event| drop(inputs.send(Input::Socket(event)));
+            let report = |event| drop(inputs.send(Input::Socket(connection, event)));
             socket::run(&url, outgoing, report).await;
         });
     }

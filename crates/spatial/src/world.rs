@@ -302,8 +302,8 @@ fn seat(client: &Client, layout: &Layout, guests: Vec<Guest>) -> Vec<Present> {
         let Some((slot, room)) = tower::locate(layout, &destination) else {
             continue;
         };
-        guests.sort_by_key(|guest| guest.member.key);
-        let seats = tower::seats(slot, room, guests.iter().map(|guest| &guest.member.key));
+        guests.sort_by_key(|guest| guest.member.user);
+        let seats = tower::seats(slot, room, guests.iter().map(|guest| &guest.member.user));
         for (guest, seat) in guests.into_iter().zip(seats) {
             seated.push((guest, seat));
         }

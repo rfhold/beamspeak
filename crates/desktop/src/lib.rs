@@ -23,8 +23,11 @@ pub use assets::Icons;
 pub enum Command {
     /// Leave any current server for this one.
     Connect {
+        /// Or an invite link.
         server: String,
         channel: String,
+        /// What others should call the user.
+        alias: String,
         /// Another server to go through, which hides the user's IP address.
         through: Option<String>,
         /// Whether others in voice may see the user's IP address, on servers
@@ -38,11 +41,19 @@ pub enum Command {
     SetMuted(bool),
     /// Whether to show people what the user says as text.
     SetCaptions(bool),
+    /// Sign in with the browser, on a server that wants that.
+    SignIn,
+    /// Take back someone's membership.
+    RemoveMember([u8; 32]),
+    /// Ask for a link that lets one person in.
+    Invite,
+    /// Stop showing that link.
+    DismissInvite,
 }
 
 #[derive(Debug, Clone)]
 pub enum Update {
-    State(State),
+    State(Box<State>),
     Chat(Chat),
     /// The last [`Command::Connect`] cannot work, for this reason.
     Problem(String),
@@ -52,6 +63,8 @@ pub enum Update {
 pub struct Start {
     /// Suggested to the user.
     pub server: String,
+    /// Suggested to the user.
+    pub alias: String,
     /// Suggested to the user, as in [`Command::Connect`].
     pub through: Option<String>,
     /// Connect to the server without asking.

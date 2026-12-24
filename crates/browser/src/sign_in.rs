@@ -1,0 +1,84 @@
+//! Signing in on the page of an account service, and coming back.
+
+use beamspeak_core::{PassProblem, sign_in_link};
+use js_sys::Reflect;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::JsFuture;
+use web_sys::{RequestInit, Response};
+
+use crate::{describe, window};
+
+const MARK: &str = "#signin=";
+/// Where the user is signing in.
+const PLACE: &str = "beamspeak.sign-in";
+
+/// What the user came back with.
+pub struct SignIn {
+    pub(crate) accounts: String,
+    pub(crate) code: String,
+}
+
+/// Leaves for the account service, which leads back here.
+pub(crate) fn leave(accounts: &str, key: &str, alias: &str) {
+    let location = window().location();
+    let page = location.href().unwrap_or_default();
+    let page = page.split('#').next().unwrap_or_default();
+    let host = location.host().unwrap_or_default();
+    let back = format!("{page}{MARK}");
+    let link = sign_in_link(accounts, key, &back, &format!("Browser at {host}"), alias);
+    if let Ok(Some(storage)) = window().session_storage() {
+        let _ = storage.set_item(PLACE, accounts);
+    }
+    let _ = location.assign(&link);
+}
+
+/// Whether the user just came back from there. True only once.
+pub fn returned() -> Option<SignIn> {
+    let location = window().location();
+    let hash = location.hash().unwrap_or_default();
+    let code = hash.strip_prefix(MARK)?.to_string();
+    // Keeps the code out of the address bar and the history.
+    let _ = location.replace("#");
+    let storage = window().session_storage().ok()??;
+    let accounts = storage.get_item(PLACE).ok()??;
+    let _ = storage.remove_item(PLACE);
+    Some(SignIn { accounts, code })
+}
+
+/// Whether the user came back without signing in. True only once.
+pub fn gave_up() -> bool {
+    let Ok(Some(storage)) = window().session_storage() else {
+        return false;
+    };
+    let left = matches!(storage.get_item(PLACE), Ok(Some(_)));
+    let _ = storage.remove_item(PLACE);
+    left
+}
+
+/// Asks for a pass for this key, linking it first if there is a code.
+pub(crate) async fn get_pass(
+    accounts: &str,
+    key: &str,
+    code: Option<&str>,
+) -> Result<Vec<u8>, PassProblem> {
+    let request = js_sys::Object::new();
+    let _ = Reflect::set(&request, &"key".into(), &key.into());
+    if let Some(code) = code {
+        let _ = Reflect::set(&request, &"code".into(), &code.into());
+    }
+    let failed = |err: JsValue| PassProblem::Failed(describe(err));
+    let body = js_sys::JSON::stringify(&request).map_err(failed)?;
+    let options = RequestInit::new();
+    options.set_method("POST");
+    options.set_body(&body);
+    let sent = window().fetch_with_str_and_init(&format!("{accounts}/api/pass"), &options);
+    let response: Response = JsFuture::from(sent).await.map_err(failed)?.unchecked_into();
+    if response.status() == 404 {
+        return Err(PassProblem::SignedOut);
+    }
+    let answer = JsFuture::from(response.json().map_err(failed)?).await;
+    let answer: JsValue = answer.map_err(failed)?;
+    let text = |name: &str| Reflect::get(&answer, &name.into()).ok()?.as_string();
+    let pass = text("pass").and_then(|pass| crate::identity::parse_hex(&pass));
+    pass.ok_or_else(|| PassProblem::Failed(text("error").unwrap_or("no pass came back".into())))
+}

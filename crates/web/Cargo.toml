@@ -18,6 +18,7 @@ wasm-bindgen = "0.2"
 [target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
 version = "0.3"
 features = [
+    "Clipboard",
     "CssStyleDeclaration",
     "Document",
     "Element",
@@ -30,6 +31,8 @@ features = [
     "HtmlTextAreaElement",
     "KeyboardEvent",
     "Location",
+    "Navigator",
+    "Storage",
     "Text",
     "Window",
 ]

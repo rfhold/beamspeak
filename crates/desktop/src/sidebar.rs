@@ -6,7 +6,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, FontWeight, div, px};
+use gpui_kit::{ClipboardItem, Context, FontWeight, div, px};
 
 use crate::app::BeamSpeak;
 use crate::assets::Glyph;
@@ -27,6 +27,7 @@ impl BeamSpeak {
             .border_color(cx.theme().border)
             .child(self.server_heading(state, cx))
             .child(self.channel_list(state, cx))
+            .children(self.invite_panel(state, cx))
             .child(self.voice_panel(state, cx))
     }
 
@@ -34,9 +35,11 @@ impl BeamSpeak {
         let theme = cx.theme();
         let address = self.server.read(cx).value();
         let host = address.trim().split("://").last().unwrap_or_default();
+        // An invite link has more.
+        let host = host.split('/').next().unwrap_or_default();
         let color = match state.status {
             Status::Online => theme.success,
-            Status::Connecting | Status::Offline(_) => theme.warning,
+            Status::Connecting | Status::Offline(_) | Status::SignIn(_) => theme.warning,
             Status::Refused(_) => theme.danger,
         };
         h_flex()
@@ -112,6 +115,65 @@ impl BeamSpeak {
                     .appearance(false)
                     .prefix(Icon::new(Glyph::Plus).small().text_color(muted)),
             )
+    }
+
+    /// For owners: a link to send to someone.
+    fn invite_panel(
+        &self,
+        state: &State,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        if !state.can_invite || !state.is_online() {
+            return None;
+        }
+        let theme = cx.theme();
+        let panel = v_flex()
+            .flex_none()
+            .p_3()
+            .gap_2()
+            .border_t_1()
+            .border_color(theme.border);
+        let Some(link) = state.invite.clone() else {
+            return Some(
+                panel.child(
+                    Button::new("invite")
+                        .w_full()
+                        .icon(Glyph::Plus)
+                        .label("Invite someone")
+                        .on_click(cx.listener(|this, _, _, _| this.invite())),
+                ),
+            );
+        };
+        let shown = link.clone();
+        Some(
+            panel
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Lets one person in, within 7 days:"),
+                )
+                .child(div().text_xs().truncate().child(shown))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("copy-invite")
+                                .primary()
+                                .flex_1()
+                                .label("Copy link")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
+                                    this.dismiss_invite();
+                                })),
+                        )
+                        .child(
+                            Button::new("dismiss-invite")
+                                .label("Close")
+                                .on_click(cx.listener(|this, _, _, _| this.dismiss_invite())),
+                        ),
+                ),
+        )
     }
 
     fn voice_panel(&self, state: &State, cx: &mut Context<Self>) -> impl IntoElement + use<> {

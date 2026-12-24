@@ -1,10 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::Duration;
 
 use beamspeak_protocol as pb;
-use beamspeak_protocol::{Body, Envelope, Message, Signal};
+use beamspeak_protocol::{Body, Envelope, Message, Signal, clean_alias, invite_link};
 use beamspeak_voice::proximity::{Gains, Hearing, Pose};
 
+use crate::accounts::{self, PassProblem};
 use crate::identity::{self, Identity};
 use crate::state::{Link, LinkPhase, Member, Remark, State, Status};
 
@@ -52,6 +53,8 @@ pub enum Output {
     Chat(Chat),
     /// Something shared was there already, or has changed.
     Object(Object),
+    /// Get a pass from the service at this URL, for [`crate::Client::got_pass`].
+    GetPass(String),
 }
 
 /// What a voice link leads to, and who begins.
@@ -119,6 +122,15 @@ pub struct Session {
     /// The server that passes everything on, if one does.
     gateway: String,
     pass: Vec<u8>,
+    /// The service with the accounts of this server's users, if any.
+    accounts: String,
+    /// From a server that waits for a pass from there.
+    challenge: Option<Vec<u8>>,
+    /// Who the server takes the user for.
+    user: [u8; 32],
+    /// Lets the user in if the server does not know them yet.
+    invite: String,
+    url: String,
     /// How loud others should play the user, from 0 to 1.
     volume: f32,
     /// Present for proximity voice; otherwise everyone is at full volume.
@@ -143,6 +155,9 @@ impl Session {
             status: Status::Connecting,
             id: String::new(),
             name: identity::name(&identity.public_key()),
+            alias: String::new(),
+            can_invite: false,
+            invite: None,
             channel: String::new(),
             in_voice: false,
             muted: false,
@@ -155,10 +170,14 @@ impl Session {
             members: BTreeMap::new(),
         };
         Self {
-            identity,
             address: String::new(),
             gateway: String::new(),
             pass: Vec::new(),
+            accounts: String::new(),
+            challenge: None,
+            user: identity.public_key(),
+            invite: String::new(),
+            url: String::new(),
             volume: 1.0,
             hearing,
             direct_allowed: false,
@@ -171,6 +190,7 @@ impl Session {
             ticks: 0,
             last_id: 0,
             backoff: MIN_BACKOFF,
+            identity,
         }
     }
 
@@ -324,10 +344,89 @@ impl Session {
     /// before connecting, and a new one before each expires.
     pub fn set_pass(&mut self, pass: Vec<u8>) {
         self.pass = pass;
+        self.show_pass(self.pass.clone());
+    }
+
+    fn show_pass(&mut self, pass: Vec<u8>) {
         if self.state.is_online() {
-            let pass = self.pass.clone().into();
+            let pass = pass.into();
             self.send(Body::PassRenewal(pb::PassRenewal { pass }));
         }
+    }
+
+    /// The service whose pass would let the login go on.
+    pub(crate) fn awaits_pass(&self) -> Option<&str> {
+        self.challenge.as_ref().map(|_| self.accounts.as_str())
+    }
+
+    /// The service whose passes keep this connection going.
+    pub(crate) fn uses_accounts(&self) -> Option<&str> {
+        let needed = self.state.is_online() && !self.accounts.is_empty() && self.pass.is_empty();
+        needed.then_some(&self.accounts)
+    }
+
+    /// A pass from the service at `accounts`, or why there is none.
+    pub(crate) fn got_pass(&mut self, accounts: &str, pass: &Result<Vec<u8>, PassProblem>) {
+        if self.accounts != accounts {
+            return;
+        }
+        if self.uses_accounts().is_some() {
+            if let Ok(pass) = pass {
+                self.show_pass(pass.clone());
+            }
+            return;
+        }
+        let Some(challenge) = self.challenge.take() else {
+            return;
+        };
+        self.state.status = match pass {
+            Ok(pass) if accounts::is_for(pass, &self.address) => {
+                return self.log_in(&challenge, pass.clone());
+            }
+            Ok(_) => Status::Refused(format!("{accounts} has no passes for it")),
+            Err(PassProblem::SignedOut) => Status::SignIn(accounts.into()),
+            Err(PassProblem::Failed(why)) => Status::Offline(format!("{accounts}: {why}")),
+        };
+    }
+
+    pub(crate) fn user(&self) -> [u8; 32] {
+        self.user
+    }
+
+    /// What others should call the user. Empty for none.
+    pub fn set_alias(&mut self, alias: &str) {
+        let alias = clean_alias(alias);
+        if self.state.alias != alias {
+            self.state.alias = alias;
+            self.name_everyone();
+            if self.state.is_online() {
+                self.introduce();
+            }
+        }
+    }
+
+    /// Uses the code of an invite to log in. Set it before connecting.
+    pub fn set_invite(&mut self, code: String) {
+        self.invite = code;
+    }
+
+    /// Asks the server for an invite, which then appears in the state.
+    pub fn create_invite(&mut self) {
+        if self.state.is_online() && self.state.can_invite {
+            self.send(Body::InviteCreate(pb::InviteCreate {}));
+        }
+    }
+
+    /// Takes back someone's membership, for owners.
+    pub fn remove_member(&mut self, user: [u8; 32]) {
+        if self.state.is_online() && self.state.can_invite {
+            let user = user.to_vec().into();
+            self.send(Body::MemberRemove(pb::MemberRemove { user }));
+        }
+    }
+
+    pub fn dismiss_invite(&mut self) {
+        self.state.invite = None;
     }
 
     /// Cheap enough to call every frame.
@@ -345,6 +444,7 @@ impl Session {
             return;
         };
         self.address = address;
+        self.url = url.into();
         self.state.status = Status::Connecting;
         self.send(Body::ClientHello(pb::ClientHello {
             supported_versions: vec![pb::VERSION],
@@ -359,9 +459,22 @@ impl Session {
         self.opened(url);
     }
 
-    /// Gives up on connecting.
-    pub(crate) fn refuse(&mut self, reason: &str) {
-        self.state.status = Status::Refused(reason.into());
+    /// Gives up on connecting, if `other` had to.
+    pub(crate) fn follow(&mut self, other: &Status) {
+        if let Status::Refused(_) | Status::SignIn(_) = other {
+            self.state.status = other.clone();
+        }
+    }
+
+    fn log_in(&mut self, challenge: &[u8], pass: Vec<u8>) {
+        let signature = self.identity.sign(&self.address, &self.gateway, challenge);
+        self.send(Body::AuthProof(pb::AuthProof {
+            signature: signature.to_vec().into(),
+            address: self.address.clone(),
+            gateway: self.gateway.clone(),
+            pass: pass.into(),
+            invite: self.invite.clone(),
+        }));
     }
 
     /// Returns how long to wait before connecting again, if that is worth it.
@@ -369,7 +482,8 @@ impl Session {
         self.clear_members();
         self.close_relay();
         self.state.id.clear();
-        if let Status::Refused(_) = self.state.status {
+        self.challenge = None;
+        if let Status::Refused(_) | Status::SignIn(_) = self.state.status {
             return None;
         }
         self.state.status = Status::Offline(reason.into());
@@ -388,19 +502,25 @@ impl Session {
         let channel = &self.state.channel;
         match body {
             Body::ServerHello(hello) => {
-                let signature = self
-                    .identity
-                    .sign(&self.address, &self.gateway, &hello.challenge);
-                self.send(Body::AuthProof(pb::AuthProof {
-                    signature: signature.to_vec().into(),
-                    address: self.address.clone(),
-                    gateway: self.gateway.clone(),
-                    pass: self.pass.clone().into(),
-                }));
+                if hello.accounts.is_empty() || !self.pass.is_empty() {
+                    self.accounts.clear();
+                    self.log_in(&hello.challenge, self.pass.clone());
+                } else if accounts::is_usable(&hello.accounts, &self.address) {
+                    self.accounts = hello.accounts;
+                    self.challenge = Some(hello.challenge.into());
+                } else {
+                    let why = "its account service has no usable address";
+                    self.state.status = Status::Refused(why.into());
+                }
             }
             Body::SessionReady(ready) => {
                 self.state.status = Status::Online;
                 self.state.id = ready.participant_id;
+                self.state.can_invite = ready.can_invite;
+                if let Ok(user) = ready.user.as_ref().try_into() {
+                    self.user = user;
+                }
+                self.name_everyone();
                 self.ice_servers = ready.ice_servers;
                 self.relayed_voices = (ready.relayed_voices as usize).min(MAX_VOICES);
                 self.backoff = MIN_BACKOFF;
@@ -409,7 +529,13 @@ impl Session {
                     self.state.audio.clear();
                     self.explain_exposure();
                 }
+                if !self.state.alias.is_empty() {
+                    self.introduce();
+                }
                 self.enter_channel();
+            }
+            Body::Invite(invite) => {
+                self.state.invite = Some(invite_link(&self.url, &invite.code));
             }
             Body::Error(error) if self.state.is_online() => self.notice(&error.message),
             // Worth another try, because a new pass may be on its way.
@@ -436,11 +562,47 @@ impl Session {
     fn presence(&mut self, event: pb::PresenceEvent) {
         if event.present {
             let member = self.state.members.entry(event.participant_id).or_default();
-            member.name = identity::name(&event.public_key);
-            member.key = event.public_key.as_ref().try_into().unwrap_or_default();
+            member.alias = clean_alias(&event.alias);
+            member.user = event.user.as_ref().try_into().unwrap_or_default();
         } else {
             self.close(&event.participant_id);
             self.state.members.remove(&event.participant_id);
+        }
+        self.name_everyone();
+    }
+
+    fn introduce(&mut self) {
+        let alias = self.state.alias.clone();
+        self.send(Body::Profile(pb::Profile { alias }));
+    }
+
+    /// Shows aliases, with a part of the key wherever several people would
+    /// have the same name.
+    fn name_everyone(&mut self) {
+        let shown = |alias: &str, key: &[u8; 32]| match alias {
+            "" => identity::name(key),
+            alias => alias.to_string(),
+        };
+        let own = self.user;
+        let me = std::iter::once((&self.state.alias, &own));
+        let others = self.state.members.values().map(|it| (&it.alias, &it.user));
+        // Someone may be here more than once.
+        let mut owners: HashMap<String, BTreeSet<[u8; 32]>> = HashMap::new();
+        for (alias, key) in me.chain(others) {
+            let name = shown(alias, key).to_lowercase();
+            owners.entry(name).or_default().insert(*key);
+        }
+        let unique = |alias: &str, key: &[u8; 32]| {
+            let name = shown(alias, key);
+            if alias.is_empty() || owners[&name.to_lowercase()].len() == 1 {
+                name
+            } else {
+                format!("{name}#{}", identity::name(key))
+            }
+        };
+        self.state.name = unique(&self.state.alias, &own);
+        for member in self.state.members.values_mut() {
+            member.name = unique(&member.alias, &member.user);
         }
     }
 
@@ -602,6 +764,7 @@ impl Session {
             self.close(&peer);
         }
         self.state.members.clear();
+        self.name_everyone();
     }
 
     pub(crate) fn send(&mut self, body: Body) {
@@ -913,7 +1076,8 @@ mod tests {
             scope: "lobby".into(),
             participant_id: peer.into(),
             present: true,
-            public_key: vec![0xbb; 32].into(),
+            user: vec![0xbb; 32].into(),
+            ..Default::default()
         };
         receive(session, Body::PresenceEvent(event));
     }
@@ -1335,5 +1499,32 @@ mod tests {
             },
         };
         assert_eq!(drain(&mut session), [Output::Chat(expected)]);
+    }
+
+    #[test]
+    fn people_who_share_an_alias_can_be_told_apart() {
+        let mut session = Session::new(Identity::from_seed([7; 32]), None);
+        session.set_alias(" Ann ");
+        assert_eq!(session.state().name, "Ann");
+        let present = |id: &str, key: u8, alias: &str, present| pb::PresenceEvent {
+            scope: String::new(),
+            participant_id: id.into(),
+            present,
+            user: vec![key; 32].into(),
+            alias: alias.into(),
+        };
+        session.presence(present("b", 0xbb, "Bob", true));
+        session.presence(present("c", 0xcc, "ann", true));
+        let own = identity::name(&session.identity.public_key());
+        assert_eq!(session.state().name, format!("Ann#{own}"));
+        assert_eq!(session.state().members["b"].name, "Bob");
+        assert_eq!(session.state().members["c"].name, "ann#cccccccc");
+        // The same person twice is no clash, and neither is nobody.
+        session.presence(present("b2", 0xbb, "Bob", true));
+        assert_eq!(session.state().members["b2"].name, "Bob");
+        session.presence(present("c", 0xcc, "ann", false));
+        assert_eq!(session.state().name, "Ann");
+        session.presence(present("d", 0xdd, "", true));
+        assert_eq!(session.state().members["d"].name, "dddddddd");
     }
 }

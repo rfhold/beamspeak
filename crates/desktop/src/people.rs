@@ -3,10 +3,11 @@
 use std::rc::Rc;
 
 use beamspeak_core::{LinkPhase, Member, State};
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Context, FontWeight, Pixels, div, px, uniform_list};
+use gpui_kit::{App, Context, Div, FontWeight, Pixels, div, px, uniform_list};
 
 use crate::app::BeamSpeak;
 use crate::assets::Glyph;
@@ -23,8 +24,36 @@ impl BeamSpeak {
     pub(crate) fn list_people(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let rows = Rc::clone(&self.people);
         // Only the rows in view are drawn, so a crowd costs nothing extra.
+        let this = cx.entity();
+        let can_remove = self.state.as_ref().is_some_and(|state| state.can_invite);
+        let removing = self.removing;
         let list = uniform_list("people", rows.len(), move |range, _, cx| {
-            rows[range].iter().map(|row| draw(row, cx)).collect()
+            let first = range.start;
+            let rows = rows[range].iter().enumerate();
+            let draw = |(index, row)| {
+                let line = draw(row, cx);
+                let button = match row {
+                    // The user has no entry of their own.
+                    Row::Person(member) if can_remove && member.user != [0; 32] => {
+                        let (this, user) = (this.clone(), member.user);
+                        let sure = removing == Some(user);
+                        let button = Button::new(("remove", first + index))
+                            .xsmall()
+                            .label(if sure { "Sure?" } else { "Remove" });
+                        let button = if sure {
+                            button.danger()
+                        } else {
+                            button.ghost()
+                        };
+                        Some(button.on_click(move |_, _, cx| {
+                            this.update(cx, |this, cx| this.remove_member(user, cx));
+                        }))
+                    }
+                    _ => None,
+                };
+                line.children(button)
+            };
+            rows.map(draw).collect()
         });
         v_flex()
             .w(px(224.))
@@ -53,7 +82,7 @@ pub fn rows(state: &State) -> Vec<Row> {
         .collect()
 }
 
-fn draw(row: &Row, cx: &App) -> impl IntoElement + use<> {
+fn draw(row: &Row, cx: &App) -> Div {
     let theme = cx.theme();
     let line = h_flex().w_full().h(ROW).px_2().gap_2p5();
     let member = match row {

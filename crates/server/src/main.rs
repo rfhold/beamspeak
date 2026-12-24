@@ -6,7 +6,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use beamspeak_protocol::IceServer;
 use beamspeak_relay::Rules;
-use beamspeak_server::{Config, Object, OnChange, Server, Trust, gateway};
+use beamspeak_server::{Config, Members, Object, OnChange, Server, Trust, gateway};
 use beamspeak_tower::{CHANNEL, HEARING, LAYOUT, LIFT, Layout, Lift};
 use clap::{Parser, value_parser};
 use ed25519_dalek::VerifyingKey;
@@ -25,6 +25,21 @@ struct Args {
     /// Without it anyone may join.
     #[arg(long)]
     allowlist: Option<PathBuf>,
+
+    /// Admit only the owners and whoever they invite. This file keeps the list,
+    /// and is created if missing. Until someone owns the server, it prints a
+    /// link that makes one person its owner.
+    #[arg(long, value_name = "FILE", conflicts_with = "allowlist")]
+    members: Option<PathBuf>,
+
+    /// Where users sign in to get a pass from the trusted issuer: the URL of its
+    /// `beamspeak-accounts`.
+    #[arg(long, value_name = "URL", requires = "issuers", default_value = "")]
+    accounts: String,
+
+    /// Turn clients away while this many are connected.
+    #[arg(long, value_name = "COUNT")]
+    max_clients: Option<usize>,
 
     /// Also admit users with a pass from the service with this public key, in
     /// hexadecimal. May be repeated.
@@ -74,8 +89,9 @@ struct Args {
     #[arg(long, value_name = "FILE")]
     tower: Option<PathBuf>,
 
-    /// Let the user with this public key, in hexadecimal, rearrange the tower
-    /// from the 3D client. That changes the file. May be repeated.
+    /// Let the user with this public key, in hexadecimal, invite others with
+    /// `--members`, and rearrange the tower from the 3D client, which changes
+    /// its file. May be repeated.
     #[arg(long = "owner", value_name = "KEY", value_parser = Trust::parse_issuer)]
     owners: Vec<VerifyingKey>,
 
@@ -130,12 +146,21 @@ async fn main() -> Result<()> {
         None => HashSet::new(),
     };
     let trust = if args.allowlist.is_none() && args.issuers.is_empty() {
-        println!("no allowlist or trusted issuer: anyone may join");
+        if args.members.is_none() {
+            println!("no allowlist, members or trusted issuer: anyone may join");
+        }
         Trust::Anyone
     } else {
         let issuers = args.issuers;
         Trust::Only { keys, issuers }
     };
+    let open = |path: &PathBuf| Members::open(path).with_context(|| path.display().to_string());
+    let members = args.members.as_ref().map(open).transpose()?;
+    let owner_code = match &members {
+        Some(members) if args.owners.is_empty() => members.invite_owner()?,
+        _ => None,
+    };
+    let public_address = args.addresses.first().cloned();
     let layout = match &args.tower {
         Some(path) => Some(load_tower(path).with_context(|| path.display().to_string())?),
         None => None,
@@ -171,6 +196,9 @@ async fn main() -> Result<()> {
     let config = Config {
         relay: (!args.direct_voice).then_some(relay),
         trust,
+        members: members.map(Arc::new),
+        accounts: args.accounts.trim_end_matches('/').into(),
+        max_clients: args.max_clients,
         addresses: args.addresses,
         ice_servers: args.ice_servers,
         gateway: (!gateway.neighbors.is_empty()).then_some(gateway),
@@ -190,6 +218,19 @@ async fn main() -> Result<()> {
     }
     if !addr.ip().is_loopback() {
         println!("warning: connections are not encrypted; use a TLS proxy on untrusted networks");
+    }
+    if let Some(code) = owner_code {
+        let server = match public_address {
+            Some(address) => match address.strip_suffix(":443") {
+                Some(host) => format!("wss://{host}"),
+                None => format!("ws://{address}"),
+            },
+            None => format!("ws://{addr}"),
+        };
+        println!(
+            "become the owner: {}",
+            beamspeak_protocol::invite_link(&server, &code)
+        );
     }
     if let Some(dir) = args.web_dir {
         serve_web(dir, args.web_addr).await?;

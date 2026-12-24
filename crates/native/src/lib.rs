@@ -10,6 +10,7 @@ mod device;
 mod engine;
 mod hex;
 mod link;
+mod sign_in;
 mod socket;
 #[cfg(feature = "speech-model")]
 mod speech_model;

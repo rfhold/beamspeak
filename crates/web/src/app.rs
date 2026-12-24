@@ -3,8 +3,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use beamspeak_browser::{Config, Engine, load_identity};
-use beamspeak_core::{Client, Identity, TICK};
+use beamspeak_browser::{
+    Config, Engine, SignIn, load_alias, load_identity, parse_hex, returned, save_alias, window,
+};
+use beamspeak_core::{Client, Identity, Status, TICK, parse_server};
 use gloo_timers::callback::Interval;
 use wasm_bindgen::JsCast;
 use web_sys::{Element, Event, HtmlInputElement, KeyboardEvent};
@@ -17,6 +19,8 @@ struct App {
     page: Page,
     /// Present while connected or trying to be.
     engine: Option<Engine>,
+    /// Whether connecting includes signing in, because the user just asked for it.
+    sign_in: bool,
 }
 
 #[derive(Clone)]
@@ -25,10 +29,15 @@ struct Handle(Rc<RefCell<App>>);
 pub fn start() -> Result<(), String> {
     let app = Handle(Rc::new(RefCell::new(App {
         identity: load_identity()?,
-        page: Page::new(),
+        page: Page::new(&load_alias()),
         engine: None,
+        sign_in: false,
     })));
     app.listen();
+    if let Some(sign_in) = returned() {
+        page::restore_form();
+        app.connect(Some(sign_in));
+    }
     let refresh = move || app.0.borrow_mut().refresh();
     Interval::new(TICK.as_millis() as u32, refresh).forget();
     Ok(())
@@ -40,7 +49,7 @@ impl Handle {
             let app = self.clone();
             page::on_submit(id, move || action(&app));
         };
-        on_submit("connect", Self::connect);
+        on_submit("connect", |app| app.connect(None));
         on_submit("new-channel", Self::enter_channel);
         on_submit("composer", Self::say);
 
@@ -48,8 +57,19 @@ impl Handle {
             let app = self.clone();
             listen(id, event, move |_: Event| action(&app));
         };
-        on("visit", "click", |_| page::visit_tower());
+        on("visit", "click", |_| {
+            save_alias(&page::alias());
+            page::visit_tower();
+        });
         on("leave", "click", Self::leave);
+        on("sign-in", "click", |app| {
+            if let Some(engine) = &app.0.borrow().engine {
+                sign_in(engine);
+            }
+        });
+        on("invite", "click", |app| app.update(Client::create_invite));
+        on("dismiss", "click", |app| app.update(Client::dismiss_invite));
+        on("copy", "click", |_| page::copy_invite());
         on("voice", "click", Self::toggle_voice);
         on("mute", "click", Self::toggle_mute);
         on("microphone", "change", |app| {
@@ -78,6 +98,22 @@ impl Handle {
             }
         });
         let app = self.clone();
+        listen("people", "click", move |event: Event| {
+            let target = event.target().map(|target| target.unchecked_into());
+            let button = target.and_then(|it: Element| it.closest("button").ok()?);
+            let Some(button) = button else {
+                return;
+            };
+            let name = button.get_attribute("data-name").unwrap_or_default();
+            let question = format!("Remove {name} from this server? They would need a new invite.");
+            let user = button.get_attribute("data-user").unwrap_or_default();
+            if let Some(user) = parse_hex(&user).and_then(|user| user.try_into().ok())
+                && window().confirm_with_message(&question).unwrap_or(false)
+            {
+                app.update(|client| client.remove_member(user));
+            }
+        });
+        let app = self.clone();
         listen("text", "keydown", move |event: KeyboardEvent| {
             // While composing, Enter accepts what an input method suggests.
             if event.key() == "Enter" && !event.shift_key() && !event.is_composing() {
@@ -103,20 +139,26 @@ impl Handle {
         });
     }
 
-    fn connect(&self) {
+    fn connect(&self, sign_in: Option<SignIn>) {
         let value = |id| get::<HtmlInputElement>(id).value().trim().to_string();
         let (url, through) = (value("server"), value("through"));
+        let alias = page::alias();
+        save_alias(&alias);
         let mut app = self.0.borrow_mut();
+        // Whoever comes back without success should not be sent there again.
+        app.sign_in = sign_in.is_none();
         let started = Engine::start(Config {
             url: url.clone(),
             through: Some(through).filter(|through| !through.is_empty()),
             identity: app.identity.clone(),
+            sign_in,
+            alias,
             direct_voice: get::<HtmlInputElement>("direct").checked(),
             hearing: None,
         });
         match started {
             Ok(engine) => {
-                app.page.open(&url);
+                app.page.open(&parse_server(&url).0);
                 let channel = app.page.first_channel();
                 engine.update(|client| client.join(&channel));
                 app.engine = Some(engine);
@@ -178,6 +220,12 @@ impl Handle {
     }
 }
 
+/// Leaves for the page where the user signs in.
+fn sign_in(engine: &Engine) {
+    page::save_form();
+    engine.sign_in();
+}
+
 impl App {
     /// Shows what has changed.
     fn refresh(&mut self) {
@@ -189,7 +237,13 @@ impl App {
         }
         // Fails only without an engine.
         if engine.state.has_changed().unwrap_or(false) || self.page.is_blank() {
-            self.page.show(&engine.state.borrow_and_update());
+            let state = engine.state.borrow_and_update().clone();
+            self.page.show(&state);
+            match state.status {
+                Status::Online => self.sign_in = false,
+                Status::SignIn(_) if std::mem::take(&mut self.sign_in) => sign_in(engine),
+                _ => {}
+            }
         }
         if engine.microphones.has_changed().unwrap_or(false) {
             page::list_microphones(&engine.microphones.borrow_and_update());

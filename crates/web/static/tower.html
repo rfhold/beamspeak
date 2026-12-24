@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; connect-src 'self' ws: wss:; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; connect-src 'self' ws: wss: https: http://localhost:*; form-action 'none'; base-uri 'none'">
 <title>BeamSpeak tower</title>
 <link rel="stylesheet" href="style.css">
 <script type="module" src="tower.js"></script>
@@ -11,7 +11,7 @@
 <body class="tower">
 <!-- The 3D client, which draws everything itself. The page at index.html is the one for assistive technology. -->
 <p id="problem" role="alert">Loading the tower</p>
-<canvas id="tower" aria-label="The tower. For text and assistive technology, use the plain client."></canvas>
+<div id="view"><canvas id="tower" aria-label="The tower. For text and assistive technology, use the plain client."></canvas></div>
 <div id="playback" hidden></div>
 </body>
 </html>

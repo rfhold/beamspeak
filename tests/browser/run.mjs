@@ -2,6 +2,10 @@
 // real server and native probe. Run through scripts/test-browser.sh.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join as joinPath } from "node:path";
 import { launch, sleep, until } from "./firefox.mjs";
 
 const PORT = 18792;
@@ -263,11 +267,55 @@ async function directTests(page) {
   step("direct voice works as both offerer and answerer");
 }
 
+// On a server that admits only its owner and whoever they invite.
+async function inviteTests(web) {
+  const page = await firefox.page(web);
+  await until("form", () => page.eval(`document.activeElement?.id === "server"`));
+  await page.eval(`void localStorage.setItem("beamspeak.identity", "${hex(owner.d)}")`);
+  await page.reload();
+  await join(page);
+  await page.click("#invite");
+  const link = await until("invite", () => page.eval(`document.getElementById("link").value`));
+  // Without TLS there is no telling where the web client is.
+  const code = link.slice(link.indexOf("#"));
+  await page.eval("localStorage.clear()");
+
+  const guest = await firefox.page(`${web}${code}`);
+  await until("form", () => guest.eval(`document.activeElement?.id === "server"`));
+  assert.equal(await guest.eval("location.hash"), "", "the code leaves the address bar");
+  assert.ok((await guest.eval(`document.getElementById("server").value`)).endsWith(code));
+  await guest.selectAll();
+  await guest.keys(link);
+  await guest.click("#alias");
+  await guest.keys("Ann", "Enter");
+  await online(guest);
+  assert.equal(await nameOf(guest), "Ann");
+  assert.equal(await guest.eval(`document.getElementById("inviting").hidden`), true);
+  await until("alias", async () => (await page.text("people")).includes("Ann"));
+
+  await guest.reload();
+  await join(guest);
+  assert.equal(await nameOf(guest), "Ann", "the alias is remembered");
+  await guest.eval("localStorage.clear()");
+  await guest.reload();
+  await until("form", () => guest.eval(`document.activeElement?.id === "server"`));
+  await guest.selectAll();
+  await guest.keys(link, "Enter");
+  await until("refusal", async () =>
+    guest.eval(`document.body.textContent.includes("already used")`));
+  await guest.close();
+  await page.close();
+  step("an invite lets one person in, under a name of their choice");
+}
+
+const owner = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
+const hex = (part) => Buffer.from(part, "base64url").toString("hex");
+const folder = mkdtempSync(joinPath(tmpdir(), "beamspeak-invites-"));
+
 let firefox;
 try {
   let server = await serve();
   firefox = await launch(18794, prefs);
-  console.log(`# Firefox ${firefox.version}`);
   const page = await firefox.page(`http://127.0.0.1:${WEB}/`);
   await join(page);
   const identity = await nameOf(page);
@@ -353,6 +401,10 @@ try {
   server = await serve("--direct-voice");
   await directTests(await firefox.page(`http://127.0.0.1:${WEB}/`));
   await server.stop();
+
+  server = await serve("--owner", hex(owner.x), "--members", joinPath(folder, "members"));
+  await inviteTests(`http://127.0.0.1:${WEB}/`);
+  await server.stop();
   server = await serve();
   await firefox.close();
 
@@ -375,6 +427,7 @@ try {
 } finally {
   await firefox?.close();
   for (const child of children) child.kill();
+  rmSync(folder, { recursive: true, force: true });
 }
 await sleep(100);
 process.exit();

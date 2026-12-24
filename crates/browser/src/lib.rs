@@ -12,6 +12,7 @@ mod engine;
 mod identity;
 mod link;
 mod microphone;
+mod sign_in;
 mod socket;
 mod voice_meter;
 
@@ -19,7 +20,8 @@ use wasm_bindgen::prelude::*;
 use web_sys::{Document, Window};
 
 pub use engine::{Config, Engine};
-pub use identity::load_identity;
+pub use identity::{load_alias, load_identity, parse_hex, save_alias};
+pub use sign_in::{SignIn, gave_up, returned};
 
 pub fn window() -> Window {
     web_sys::window().expect("this runs in a page")

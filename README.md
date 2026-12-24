@@ -16,6 +16,7 @@ join its channel.
 | `crates/browser` | Runs `core` on browser networking, WebRTC and sound |
 | `crates/native` | Runs `core` on desktop networking, WebRTC and sound devices |
 | `crates/relay` | Passes voice on to whoever is near. Part of the server, or for games to build in |
+| `crates/accounts` | Service for accounts with passkeys, shared by several servers |
 | `crates/pass` | Lets a central service vouch for users of many servers |
 | `crates/voice` | Voice detection, jitter buffer, proximity, Opus, mixing |
 | `crates/protocol` | Messages generated from `proto/` |
@@ -56,6 +57,42 @@ cancellation.
 If your voice is cut off, or silence is not, measure your microphone with
 `cargo run -p beamspeak-desktop -- --check-mic` and set `--gate` between the
 quiet level and your speaking level.
+
+## Names and invites
+
+Everyone can choose a name when connecting. The client remembers it and uses it
+on every server. Where two people in a channel share a name, both are shown with
+the start of their key.
+
+`--members FILE` makes a server that only its owners, and whoever they invite,
+can use. When it starts without an owner, it prints a link that makes one person
+the owner. Owners get an "Invite someone" button in the desktop and browser
+clients, and can remove people there. An invite link lets in one person within 7
+days. It opens the browser client, or can be entered as the server's address in
+any client.
+
+## Accounts
+
+By default, a user is a device: each has a key of its own. With
+`beamspeak-accounts`, users have an account with passkeys instead, and use it on
+all of their devices and on several servers:
+
+```sh
+cargo run -p beamspeak-accounts -- public-key
+cargo run -p beamspeak-accounts -- serve --url http://localhost:8082 --domain localhost \
+  --server ws://127.0.0.1:8080
+cargo run -p beamspeak-server -- --web-dir target/web \
+  --trust-issuer PUBLIC_KEY --accounts http://localhost:8082
+```
+
+Connecting then includes signing in, once per device. The desktop and 3D
+clients open the browser for that. On the service's page, users can add passkeys,
+sign out devices, and get a link and QR code for using their account on another
+device, such as a phone.
+
+Whoever runs the service can `list` accounts, `block` them, and `recover` one
+whose passkeys are lost, which prints a link for making a new one. `--domain` is
+what passkeys belong to: changing it makes all of them useless.
 
 ## The tower
 
@@ -132,17 +169,49 @@ cargo run -p beamspeak-desktop -- ws://SERVER:8080
   that when connecting. This may need `--ice-server turn:HOST:3478,USER,PASSWORD`,
   which is untested.
 
+- `--max-clients COUNT` limits how many can be connected to an open server.
+
+## Packages and deployment
+
+These need [just](https://just.systems):
+
+```sh
+just package arch      # the desktop and 3D clients, into target/packages
+just web
+just package debian    # the clients, and the server with its browser client; needs Docker
+just publish linux     # uploads the clients to Forgejo; needs FORGEJO_ACCESS_TOKEN
+just deploy            # installs the server package on the machine behind beamspeak.io
+```
+
+The packages install the clients as `beamspeak` and `beamspeak-tower`. macOS has
+a place in these commands but no package yet.
+
+`infra/pulumi` describes one Hetzner machine, its DNS records and what runs on it:
+both servers and the account service, each as a user of its own, and Caddy for
+TLS. `just deploy` needs the tokens for Hetzner, Cloudflare and the Pulumi
+backend, and must run from an address in `adminCidrs`. The private server's tower
+has the public one in it, never the other way around.
+
 ## Security
 
 - A user is an Ed25519 key. By default anyone may join; restrict that with
   `--allowlist FILE`, one key per line from `beamspeak-desktop --show-key`.
 - For many servers with one central service, start them with
   `--trust-issuer KEY`. The service then signs short-lived passes with
-  `beamspeak_pass::Issuer`. Programs built on `crates/native` can show passes;
-  the desktop, browser and 3D clients cannot yet.
+  `beamspeak_pass::Issuer`. `crates/accounts` does this, and
+  programs built on `crates/native` can show passes from other services.
 - Logins are bound to the address the user connected to, so a malicious server
   cannot pass them on to another.
-- Displayed names are the first 8 digits of a key and can be imitated.
+- Names prove nothing. Anyone can choose any name, or make a key that starts with
+  the same 8 digits as another.
+- Whoever gets hold of an unused invite link can use it, and whoever sees the
+  server's log before you can become the owner.
+- Whoever has the account service's `issuer.key` can be anyone on its servers.
+- Devices that were signed out, and accounts that were blocked, can stay for up
+  to 15 minutes. While the service is down, nobody can log in, and those who are
+  connected drop out within 15 minutes.
+- Anyone can make any number of accounts, so blocking one does not keep a person
+  away.
 - Connections are unencrypted without a TLS proxy. Voice is always encrypted,
   but its keys are exchanged through the server, so the server must be trusted.
 - Only whoever runs the server sees your IP address. Clients refuse voice on

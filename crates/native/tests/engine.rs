@@ -93,6 +93,7 @@ impl User {
     ) -> Self {
         let (audio, recorder) = ToneAudio::new(hz);
         let engine = Engine::start(Config {
+            alias: String::new(),
             url: format!("ws://{server}"),
             through,
             identity: Identity::generate().unwrap(),
@@ -171,10 +172,11 @@ async fn passes_keep_a_user_online_and_bring_them_back() {
     let user = identity.public_key();
     let pass = |ms| {
         let expires = SystemTime::now() + Duration::from_millis(ms);
-        issuer.issue(user, &[&url], expires)
+        issuer.issue(user, None, &[&url], expires)
     };
     let (audio, recorder) = ToneAudio::new(440.0);
     let engine = Engine::start(Config {
+        alias: String::new(),
         url: url.clone(),
         through: None,
         identity,

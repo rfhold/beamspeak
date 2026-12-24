@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- A second line of defence: nothing in a message can run or load anything. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self' ws: wss:; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self' ws: wss: https: http://localhost:*; form-action 'none'; base-uri 'none'">
 <title>BeamSpeak</title>
 <link rel="stylesheet" href="style.css">
 <script type="module" src="main.js"></script>
@@ -14,9 +14,11 @@
   <form id="connect">
     <h1>BeamSpeak</h1>
     <p>Talk and write with everyone on a server.</p>
-    <label for="server">Server address</label>
+    <label for="alias">Your name <span class="hint">(optional)</span></label>
+    <input id="alias" placeholder="What others call you" maxlength="32" autocomplete="nickname">
+    <label for="server">Server address or invite link</label>
     <!-- Browsers would take anything else for a path on this site. -->
-    <input id="server" placeholder="ws://host:8080" pattern="\s*wss?://.+" title="ws://host:port or wss://host" autocapitalize="off" spellcheck="false" required>
+    <input id="server" placeholder="ws://host:8080" pattern="\s*(wss?|https)://.+" title="ws://host:port, wss://host or an invite link" autocapitalize="off" spellcheck="false" required>
     <label for="through">Through <span class="hint">(optional)</span></label>
     <input id="through" placeholder="ws://host:8080" pattern="\s*(wss?://.+)?" title="ws://host:port or wss://host" autocapitalize="off" spellcheck="false" aria-describedby="through-hint">
     <p id="through-hint" class="hint">Another server to connect by way of, so that this one cannot see your IP address. Whoever runs it can read your messages.</p>
@@ -48,6 +50,17 @@
         <input id="channel" placeholder="Join a channel" aria-label="Join a channel" maxlength="64" autocapitalize="off" autocomplete="off">
       </form>
     </nav>
+    <section id="inviting" aria-label="Invite" hidden>
+      <button id="invite"><i class="icon plus"></i>Invite someone</button>
+      <div id="invitation" hidden>
+        <label for="link">Lets one person in, within 7 days:</label>
+        <input id="link" readonly>
+        <div class="buttons">
+          <button id="copy" class="primary">Copy link</button>
+          <button id="dismiss">Close</button>
+        </div>
+      </div>
+    </section>
     <section id="controls" aria-label="Your voice">
       <div class="myself">
         <span id="me"></span>
@@ -70,7 +83,10 @@
       <h1 id="title"></h1>
       <span id="count"></span>
     </header>
-    <p id="trouble" role="alert" hidden></p>
+    <div id="notice" hidden>
+      <p id="trouble" role="alert"></p>
+      <button id="sign-in" class="primary">Sign in</button>
+    </div>
     <div class="messages">
       <div id="logs"></div>
       <button id="latest" title="Jump to latest" aria-label="Jump to latest" hidden><i class="icon down"></i></button>

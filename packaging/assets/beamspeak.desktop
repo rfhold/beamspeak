@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=BeamSpeak
+Comment=Text chat and voice
+Exec=beamspeak
+Icon=beamspeak
+Categories=Network;Chat;
+StartupWMClass=beamspeak

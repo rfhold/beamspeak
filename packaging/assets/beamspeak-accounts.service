@@ -1,0 +1,30 @@
+[Unit]
+Description=BeamSpeak accounts
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# Sets BEAMSPEAK_ACCOUNTS_ARGS.
+EnvironmentFile=/etc/beamspeak/accounts.env
+LoadCredential=issuer.key:/etc/beamspeak/issuer.key
+ExecStart=/usr/bin/beamspeak-accounts --data /var/lib/beamspeak-accounts --issuer-key %d/issuer.key serve $BEAMSPEAK_ACCOUNTS_ARGS
+Restart=always
+RestartSec=2
+DynamicUser=yes
+StateDirectory=beamspeak-accounts
+StateDirectoryMode=0700
+LimitNOFILE=65536
+# Cloud metadata, which includes the machine's keys.
+IPAddressDeny=169.254.0.0/16
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

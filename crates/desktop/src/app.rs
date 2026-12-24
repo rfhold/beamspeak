@@ -43,11 +43,14 @@ pub struct BeamSpeak {
     pub(crate) logs: HashMap<String, Log>,
     pub(crate) server: Entity<InputState>,
     pub(crate) through: Entity<InputState>,
+    pub(crate) alias: Entity<InputState>,
     pub(crate) direct_voice: bool,
     pub(crate) new_channel: Entity<InputState>,
     pub(crate) message: Entity<TextareaState>,
+    /// Whom to remove if the user confirms it.
+    pub(crate) removing: Option<[u8; 32]>,
     pub(crate) people_scroll: UniformListScrollHandle,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 5],
 }
 
 impl BeamSpeak {
@@ -68,6 +71,11 @@ impl BeamSpeak {
                 .placeholder("ws://host:8080")
                 .default_value(start.through.unwrap_or_default())
         });
+        let alias = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("What others call you")
+                .default_value(start.alias)
+        });
         let new_channel = cx.new(|cx| InputState::new(window, cx).placeholder("Join a channel"));
         let message = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -85,7 +93,8 @@ impl BeamSpeak {
                 cx.notify();
             }
         };
-        let (connect, also_connect, enter, say) = (
+        let (connect, also_connect, connect_as, enter, say) = (
+            on_enter(Self::connect),
             on_enter(Self::connect),
             on_enter(Self::connect),
             on_enter(Self::enter_channel),
@@ -97,6 +106,9 @@ impl BeamSpeak {
             }),
             cx.subscribe_in(&through, window, move |this, _, event, window, cx| {
                 also_connect(this, event, window, cx)
+            }),
+            cx.subscribe_in(&alias, window, move |this, _, event, window, cx| {
+                connect_as(this, event, window, cx)
             }),
             cx.subscribe_in(&new_channel, window, move |this, _, event, window, cx| {
                 enter(this, event, window, cx)
@@ -126,7 +138,9 @@ impl BeamSpeak {
             logs: HashMap::new(),
             server,
             through,
+            alias,
             direct_voice: start.direct_voice,
+            removing: None,
             new_channel,
             message,
             people_scroll: UniformListScrollHandle::new(),
@@ -163,7 +177,7 @@ impl BeamSpeak {
                 }
                 self.log(&state.channel, cx);
                 self.people = rows(&state).into();
-                self.state = Some(state);
+                self.state = Some(*state);
             }
             Update::Chat(chat) => {
                 self.log(&chat.channel, cx).add(chat.entry, cx);
@@ -200,6 +214,7 @@ impl BeamSpeak {
         self.send(Command::Connect {
             server,
             channel: self.channels[0].clone(),
+            alias: self.alias.read(cx).value().trim().to_string(),
             through: Some(through).filter(|through| !through.is_empty()),
             direct_voice: self.direct_voice,
         });
@@ -267,6 +282,28 @@ impl BeamSpeak {
         {
             self.send(Command::SetMuted(!state.muted));
         }
+    }
+
+    pub(crate) fn sign_in(&mut self) {
+        self.send(Command::SignIn);
+    }
+
+    /// Asks once more before doing it.
+    pub(crate) fn remove_member(&mut self, user: [u8; 32], cx: &mut Context<Self>) {
+        if self.removing.take() == Some(user) {
+            self.send(Command::RemoveMember(user));
+        } else {
+            self.removing = Some(user);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn invite(&mut self) {
+        self.send(Command::Invite);
+    }
+
+    pub(crate) fn dismiss_invite(&mut self) {
+        self.send(Command::DismissInvite);
     }
 
     pub(crate) fn toggle_captions(&mut self) {

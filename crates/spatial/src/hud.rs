@@ -232,7 +232,8 @@ impl Controls<'_, '_> {
                 !self.on_lift() && away
             }
             Action::Arrange => self.tower.writable,
-            Action::Lift(_) | Action::Say => state.is_online(),
+            Action::Say => state.is_online() || matches!(state.status, Status::SignIn(_)),
+            Action::Lift(_) => state.is_online(),
         }
     }
 
@@ -256,7 +257,10 @@ impl Controls<'_, '_> {
             Action::Lift(floor) => tower.send_lift(client, floor),
             Action::Call => tower.send_lift(client, self.here()),
             Action::Arrange => self.arranging.toggle(),
-            Action::Say => self.typing.0 = Some(String::new()),
+            Action::Say if self.client.0.state.borrow().is_online() => {
+                self.typing.0 = Some(String::new());
+            }
+            Action::Say => self.client.0.sign_in(),
         }
     }
 }
@@ -293,7 +297,7 @@ fn press_keys(mut events: MessageReader<KeyboardInput>, mut controls: Controls) 
             continue;
         }
         // What cannot be sent stays, so that it can be sent later.
-        let ready = !event.repeat && controls.offers(Action::Say);
+        let ready = !event.repeat && controls.client.0.state.borrow().is_online();
         let Some(line) = &mut controls.typing.0 else {
             continue;
         };
@@ -330,6 +334,10 @@ fn show_place(
     let trouble = state.status.trouble();
     let (text, color) = if let Some(trouble) = trouble {
         let refused = matches!(state.status, Status::Refused(_));
+        let trouble = match state.status {
+            Status::SignIn(_) => format!("{trouble} Press Enter to open that page."),
+            _ => trouble,
+        };
         (trouble, if refused { RED } else { AMBER })
     } else if !state.is_online() {
         ("Connecting".into(), MUTED)

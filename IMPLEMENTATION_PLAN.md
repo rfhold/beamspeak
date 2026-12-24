@@ -126,6 +126,43 @@ servers check offline.
   `Host` header is not used, because a malicious server could set it.
 - **An allowlisted key needs no pass.**
 
+A server can also keep members of its own, whom its owners let in with invites
+that work once and expire. The list is a text file that the server rewrites; an
+invite counts as spent only once that is saved. The first owner comes from a
+link in the log, as accounts do not exist before the service runs.
+
+### Accounts
+
+`crates/accounts` is such a service. Its accounts are nothing but passkeys.
+
+- **Passkeys link device keys, and devices log in.** So the login, gateways and
+  games stay as they were, and only one web page deals with passkeys. A pass
+  names the account, which servers then take as the user.
+- **Native clients leave signing in to the user's browser.** It returns a code to
+  a port on 127.0.0.1. The service sends codes nowhere else but to its servers'
+  own pages, and each works only for the key that asked. So sending someone a
+  sign-in link gains nothing.
+- **Asking for a pass needs no proof**, as passes are useless without the key.
+- **Clients check what servers ask for**: the service must have an `https`
+  address, and its pass must name the server, or the server does not get it.
+- **Passkeys belong to beamspeak.io**, the parent of all hosts, but only
+  id.beamspeak.io can use them, because the service checks where they were used.
+
+Aliases are what users say they are called. They come from the client at each
+login, so they need no accounts. Clients add digits of the key to those that
+clash, and servers refuse invisible characters that would hide a clash.
+
+## Deployment
+
+`infra/pulumi` runs two servers on beamspeak.io: `private`, by invitation, and
+`public`, for anyone with an account, up to a limit. They share a small machine
+with the account service, which costs half as much as two. Each runs as a user of
+its own, but whoever breaks out of one could reach all. Caddy
+serves the browser client and passes on WebSockets on one domain, so an invite
+link is all that a guest needs. DNS does not go through Cloudflare's proxy,
+which would not carry voice. The private server is the gateway to the public one
+and never the reverse, as a gateway can act as its users.
+
 ## Decisions
 
 - **The desktop client is drawn by GPUI Kit, the browser client is HTML.** GPUI
@@ -165,6 +202,9 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 | --- | --- |
 | Client rules: calling, retrying, reconnecting | `crates/core/src/session.rs` |
 | Login attacks (replayed, forged, passed on), allowlist, passes, scopes, floods, stuck clients | `crates/server/tests/server.rs` |
+| Invites work once and survive restarts, aliases reach others, a full server | `crates/server/tests/server.rs`, `crates/server/src/members.rs` |
+| An invite link and an alias in Firefox | `scripts/test-browser.sh` |
+| Accounts in Firefox with a pretend security key: web and native sign-in, several devices, signing out, recovery, removal, blocking | `tests/browser/accounts.mjs` |
 | Loss, reordering, jitter (simulated), mixing | `crates/voice` |
 | Voice, mute, mesh, proximity, server restart over real WebRTC | `crates/native/tests/engine.rs` |
 | Tower rules: walls, lift, seats, who hears whom, changing the layout | `crates/tower` |
@@ -189,14 +229,14 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 - The relay was measured only on one machine over loopback, with the simulated
   players running on it too: 2,000 players, 8 voices each, 800,000 packets/s on
   8 workers. Real networks, packet loss and long runs are untested.
-- The bundled clients have no way to get a pass, and no central service exists.
+- Passkeys were tested only with a pretend security key in Firefox.
+- The account service does not limit how often someone may ask.
 - No measurements of latency or capacity of the mesh.
 - No security review.
 - Captions were tested with one 8 second recording, not with real microphones.
 - Disconnecting waits for a speech model that is still loading.
 - The relay limits voices by distance without knowing the tower's walls, so
   people behind them can take up slots.
-- Visits to servers that require a pass fail, as the bundled clients have none.
 - Voice to other servers must be at the IP address the home server connects to.
 - Never tested: the 3D page on weak graphics hardware.
 - Never tested: touch screens, input methods, real screen readers.

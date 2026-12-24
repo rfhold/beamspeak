@@ -32,6 +32,10 @@ message Envelope {
     ObjectEvent object_event = 32;
     UtterancePublish utterance_publish = 33;
     UtteranceEvent utterance_event = 34;
+    Profile profile = 35;
+    InviteCreate invite_create = 36;
+    Invite invite = 37;
+    MemberRemove member_remove = 38;
   }
 }
 
@@ -47,6 +51,9 @@ message ServerHello {
   repeated string capabilities = 2;
   // Random and single-use: valid only for this connection attempt.
   bytes challenge = 3;
+  // Where users get the passes that this server asks for, as an "https://" URL
+  // without a path. Empty if it asks for none, or does not know.
+  string accounts = 5;
   reserved 4;
   reserved "server_id";
 }
@@ -68,16 +75,21 @@ message AuthProof {
   // connected to that, as in address. That server can read and change
   // everything but voice, so servers may turn such logins down.
   string gateway = 4;
+  // The code of an Invite, for servers that do not know the user yet.
+  string invite = 5;
 }
 
 // Permission to use some servers, from a service that they trust.
 message Pass {
-  // The user who may use it.
+  // The key that must be proven along with it.
   bytes public_key = 1;
   // Addresses as in AuthProof.
   repeated string servers = 2;
   // Unix time in milliseconds.
   uint64 expires_ms = 3;
+  // Who holds the key: 32 bytes that are the same for all of their keys.
+  // Empty if the key is all there is to them.
+  bytes account = 4;
 }
 
 message SignedPass {
@@ -102,6 +114,33 @@ message SessionReady {
   // it has no relay, so that voice would have to go directly between
   // participants and show them each other's IP addresses.
   uint32 relayed_voices = 4;
+  // Whether this user may send InviteCreate and MemberRemove.
+  bool can_invite = 5;
+  // Who the server takes the recipient for, as in PresenceEvent.
+  bytes user = 6;
+}
+
+// What others should call the sender. Lasts as long as the connection.
+message Profile {
+  // Up to 32 characters, without control characters or "#". Not unique, and
+  // proof of nothing. Empty for none.
+  string alias = 1;
+}
+
+// Asks for a way to let one more user in.
+message InviteCreate {}
+
+message Invite {
+  // Admits the first user who logs in with it, until removed.
+  string code = 1;
+  // Unix time in milliseconds.
+  uint64 expires_ms = 2;
+}
+
+// Takes back what an Invite gave.
+message MemberRemove {
+  // As in PresenceEvent.
+  bytes user = 1;
 }
 
 message IceServer {
@@ -212,13 +251,17 @@ message IceCandidate {
   optional string username_fragment = 4;
 }
 
-// A participant entered or left a scope the recipient is in.
+// A participant entered or left a scope the recipient is in, or changed their
+// alias there.
 message PresenceEvent {
   string scope = 1;
   string participant_id = 2;
   bool present = 3;
-  // Verified Ed25519 key of the participant; stable across sessions.
-  bytes public_key = 4;
+  // Verified, and stable across sessions: the account in their pass, or else
+  // their Ed25519 key.
+  bytes user = 4;
+  // As in Profile.
+  string alias = 5;
 }
 
 // Has this server connect to another one on the client's behalf, so that the

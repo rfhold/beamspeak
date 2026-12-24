@@ -7,9 +7,10 @@ use beamspeak_protocol as pb;
 use beamspeak_protocol::{Body, Envelope, Message};
 use beamspeak_voice::proximity::{Gains, Hearing, Pose};
 
+use crate::accounts::PassProblem;
 use crate::identity::Identity;
 use crate::session::{Call, Output, Session, TICK};
-use crate::state::{Member, State, Status};
+use crate::state::{Member, State};
 
 /// A channel on some server.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -53,6 +54,22 @@ pub struct Client {
     utterances: u64,
     /// The utterance that is being transcribed.
     captioned: Option<u64>,
+    alias: String,
+    /// By the URL of the service they are from.
+    passes: BTreeMap<String, Pass>,
+}
+
+/// How long to use a pass before getting the next. They last longer.
+const RENEWAL: Duration = Duration::from_secs(5 * 60);
+const RENEWAL_RETRY: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct Pass {
+    pass: Option<Vec<u8>>,
+    /// The tick at which to get another.
+    due: u64,
+    /// Whether that is happening.
+    requested: bool,
 }
 
 /// A session with a server behind the gateway.
@@ -90,6 +107,8 @@ impl Client {
             last_tunnel: 0,
             utterances: 0,
             captioned: None,
+            alias: String::new(),
+            passes: BTreeMap::new(),
         }
     }
 
@@ -156,22 +175,23 @@ impl Client {
     /// Everyone on every visit.
     fn met(&self) -> Vec<Met<'_>> {
         let main = self.main().state().members.values();
-        let mut here: HashSet<_> = main.map(|member| member.key).collect();
-        here.insert(self.identity.public_key());
+        let mut here: HashSet<_> = main.map(|member| member.user).collect();
+        here.insert(self.main().user());
+        here.extend(self.visits.iter().map(|visit| visit.session.user()));
         let mut met: Vec<Met> = Vec::new();
         let mut loudest: HashMap<[u8; 32], usize> = HashMap::new();
         for visit in &self.visits {
             for (id, member) in &visit.session.state().members {
                 let gains = self.gains_at(visit.places.get(id)) * member.volume.unwrap_or(1.0);
-                let known = here.contains(&member.key);
+                let known = here.contains(&member.user);
                 let mut chosen = !known;
-                if chosen && let Some(&rival) = loudest.get(&member.key) {
+                if chosen && let Some(&rival) = loudest.get(&member.user) {
                     let rival: &mut Met = &mut met[rival];
                     chosen = gains.left + gains.right > rival.gains.left + rival.gains.right;
                     rival.chosen = !chosen;
                 }
                 if chosen {
-                    loudest.insert(member.key, met.len());
+                    loudest.insert(member.user, met.len());
                 }
                 met.push(Met {
                     known,
@@ -296,6 +316,37 @@ impl Client {
         self.main_mut().set_muted(muted);
     }
 
+    /// See [`Session::set_alias`]. It is the same everywhere.
+    pub fn set_alias(&mut self, alias: &str) {
+        self.alias = alias.into();
+        self.main_mut().set_alias(alias);
+        for visit in &mut self.visits {
+            visit.session.set_alias(alias);
+        }
+        self.settle();
+    }
+
+    /// See [`Session::set_invite`]. It is for the main channel's server.
+    pub fn set_invite(&mut self, code: String) {
+        self.main_mut().set_invite(code);
+    }
+
+    /// See [`Session::create_invite`].
+    pub fn create_invite(&mut self) {
+        self.main_mut().create_invite();
+        self.settle();
+    }
+
+    /// See [`Session::remove_member`].
+    pub fn remove_member(&mut self, user: [u8; 32]) {
+        self.main_mut().remove_member(user);
+        self.settle();
+    }
+
+    pub fn dismiss_invite(&mut self) {
+        self.main_mut().dismiss_invite();
+    }
+
     /// See [`Session::set_pass`]. It is for the main channel's server.
     pub fn set_pass(&mut self, pass: Vec<u8>) {
         self.main_mut().set_pass(pass);
@@ -339,6 +390,7 @@ impl Client {
             let mut session = Session::new(self.identity.clone(), None);
             session.join(&destination.channel);
             session.set_volume(volume);
+            session.set_alias(&self.alias);
             let mut visit = Visit::new(destination.clone(), session);
             visit.volume = volume;
             self.visits.push(visit);
@@ -370,11 +422,6 @@ impl Client {
             visit.tunnel_closed(reason, &mut self.host, &mut self.outputs);
             visit.due = Some(0);
         }
-        if let (Status::Refused(reason), Some(visit)) =
-            (&self.host.state().status, &mut self.behind)
-        {
-            visit.session.refuse(reason);
-        }
         self.settle();
         delay
     }
@@ -387,13 +434,12 @@ impl Client {
                 }
             }
             Some(Body::GatewayClose(close)) => {
-                let ticks = self.ticks;
+                let now = self.ticks;
                 let mut visits = self.behind.iter_mut().chain(&mut self.visits);
                 if let Some(visit) = visits.find(|it| is(close.tunnel, it.tunnel)) {
                     let reason = &close.reason;
                     let delay = visit.tunnel_closed(reason, &mut self.host, &mut self.outputs);
-                    visit.due = delay
-                        .map(|delay| ticks + delay.as_millis().div_ceil(TICK.as_millis()) as u64);
+                    visit.due = delay.map(|delay| now + ticks(delay));
                 }
             }
             _ => self.host.received(message),
@@ -429,6 +475,53 @@ impl Client {
 
     pub fn set_audio(&mut self, description: String) {
         self.main_mut().set_audio(description);
+    }
+
+    /// Answers [`Output::GetPass`].
+    pub fn got_pass(&mut self, accounts: &str, pass: Result<Vec<u8>, PassProblem>) {
+        let wait = if pass.is_ok() { RENEWAL } else { RENEWAL_RETRY };
+        let due = self.ticks + ticks(wait);
+        for session in self.sessions() {
+            session.got_pass(accounts, &pass);
+        }
+        let known = Pass {
+            pass: pass.ok(),
+            due,
+            requested: false,
+        };
+        self.passes.insert(accounts.into(), known);
+        self.settle();
+    }
+
+    fn sessions(&mut self) -> impl Iterator<Item = &mut Session> {
+        let visits = self.behind.iter_mut().chain(&mut self.visits);
+        std::iter::once(&mut self.host).chain(visits.map(|visit| &mut visit.session))
+    }
+
+    /// Sees to it that every server gets the passes it needs.
+    fn follow_passes(&mut self) {
+        let now = self.ticks;
+        let sessions = self.sessions();
+        let wanted: BTreeSet<(String, bool)> = sessions
+            .filter_map(|session| match session.awaits_pass() {
+                Some(accounts) => Some((accounts.into(), true)),
+                None => Some((session.uses_accounts()?.into(), false)),
+            })
+            .collect();
+        for (accounts, at_login) in wanted {
+            let known = self.passes.entry(accounts.clone()).or_default();
+            let fresh = known.pass.clone().filter(|_| now < known.due);
+            if at_login && let Some(pass) = fresh {
+                for session in self.sessions() {
+                    if session.awaits_pass().is_some() {
+                        session.got_pass(&accounts, &Ok(pass.clone()));
+                    }
+                }
+            } else if !known.requested && (at_login || now >= known.due) {
+                known.requested = true;
+                self.outputs.push_back(Output::GetPass(accounts));
+            }
+        }
     }
 
     /// Handles everything that depends on time. Call once per [`TICK`].
@@ -470,7 +563,9 @@ impl Client {
                 }
             }
         }
+        self.follow_passes();
         if let Some(visit) = &mut self.behind {
+            visit.session.follow(&self.host.state().status);
             visit.flush(true, &mut self.host, &mut self.outputs);
         }
         for visit in &mut self.visits {
@@ -555,11 +650,15 @@ impl Visit {
                 },
                 // What people say on visits is in their `Member::remark`.
                 Output::Chat(_) | Output::Object(_) if !is_main => continue,
-                Output::Chat(_) | Output::Object(_) => output,
+                Output::Chat(_) | Output::Object(_) | Output::GetPass(_) => output,
             };
             outputs.push_back(output);
         }
     }
+}
+
+fn ticks(duration: Duration) -> u64 {
+    duration.as_millis().div_ceil(TICK.as_millis()) as u64
 }
 
 fn is(tunnel: u32, open: u32) -> bool {
@@ -583,6 +682,7 @@ mod tests {
 
     use super::*;
     use crate::session::Call;
+    use crate::state::Status;
 
     const HOST: &str = "ws://host.example:1";
 
@@ -690,7 +790,8 @@ mod tests {
                 scope: channel.into(),
                 participant_id: id.into(),
                 present: true,
-                public_key: identity(seed).public_key().to_vec().into(),
+                user: identity(seed).public_key().to_vec().into(),
+                ..Default::default()
             }),
             Body::VoiceEvent(pb::VoiceEvent {
                 scope: channel.into(),
@@ -911,5 +1012,85 @@ mod tests {
         );
         world.client.caption("again", true);
         assert_eq!(world.client.state().caption_problem, None);
+    }
+
+    #[test]
+    fn passes_are_fetched_shared_and_renewed() {
+        const ACCOUNTS: &str = "https://id.example";
+        let hello = |client: &mut Client| {
+            client.opened(HOST);
+            let hello = pb::ServerHello {
+                accounts: ACCOUNTS.into(),
+                ..Default::default()
+            };
+            client.received(&Envelope::new(0, Body::ServerHello(hello)).encode_to_vec());
+        };
+        let drain = |client: &mut Client| -> (usize, Vec<Body>) {
+            let mut requests = 0;
+            let mut sent = Vec::new();
+            while let Some(output) = client.poll() {
+                match output {
+                    Output::GetPass(url) => {
+                        assert_eq!(url, ACCOUNTS);
+                        requests += 1;
+                    }
+                    Output::Send(bytes) => {
+                        sent.extend(Envelope::decode(&bytes[..]).unwrap().body);
+                    }
+                    _ => {}
+                }
+            }
+            (requests, sent)
+        };
+        let pass = |server: &str| {
+            let pass = pb::Pass {
+                servers: vec![server.into()],
+                ..Default::default()
+            };
+            let pass = pass.encode_to_vec().into();
+            pb::SignedPass {
+                pass,
+                ..Default::default()
+            }
+            .encode_to_vec()
+        };
+
+        let mut client = Client::new(identity(1), None, None);
+        hello(&mut client);
+        assert_eq!(drain(&mut client).0, 1);
+        client.tick();
+        assert_eq!(drain(&mut client).0, 0, "one request at a time");
+        client.got_pass(ACCOUNTS, Err(PassProblem::SignedOut));
+        assert_eq!(client.state().status, Status::SignIn(ACCOUNTS.into()));
+        assert_eq!(client.closed("closed"), None);
+
+        // A server cannot collect passes for others.
+        hello(&mut client);
+        assert_eq!(drain(&mut client).0, 1);
+        client.got_pass(ACCOUNTS, Ok(pass("other.example:443")));
+        assert!(drain(&mut client).1.is_empty());
+        assert!(matches!(client.state().status, Status::Refused(_)));
+
+        let mut client = Client::new(identity(1), None, None);
+        hello(&mut client);
+        drain(&mut client);
+        client.got_pass(ACCOUNTS, Ok(pass("host.example:1")));
+        let (_, sent) = drain(&mut client);
+        assert!(matches!(&sent[..], [Body::AuthProof(proof)] if !proof.pass.is_empty()));
+        client.received(&Envelope::new(0, ready()).encode_to_vec());
+        for _ in 0..ticks(RENEWAL) {
+            assert_eq!(drain(&mut client).0, 0);
+            client.tick();
+        }
+        assert_eq!(drain(&mut client).0, 1);
+        client.got_pass(ACCOUNTS, Ok(pass("host.example:1")));
+        assert!(matches!(&drain(&mut client).1[..], [Body::PassRenewal(_)]));
+
+        // The pass is still good after losing the connection.
+        client.closed("lost");
+        hello(&mut client);
+        let (requests, sent) = drain(&mut client);
+        assert_eq!(requests, 0);
+        assert!(sent.iter().any(|body| matches!(body, Body::AuthProof(_))));
     }
 }

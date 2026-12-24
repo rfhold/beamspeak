@@ -24,6 +24,8 @@ use crate::Shared;
 use crate::gateway::Tunnel;
 use crate::hub::{Hub, Member, Outbox, Queues};
 
+/// How long someone who was removed can stay at most.
+const MEMBER_CHECK: Duration = Duration::from_secs(2);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Tells clients who have nothing to say from those who are gone.
 pub const PING_INTERVAL: Duration = Duration::from_secs(10);
@@ -187,6 +189,7 @@ async fn login(
         version: pb::VERSION,
         capabilities: Vec::new(),
         challenge: challenge.to_vec().into(),
+        accounts: shared.config.accounts.clone(),
     };
     outbox.send(request_id, Body::ServerHello(hello));
 
@@ -216,11 +219,10 @@ async fn login(
                        whoever runs it can change that with --trust-gateway";
         return refuse("untrusted_gateway", message);
     }
-    let user = public_key.to_bytes();
-    let expires = shared
+    let key = public_key.to_bytes();
+    let (user, expires) = shared
         .config
-        .trust
-        .admit(&user, &proof.address, &proof.pass)?;
+        .admit(&key, &proof.address, &proof.pass, &proof.invite)?;
 
     let id = Uuid::new_v4().to_string();
     let ready = pb::SessionReady {
@@ -228,6 +230,8 @@ async fn login(
         session_id: Uuid::new_v4().to_string(),
         ice_servers: shared.config.ice_servers.clone(),
         relayed_voices: shared.voices,
+        can_invite: shared.config.members.is_some() && shared.config.is_owner(&user),
+        user: user.to_vec().into(),
     };
     outbox.send(request_id, Body::SessionReady(ready));
     let voice_id = shared.last_voice_id.fetch_add(1, Ordering::Relaxed) + 1;
@@ -236,6 +240,7 @@ async fn login(
         scopes: BTreeSet::new(),
         voice_scope: None,
         tunnels: HashMap::new(),
+        key,
         address: proof.address,
         expires,
         shared,
@@ -261,6 +266,7 @@ struct Client {
     voice_scope: Option<String>,
     /// Connections to other servers.
     tunnels: HashMap<u32, Tunnel>,
+    key: [u8; 32],
     /// The name the client knows this server by.
     address: String,
     /// When their pass does.
@@ -284,9 +290,16 @@ impl Drop for Client {
 impl Client {
     async fn run(mut self, mut inbox: Inbox) -> Result<(), Refusal> {
         let mut limiter = RateLimiter::new();
+        let mut check = interval(MEMBER_CHECK);
         loop {
             let request = tokio::select! {
                 request = inbox.next() => request?,
+                _ = check.tick() => {
+                    if self.shared.config.is_welcome(&self.member.user) {
+                        continue;
+                    }
+                    return refuse("removed", "you are no longer a member of this server");
+                }
                 () = until(self.expires) => return refuse("pass_expired", "your pass has expired"),
             };
             let Some((request_id, body)) = request else {
@@ -317,9 +330,15 @@ impl Client {
                 self.tunnels.remove(&tunnel);
             }
             Body::PassRenewal(pb::PassRenewal { pass }) => {
-                let trust = &self.shared.config.trust;
-                self.expires = trust.admit(&self.member.public_key, &self.address, &pass)?;
+                let config = &self.shared.config;
+                let (user, expires) = config.admit(&self.key, &self.address, &pass, "")?;
+                if user != self.member.user {
+                    return refuse("other_user", "that pass belongs to another account");
+                }
+                self.expires = expires;
             }
+            Body::InviteCreate(_) => self.invite()?,
+            Body::MemberRemove(pb::MemberRemove { user }) => self.remove(&user)?,
             Body::RtcSignal(signal) if self.shared.relay.is_some() => {
                 self.connect_voice(&signal)?;
             }
@@ -331,7 +350,7 @@ impl Client {
     /// Handles what concerns others in the same scopes.
     fn publish(&mut self, body: Body) -> Result<(), Refusal> {
         let shared = Arc::clone(&self.shared);
-        let is_owner = |user: &[u8; 32]| shared.config.owners.contains(user);
+        let is_owner = |user: &[u8; 32]| shared.config.is_owner(user);
         let mut hub = shared.hub.lock().unwrap();
         let id = &self.member.id;
         match body {
@@ -343,11 +362,7 @@ impl Client {
                 if self.scopes.len() == MAX_SCOPES {
                     return refuse("too_many_scopes", "leave another scope first");
                 }
-                hub.join(
-                    &scope,
-                    self.member.clone(),
-                    is_owner(&self.member.public_key),
-                );
+                hub.join(&scope, self.member.clone(), is_owner(&self.member.user));
                 self.scopes.insert(scope);
                 Ok(())
             }
@@ -360,6 +375,19 @@ impl Client {
                         // to another scope.
                         self.place(hub);
                     }
+                }
+                Ok(())
+            }
+            Body::Profile(pb::Profile { alias }) => {
+                if pb::clean_alias(&alias) != alias {
+                    return refuse(
+                        "invalid_alias",
+                        "that alias is too long or has odd characters",
+                    );
+                }
+                self.member.alias = alias;
+                for scope in &self.scopes {
+                    hub.rename(scope, id, &self.member.alias);
                 }
                 Ok(())
             }
@@ -424,6 +452,46 @@ impl Client {
 }
 
 impl Client {
+    /// The members, for an owner to change.
+    fn members(&self) -> Result<&crate::Members, Refusal> {
+        let config = &self.shared.config;
+        match &config.members {
+            None => refuse("not_allowed", "anyone may join this server"),
+            Some(_) if !config.is_owner(&self.member.user) => {
+                refuse("not_allowed", "only the server's owners may do that")
+            }
+            Some(members) => Ok(members),
+        }
+    }
+
+    /// Their connections end by themselves, at the next check.
+    fn remove(&self, user: &[u8]) -> Result<(), Refusal> {
+        let members = self.members()?;
+        let Ok(user) = <[u8; 32]>::try_from(user) else {
+            return refuse("invalid_user", "that is not a user");
+        };
+        if self.shared.config.is_owner(&user) {
+            return refuse("not_allowed", "owners cannot be removed");
+        }
+        match members.remove(&user, SystemTime::now()) {
+            Ok(()) => Ok(()),
+            Err(err) => refuse("not_removed", err.to_string()),
+        }
+    }
+
+    fn invite(&self) -> Result<(), Refusal> {
+        match self.members()?.invite(SystemTime::now()) {
+            Ok((code, expires)) => {
+                let expires = expires.duration_since(UNIX_EPOCH).unwrap_or_default();
+                let expires_ms = expires.as_millis() as u64;
+                let invite = Body::Invite(pb::Invite { code, expires_ms });
+                self.member.outbox.send(0, invite);
+                Ok(())
+            }
+            Err(err) => refuse("no_invite", err.to_string()),
+        }
+    }
+
     /// Connects to another server for the client.
     fn open_tunnel(&mut self, tunnel: u32, url: &str) {
         self.tunnels.retain(|_, tunnel| tunnel.is_open());

@@ -26,7 +26,21 @@ together with the login signature, so a stolen pass is useless.
 
 Before it expires, the client sends a new one in `PassRenewal`. Otherwise the
 server replies with the error `pass_expired` and disconnects. How clients get
-passes from the service is up to the service.
+passes is up to the service. If it is `beamspeak-accounts`, `ServerHello` names
+its URL: clients post `{"key": HEX}` to `/api/pass` there and get
+`{"pass": HEX}`, or status 404 if the user has to sign in first.
+
+A pass can name an account, which then is the user, whatever their key.
+
+## Invites and aliases
+
+A server can keep its own list of members. Its owners send `InviteCreate` and
+get an `Invite`, whose code someone else puts into `AuthProof`. That adds them to
+the list, and the code is spent. `MemberRemove` takes someone off it. It also expires by itself.
+
+`Profile` sets the alias that others see in `PresenceEvent`, which is sent again
+when it changes. Send it before `Subscribe` to be known by it from the start.
+Aliases are not unique, so clients must tell apart people who share one.
 
 ## Requests
 

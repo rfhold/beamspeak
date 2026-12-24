@@ -43,6 +43,8 @@ features = [
     "MediaStreamTrack",
     "MessageEvent",
     "Navigator",
+    "RequestInit",
+    "Response",
     "RtcConfiguration",
     "RtcIceGatheringState",
     "RtcIceServer",

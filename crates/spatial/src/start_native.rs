@@ -56,6 +56,9 @@ fn parse_position(text: &str) -> Result<Vec3> {
 pub fn run() -> Result<()> {
     let args = Args::parse();
     let identity = args.client.load_identity()?;
+    if args.client.alias.is_some() {
+        args.client.save_alias(&args.client.load_alias())?;
+    }
     let engine = Engine::start(args.client.config(identity, Some(HEARING)))?;
     engine.update(move |client| {
         client.join(CHANNEL);
@@ -84,7 +87,7 @@ pub fn run() -> Result<()> {
     if let Some(distance) = args.zoom {
         app.insert_resource(Zoom(distance));
     }
-    crate::add_client(&mut app, engine);
+    crate::add_client(&mut app, engine, true);
     match app.run() {
         AppExit::Success => Ok(()),
         AppExit::Error(code) => bail!("exited with {code}"),
