@@ -2,8 +2,11 @@
 
 mod mic_check;
 
-use anyhow::Result;
-use beamspeak_core::{Identity, Status, hex};
+use std::path::PathBuf;
+use std::process;
+
+use anyhow::{Context, Result};
+use beamspeak_core::{Identity, Status, hex, parse_server};
 use beamspeak_desktop::{Command, Icons, Start, Update};
 use beamspeak_native::Engine;
 use beamspeak_native::cli::{ClientArgs, DEFAULT_SERVER};
@@ -48,7 +51,11 @@ fn main() -> Result<()> {
         direct_voice: args.client.direct_voice,
         through: args.client.through.clone(),
         alias: args.client.load_alias(),
-        server: args.client.url.as_deref().unwrap_or(DEFAULT_SERVER).into(),
+        server: args.client.url.clone().unwrap_or_else(|| {
+            let last = args.client.load_server();
+            last.unwrap_or_else(|| DEFAULT_SERVER.into())
+        }),
+        has_3d: client_in_3d().is_some(),
         channels: args.channels,
     };
     let app = gpui_kit::application().with_assets(Icons);
@@ -67,6 +74,13 @@ fn main() -> Result<()> {
         cx.on_window_closed(|cx, _| cx.quit()).detach();
     });
     Ok(())
+}
+
+/// The program next to this one, as named by the packages or by Cargo.
+fn client_in_3d() -> Option<PathBuf> {
+    let program = std::env::current_exe().ok()?;
+    let candidates = ["beamspeak-tower", "beamspeak-spatial"].map(|it| program.with_file_name(it));
+    candidates.into_iter().find(|path| path.is_file())
 }
 
 /// Connects the window to an engine, one per server visited.
@@ -107,6 +121,10 @@ impl Client {
                 if let Err(err) = self.args.save_alias(&alias) {
                     eprintln!("cannot remember the alias: {err:#}");
                 }
+                if let Err(err) = self.args.save_server(&server) {
+                    eprintln!("cannot remember the server: {err:#}");
+                }
+                self.args.url = Some(server.clone());
                 let args = ClientArgs {
                     url: Some(server),
                     alias: Some(alias),
@@ -117,6 +135,12 @@ impl Client {
                 self.connect(args, channel);
             }
             Command::Disconnect => self.engine = None,
+            Command::VisitIn3d => {
+                self.engine = None;
+                if let Err(err) = self.visit_in_3d() {
+                    eprintln!("cannot start the 3D client: {err:#}");
+                }
+            }
             Command::Join(channel) => self.update(move |session| session.join(&channel)),
             Command::Say(text) => self.update(move |session| session.say(&text)),
             Command::SetVoice(on) => self.update(move |session| session.set_voice(on)),
@@ -149,6 +173,19 @@ impl Client {
             Status::SignIn(_) if std::mem::take(&mut self.sign_in) => engine.sign_in(),
             _ => {}
         }
+    }
+
+    fn visit_in_3d(&self) -> Result<()> {
+        let mut client = process::Command::new(client_in_3d().context("it is not installed")?);
+        // Any invite was used.
+        client.arg(parse_server(self.args.url.as_deref().unwrap_or_default()).0);
+        if let Some(identity) = &self.args.identity {
+            client.arg("--identity").arg(identity);
+        }
+        let mut child = client.spawn()?;
+        // Nobody else would, once it ends.
+        std::thread::spawn(move || child.wait());
+        Ok(())
     }
 
     fn connect(&mut self, args: ClientArgs, channel: String) {

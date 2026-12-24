@@ -45,6 +45,9 @@ pub struct BeamSpeak {
     pub(crate) through: Entity<InputState>,
     pub(crate) alias: Entity<InputState>,
     pub(crate) direct_voice: bool,
+    /// Whether to show the options that few people need.
+    pub(crate) options: bool,
+    pub(crate) has_3d: bool,
     pub(crate) new_channel: Entity<InputState>,
     pub(crate) message: Entity<TextareaState>,
     /// Whom to remove if the user confirms it.
@@ -63,12 +66,13 @@ impl BeamSpeak {
     ) -> Self {
         let server = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("ws://host:8080")
+                .placeholder("wss://host")
                 .default_value(start.server)
         });
+        let options = start.through.is_some() || start.direct_voice;
         let through = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("ws://host:8080")
+                .placeholder("wss://host")
                 .default_value(start.through.unwrap_or_default())
         });
         let alias = cx.new(|cx| {
@@ -140,6 +144,8 @@ impl BeamSpeak {
             through,
             alias,
             direct_voice: start.direct_voice,
+            options,
+            has_3d: start.has_3d,
             removing: None,
             new_channel,
             message,
@@ -222,9 +228,17 @@ impl BeamSpeak {
     }
 
     pub(crate) fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_with(Command::Disconnect, window, cx);
+    }
+
+    pub(crate) fn visit_in_3d(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_with(Command::VisitIn3d, window, cx);
+    }
+
+    fn leave_with(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         self.connected = false;
         self.state = None;
-        self.send(Command::Disconnect);
+        self.send(command);
         self.server
             .update(cx, |server, cx| server.focus(window, cx));
         cx.notify();

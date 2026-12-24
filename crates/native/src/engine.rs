@@ -75,6 +75,7 @@ impl Engine {
         let mut client = Client::new(config.identity, config.hearing, behind);
         client.allow_direct_voice(config.direct_voice);
         client.set_alias(&config.alias);
+        let invited = invite.is_some();
         client.set_invite(invite.unwrap_or_default());
         client.set_captions(config.captions && config.recognizer.is_some());
         if let Some(pass) = config.pass {
@@ -111,6 +112,7 @@ impl Engine {
             key,
             code: None,
             signing_in: None,
+            invited,
             connection: 0,
             client,
             state: state_sender,
@@ -205,6 +207,8 @@ struct Driver {
     /// for a pass.
     code: Option<(String, String)>,
     signing_in: Option<AbortHandle>,
+    /// Whether the user came with an invite.
+    invited: bool,
     /// Counts connections, so that news from an earlier one can be ignored.
     connection: u64,
     client: Client,
@@ -338,9 +342,9 @@ impl Driver {
             earlier.abort();
         }
         let (key, alias) = (self.key.clone(), state.alias.clone());
-        let inputs = self.inputs.clone();
+        let (inputs, invited) = (self.inputs.clone(), self.invited);
         let task = tokio::spawn(async move {
-            match sign_in::sign_in(&accounts, &key, &alias).await {
+            match sign_in::sign_in(&accounts, &key, &alias, invited).await {
                 Ok(code) => drop(inputs.send(Input::SignedIn(accounts, code))),
                 Err(err) => eprintln!("cannot sign in: {err:#}"),
             }

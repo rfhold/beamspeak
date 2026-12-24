@@ -37,6 +37,9 @@ pub fn start() -> Result<(), String> {
     if let Some(sign_in) = returned() {
         page::restore_form();
         app.connect(Some(sign_in));
+    } else if page::asked_for().is_some() {
+        app.connect(None);
+        page::forget_asked_for();
     }
     let refresh = move || app.0.borrow_mut().refresh();
     Interval::new(TICK.as_millis() as u32, refresh).forget();
@@ -59,8 +62,13 @@ impl Handle {
         };
         on("visit", "click", |_| {
             save_alias(&page::alias());
-            page::visit_tower();
+            page::visit_tower(false);
         });
+        on("visit-3d", "click", |_| page::visit_tower(true));
+        on("server", "input", |_| page::show_destination());
+        // Or nobody sees what is wrong.
+        on("server", "invalid", |_| page::show_options());
+        on("through", "invalid", |_| page::show_options());
         on("leave", "click", Self::leave);
         on("sign-in", "click", |app| {
             if let Some(engine) = &app.0.borrow().engine {

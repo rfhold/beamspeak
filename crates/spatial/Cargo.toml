@@ -12,7 +12,7 @@ speech-model = ["beamspeak-native/speech-model"]
 beamspeak-core.workspace = true
 beamspeak-tower.workspace = true
 beamspeak-voice.workspace = true
-bevy = { version = "0.20.1", default-features = false, features = ["3d", "ui"] }
+bevy = { version = "0.20.1", default-features = false, features = ["3d", "ui", "touch"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 anyhow.workspace = true
@@ -21,4 +21,6 @@ clap.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 beamspeak-browser.workspace = true
-web-sys = { version = "0.3", features = ["Document", "Element", "Location", "UrlSearchParams", "Window"] }
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = ["Document", "DomTokenList", "Element", "Event", "HtmlInputElement", "Location", "UrlSearchParams", "Window"] }

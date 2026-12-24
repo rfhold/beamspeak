@@ -2,6 +2,8 @@ import init from "./beamspeak-spatial.js";
 
 const problem = document.getElementById("problem");
 const view = document.getElementById("view");
+// These get a thumbstick and a text field.
+document.body.classList.toggle("touch", matchMedia("(pointer: coarse)").matches);
 
 function fail(why) {
   problem.textContent = why;

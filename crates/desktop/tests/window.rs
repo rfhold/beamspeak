@@ -27,6 +27,7 @@ impl Tester {
             connect,
             direct_voice: false,
             through: None,
+            has_3d: true,
             channels: vec!["lobby".into(), "music".into()],
         };
         cx.update(|cx| beamspeak_desktop::open(cx, start, command_sender, receiver));
@@ -120,6 +121,7 @@ fn connecting_and_leaving() {
     tester.update(Update::Problem("bad address".into()));
     assert_eq!(tester.command(), Some(Command::Disconnect));
 
+    tester.act(|window, cx| window.click("options", cx));
     tester.act(|window, cx| window.click("direct-voice", cx));
     tester.act(|window, cx| window.click("connect", cx));
     assert!(matches!(
@@ -129,6 +131,15 @@ fn connecting_and_leaving() {
             ..
         })
     ));
+}
+
+#[test]
+fn leaving_for_3d() {
+    let mut tester = Tester::online();
+    tester.act(|window, cx| window.click("visit-3d", cx));
+    assert_eq!(tester.command(), Some(Command::VisitIn3d));
+    tester.act(|window, cx| window.click("connect", cx));
+    assert!(matches!(tester.command(), Some(Command::Connect { .. })));
 }
 
 #[test]

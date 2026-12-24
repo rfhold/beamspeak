@@ -137,6 +137,44 @@ try {
   assert.ok(width > 900 && width <= 2048, `${width} pixels`);
   assert.deepEqual([shown, trouble], [0, false]);
   step("the 3D client copes with browsers that hide what hardware they run on");
+  await page.click("#tower");
+  await page.keys("x");
+  await until("text view", () =>
+    page.eval(`document.getElementById("status")?.textContent === "Connected"`).catch(() => false));
+  assert.equal(await page.eval("location.search"), "");
+  step("the text client takes over from the 3D client");
+  await firefox.close();
+
+  // A phone: no mouse, a small screen, and the page's own text field.
+  firefox = await launch(18797, {
+    "ui.primaryPointerCapabilities": 1,
+    "ui.allPointerCapabilities": 1,
+    "dom.w3c_touch_events.enabled": 1,
+    "webgl.force-enabled": true,
+  });
+  const landed = mate.log.length;
+  page = await firefox.page(`http://127.0.0.1:${WEB}/`);
+  await page.resize(390, 760);
+  await until("form", () => page.eval(`document.activeElement?.id === "server"`));
+  await page.selectAll();
+  await page.keys(url(HOME), "Enter");
+  await until("connection", () => page.eval(`document.getElementById("status").textContent === "Connected"`));
+  writeFileSync("target/phone-text.png", Buffer.from(await page.screenshot(), "base64"));
+  await page.click("#visit-3d");
+  await until("arrival", () => /^joined/m.test(mate.log.slice(landed)), 60);
+  await sleep(3000);
+  const picture = async (name) => {
+    const data = await page.screenshot();
+    writeFileSync(`target/${name}.png`, Buffer.from(data, "base64"));
+    return data;
+  };
+  const before3d = await picture("phone-3d");
+  await page.touch([80, 510], [135, 510], 1500);
+  assert.notEqual(await picture("phone-3d-walked"), before3d);
+  await page.click("#words");
+  await page.keys("hello from a phone", "Enter");
+  await until("words", () => mate.log.slice(landed).includes("hello from a phone"));
+  step("a phone goes from text to 3D, walks and says something");
   console.log("PASS");
 } catch (error) {
   console.error(error);

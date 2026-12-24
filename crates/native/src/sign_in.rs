@@ -17,10 +17,10 @@ const MAX_REQUEST: usize = 16 * 1024;
 
 /// Opens the account service in the browser and waits for a code from there.
 /// The service sends codes for other keys than the one named to nobody.
-pub async fn sign_in(accounts: &str, key: &str, alias: &str) -> Result<String> {
+pub async fn sign_in(accounts: &str, key: &str, alias: &str, invited: bool) -> Result<String> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let back = format!("http://{}/?code=", listener.local_addr()?);
-    let link = sign_in_link(accounts, key, &back, &device_name(), alias);
+    let link = sign_in_link(accounts, key, &back, &device_name(), alias, invited);
     if let Err(err) = open::that_detached(&link) {
         eprintln!("cannot open a browser ({err}); sign in here: {link}");
     }

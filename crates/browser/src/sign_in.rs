@@ -19,13 +19,14 @@ pub struct SignIn {
 }
 
 /// Leaves for the account service, which leads back here.
-pub(crate) fn leave(accounts: &str, key: &str, alias: &str) {
+pub(crate) fn leave(accounts: &str, key: &str, alias: &str, invited: bool) {
     let location = window().location();
     let page = location.href().unwrap_or_default();
     let page = page.split('#').next().unwrap_or_default();
     let host = location.host().unwrap_or_default();
     let back = format!("{page}{MARK}");
-    let link = sign_in_link(accounts, key, &back, &format!("Browser at {host}"), alias);
+    let device = format!("Browser at {host}");
+    let link = sign_in_link(accounts, key, &back, &device, alias, invited);
     if let Ok(Some(storage)) = window().session_storage() {
         let _ = storage.set_item(PLACE, accounts);
     }

@@ -10,10 +10,13 @@ use bevy::prelude::*;
 
 use crate::arrange::Arranging;
 use crate::look::{AMBER, Fonts, GREEN, MUTED, PANEL, RAISED, RED, TEXT, name_color};
+use crate::start;
+use crate::touch::TouchScreen;
 use crate::world::{Client, Person, Player, Tower, Typing, in_earshot};
 
 /// How many floors the panel shows, below and above the user.
 const FLOORS_LISTED: usize = 5;
+const FLOORS_ON_PHONES: usize = 2;
 const PEOPLE_LISTED: usize = 8;
 
 pub fn plugin(app: &mut App) {
@@ -49,6 +52,9 @@ enum Action {
     Call,
     Arrange,
     Say,
+    SignIn,
+    /// Go to the client without 3D.
+    Text,
 }
 
 #[derive(Component)]
@@ -79,14 +85,16 @@ fn panel() -> impl Bundle {
     )
 }
 
-fn build(mut commands: Commands, fonts: Res<Fonts>) {
+fn build(mut commands: Commands, fonts: Res<Fonts>, touch: Res<TouchScreen>) {
+    let touch = touch.0;
     commands
         .spawn(panel())
         .entry::<Node>()
-        .and_modify(|mut node| {
+        .and_modify(move |mut node| {
             node.left = px(16);
             node.top = px(16);
-            node.max_width = px(300);
+            // The floors need the other half of a phone.
+            node.max_width = if touch { percent(50) } else { px(300) };
         })
         .entity()
         .with_children(|panel| {
@@ -123,7 +131,8 @@ fn build(mut commands: Commands, fonts: Res<Fonts>) {
 
     let bar = Node {
         position_type: PositionType::Absolute,
-        bottom: px(16),
+        // Phones have the page's own text field there.
+        bottom: px(if touch { 72 } else { 16 }),
         width: percent(100),
         flex_direction: FlexDirection::Column,
         align_items: AlignItems::Center,
@@ -139,6 +148,7 @@ fn build(mut commands: Commands, fonts: Res<Fonts>) {
                 Node {
                     min_width: px(380),
                     max_width: px(640),
+                    display: if touch { Display::None } else { Display::Flex },
                     padding: UiRect::axes(px(14), px(9)),
                     border: UiRect::all(px(1)),
                     border_radius: BorderRadius::all(px(10)),
@@ -156,6 +166,9 @@ fn build(mut commands: Commands, fonts: Res<Fonts>) {
             bar.spawn((
                 Node {
                     column_gap: px(6),
+                    max_width: percent(94),
+                    flex_wrap: FlexWrap::Wrap,
+                    justify_content: JustifyContent::Center,
                     padding: UiRect::all(px(6)),
                     border_radius: BorderRadius::all(px(10)),
                     ..default()
@@ -164,6 +177,7 @@ fn build(mut commands: Commands, fonts: Res<Fonts>) {
             ))
             .with_children(|buttons| {
                 for action in [
+                    Action::SignIn,
                     Action::Voice,
                     Action::Mute,
                     Action::Captions,
@@ -171,6 +185,7 @@ fn build(mut commands: Commands, fonts: Res<Fonts>) {
                     Action::Up,
                     Action::Down,
                     Action::Arrange,
+                    Action::Text,
                 ] {
                     buttons.spawn(button(action)).with_child((
                         ButtonText(action),
@@ -232,7 +247,9 @@ impl Controls<'_, '_> {
                 !self.on_lift() && away
             }
             Action::Arrange => self.tower.writable,
-            Action::Say => state.is_online() || matches!(state.status, Status::SignIn(_)),
+            Action::Say => state.is_online(),
+            Action::SignIn => matches!(state.status, Status::SignIn(_)),
+            Action::Text => start::HAS_TEXT_CLIENT,
             Action::Lift(_) => state.is_online(),
         }
     }
@@ -257,10 +274,9 @@ impl Controls<'_, '_> {
             Action::Lift(floor) => tower.send_lift(client, floor),
             Action::Call => tower.send_lift(client, self.here()),
             Action::Arrange => self.arranging.toggle(),
-            Action::Say if self.client.0.state.borrow().is_online() => {
-                self.typing.0 = Some(String::new());
-            }
-            Action::Say => self.client.0.sign_in(),
+            Action::Say => self.typing.0 = Some(String::new()),
+            Action::SignIn => self.client.0.sign_in(),
+            Action::Text => start::open_text_client(),
         }
     }
 }
@@ -289,6 +305,10 @@ fn press_keys(mut events: MessageReader<KeyboardInput>, mut controls: Controls) 
             KeyCode::KeyF | KeyCode::PageDown => Some(Action::Down),
             KeyCode::KeyE => Some(Action::Call),
             KeyCode::KeyT => Some(Action::Arrange),
+            KeyCode::KeyX => Some(Action::Text),
+            KeyCode::Enter | KeyCode::NumpadEnter if controls.offers(Action::SignIn) => {
+                Some(Action::SignIn)
+            }
             KeyCode::Enter | KeyCode::NumpadEnter => Some(Action::Say),
             _ => None,
         };
@@ -334,10 +354,6 @@ fn show_place(
     let trouble = state.status.trouble();
     let (text, color) = if let Some(trouble) = trouble {
         let refused = matches!(state.status, Status::Refused(_));
-        let trouble = match state.status {
-            Status::SignIn(_) => format!("{trouble} Press Enter to open that page."),
-            _ => trouble,
-        };
         (trouble, if refused { RED } else { AMBER })
     } else if !state.is_online() {
         ("Connecting".into(), MUTED)
@@ -420,6 +436,7 @@ fn show_floors(
     tower: Res<Tower>,
     player: Single<&Transform, With<Player>>,
     fonts: Res<Fonts>,
+    touch: Res<TouchScreen>,
     mut shown: Local<Option<(usize, usize)>>,
 ) {
     let here = tower::nearest_floor(player.translation.y);
@@ -430,9 +447,14 @@ fn show_floors(
     *shown = now;
     let mut list = commands.entity(*list);
     list.despawn_related::<Children>();
-    let first = here.saturating_sub(FLOORS_LISTED);
+    let around = if touch.0 {
+        FLOORS_ON_PHONES
+    } else {
+        FLOORS_LISTED
+    };
+    let first = here.saturating_sub(around);
     let floors = tower.layout.floors.iter().enumerate().skip(first);
-    let floors: Vec<_> = floors.take(2 * FLOORS_LISTED + 1).collect();
+    let floors: Vec<_> = floors.take(2 * around + 1).collect();
     list.with_children(|list| {
         for (index, floor) in floors.into_iter().rev() {
             let sites = [&floor.left, &floor.right].into_iter().flatten();
@@ -463,6 +485,7 @@ fn show_floors(
 
 fn show_buttons(
     controls: Controls,
+    touch: Res<TouchScreen>,
     mut buttons: Query<(&Action, &Hovered, &mut Node, &mut BackgroundColor)>,
     mut texts: Query<(&ButtonText, &mut Text)>,
 ) {
@@ -484,6 +507,7 @@ fn show_buttons(
         }
         let active = match action {
             Action::Voice => !in_voice,
+            Action::SignIn => true,
             Action::Arrange => controls.arranging.is_on(),
             Action::Captions => captioning,
             _ => false,
@@ -507,7 +531,14 @@ fn show_buttons(
             Action::Call => "Call the lift (E)",
             Action::Arrange if controls.arranging.is_on() => "Done (T)",
             Action::Arrange => "Arrange (T)",
+            Action::SignIn => "Sign in (Enter)",
+            Action::Text => "Text view (X)",
             Action::Lift(_) | Action::Say => continue,
+        };
+        // Without a keyboard, its keys are of no interest.
+        let words = match words.split_once(" (") {
+            Some((words, _)) if touch.0 => words,
+            _ => words,
         };
         text.set_if_neq(Text::new(words));
     }

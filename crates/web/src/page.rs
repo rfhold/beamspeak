@@ -6,11 +6,12 @@ use std::collections::HashMap;
 use beamspeak_browser::{default_server, window};
 use beamspeak_core::{
     Chat, Entry, LinkPhase, MAX_TEXT_BYTES, Member, State, Status, clean_alias, hex, name_hue,
+    parse_server,
 };
 use wasm_bindgen::prelude::*;
 use web_sys::{
     Element, HtmlButtonElement, HtmlElement, HtmlInputElement, HtmlOptionElement,
-    HtmlSelectElement, HtmlTextAreaElement,
+    HtmlSelectElement, HtmlTextAreaElement, UrlSearchParams,
 };
 
 use crate::dom::{create, get, listen, set, set_text};
@@ -47,12 +48,25 @@ impl Page {
             server.set_value(&format!("{}/{hash}", default_server()));
             // Keeps the code out of the address bar and the history.
             let _ = window().location().replace("#");
+        } else if let Some(address) = asked_for() {
+            server.set_value(&address);
         // Browsers may restore the previous address on reload.
         } else if server.value().is_empty() {
             server.set_value(&default_server());
         }
         get::<HtmlButtonElement>("enter").set_disabled(false);
-        focus("server");
+        // Elsewhere, the default is only a guess.
+        let is_known = window()
+            .location()
+            .protocol()
+            .is_ok_and(|it| it == "https:");
+        if is_known {
+            focus(if alias.is_empty() { "alias" } else { "enter" });
+        } else {
+            show_options();
+            focus("server");
+        }
+        show_destination();
         Self {
             channels: ["lobby", "general", "music"].map(Into::into).into(),
             logs: HashMap::new(),
@@ -72,6 +86,8 @@ impl Page {
         get::<Element>("logs").set_text_content(None);
         let host = server.split("://").last().unwrap_or_default();
         get::<Element>("host").set_text_content(Some(host));
+        let through = get::<HtmlInputElement>("through").value();
+        get::<HtmlElement>("visit-3d").set_hidden(!through.trim().is_empty());
         self.reveal(true);
         focus("text");
     }
@@ -81,7 +97,8 @@ impl Page {
         self.state = None;
         get::<Element>("problem").set_text_content(Some(problem));
         self.reveal(false);
-        focus("server");
+        let options = get::<Element>("options").has_attribute("open");
+        focus(if options { "server" } else { "enter" });
     }
 
     fn reveal(&self, connected: bool) {
@@ -491,9 +508,55 @@ pub fn restore_form() {
     get::<HtmlInputElement>("direct").set_checked(direct);
 }
 
+/// The server that the 3D client sent the user here for.
+pub fn asked_for() -> Option<String> {
+    let search = window().location().search().ok()?;
+    UrlSearchParams::new_with_str(&search).ok()?.get("server")
+}
+
+/// Forgets that, so that reloading the page does not connect again.
+pub fn forget_asked_for() {
+    if let Ok(history) = window().history() {
+        let _ = history.replace_state_with_url(&JsValue::NULL, "", Some("./"));
+    }
+}
+
+pub fn show_options() {
+    set(&get("options"), "open", "");
+}
+
+/// Says where the button leads.
+pub fn show_destination() {
+    let (url, invite) = parse_server(&get::<HtmlInputElement>("server").value());
+    let host = url.split("://").last().unwrap_or_default();
+    let (text, action) = match (host, invite) {
+        ("", _) => (
+            "Talk and write with everyone on a server.".into(),
+            "Connect",
+        ),
+        (_, None) => (
+            format!("Talk and write with everyone on {host}."),
+            "Connect",
+        ),
+        (_, Some(_)) => (format!("You are invited to {host}."), "Accept invite"),
+    };
+    set_text(&get("destination"), &text);
+    set_text(&get("enter"), action);
+}
+
 /// Goes to the page with the 3D client.
-pub fn visit_tower() {
-    let server = get::<HtmlInputElement>("server").value();
+pub fn visit_tower(is_connected: bool) {
+    if !get::<HtmlInputElement>("through").value().trim().is_empty() {
+        let problem =
+            "The 3D view cannot go through another server, so it would show your IP address.";
+        set_text(&get("problem"), problem);
+        return;
+    }
+    let mut server = get::<HtmlInputElement>("server").value();
+    if is_connected {
+        // Any invite was used.
+        server = parse_server(&server).0;
+    }
     let server = String::from(js_sys::encode_uri_component(server.trim()));
     let location = beamspeak_browser::window().location();
     // Fails only for malformed addresses.

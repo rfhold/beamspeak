@@ -11,6 +11,7 @@ use beamspeak_voice::proximity::Pose;
 use bevy::prelude::*;
 
 use crate::Engine;
+use crate::touch::Stick;
 
 const WALK_SPEED: f32 = 4.5;
 const RUN_SPEED: f32 = 9.0;
@@ -168,6 +169,7 @@ fn walk(
     keys: Res<ButtonInput<KeyCode>>,
     time: Res<Time>,
     typing: Res<Typing>,
+    stick: Res<Stick>,
     tower: Res<Tower>,
     mut player: Single<&mut Transform, With<Player>>,
 ) {
@@ -179,7 +181,8 @@ fn walk(
     } else {
         Vec2::ZERO
     };
-    let running = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    let direction = (direction + stick.direction()).clamp_length_max(1.0);
+    let running = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]) || stick.is_running();
     let speed = if running { RUN_SPEED } else { WALK_SPEED };
     let step = direction * speed * time.delta_secs().min(LONGEST_STEP);
     let from = player.translation.to_array();

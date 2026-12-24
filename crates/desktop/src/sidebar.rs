@@ -68,6 +68,24 @@ impl BeamSpeak {
                             .child(state.status.label()),
                     ),
             )
+            // The 3D client cannot go through another server, and so would show
+            // the user's IP address.
+            .when(
+                self.has_3d && self.through.read(cx).value().trim().is_empty(),
+                |row| {
+                    row.child(
+                        Button::new("visit-3d")
+                            .ghost()
+                            .small()
+                            .label("3D")
+                            .tooltip("Walk around in 3D")
+                            .accessibility_label("Visit in 3D")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.visit_in_3d(window, cx);
+                            })),
+                    )
+                },
+            )
             .child(
                 Button::new("disconnect")
                     .ghost()

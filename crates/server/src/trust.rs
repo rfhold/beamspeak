@@ -59,6 +59,11 @@ impl Trust {
         Ok(keys)
     }
 
+    /// Reads a key, or the id of an account, which need not be a valid key.
+    pub fn parse_user(text: &str) -> Result<[u8; 32]> {
+        parse_key(text).context("expected 64 hex digits")
+    }
+
     pub fn parse_issuer(text: &str) -> Result<VerifyingKey> {
         let key = parse_key(text).context("expected 64 hex digits")?;
         Ok(VerifyingKey::from_bytes(&key)?)
@@ -82,6 +87,13 @@ mod tests {
         let list = format!("# team\n{}  # alice\n\n", "aB".repeat(32));
         let keys = Trust::parse_keys(&list).unwrap();
         assert_eq!(keys, HashSet::from([[0xab; 32]]));
+    }
+
+    #[test]
+    fn accounts_are_users_but_not_issuers() {
+        let id = format!("02{}", "00".repeat(31));
+        assert!(Trust::parse_issuer(&id).is_err());
+        assert_eq!(Trust::parse_user(&id).unwrap()[0], 2);
     }
 
     #[test]

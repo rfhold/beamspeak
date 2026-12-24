@@ -64,6 +64,7 @@ impl Engine {
         let mut client = Client::new(config.identity, config.hearing, behind);
         client.allow_direct_voice(config.direct_voice);
         client.set_alias(&config.alias);
+        let invited = invite.is_some();
         client.set_invite(invite.unwrap_or_default());
         let (state_sender, state) = watch::channel(client.state().clone());
         let (chat_sender, chat) = mpsc::unbounded_channel();
@@ -74,6 +75,7 @@ impl Engine {
             url,
             key,
             sign_in: config.sign_in,
+            invited,
             client,
             spatial: config.hearing.is_some(),
             state: state_sender,
@@ -116,7 +118,7 @@ impl Engine {
         let driver = self.driver.0.borrow();
         let state = driver.client.state();
         if let Status::SignIn(accounts) = &state.status {
-            sign_in::leave(accounts, &driver.key, &state.alias);
+            sign_in::leave(accounts, &driver.key, &state.alias, driver.invited);
         }
     }
 
@@ -145,6 +147,7 @@ struct Driver {
     /// The user's public key, in hexadecimal.
     key: String,
     sign_in: Option<SignIn>,
+    invited: bool,
     client: Client,
     /// Whether voices come from a direction.
     spatial: bool,

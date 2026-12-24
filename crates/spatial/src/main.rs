@@ -11,6 +11,7 @@ mod people;
 #[cfg_attr(target_arch = "wasm32", path = "start_browser.rs")]
 #[cfg_attr(not(target_arch = "wasm32"), path = "start_native.rs")]
 mod start;
+mod touch;
 mod world;
 
 #[cfg(target_arch = "wasm32")]
@@ -33,6 +34,7 @@ fn main() {
 /// Everything but the window.
 fn add_client(app: &mut App, engine: Engine, sign_in: bool) {
     app.insert_resource(SignIn(sign_in));
+    app.init_resource::<touch::TouchScreen>();
     app.add_systems(Update, sign_in_first);
     app.insert_non_send(world::Client(engine)).add_plugins((
         look::plugin,
@@ -41,6 +43,7 @@ fn add_client(app: &mut App, engine: Engine, sign_in: bool) {
         people::plugin,
         camera::plugin,
         labels::plugin,
+        touch::plugin,
         hud::plugin,
         arrange::plugin,
     ));

@@ -41,6 +41,8 @@ pub enum Command {
     SetMuted(bool),
     /// Whether to show people what the user says as text.
     SetCaptions(bool),
+    /// Leave for the 3D client, on the current server.
+    VisitIn3d,
     /// Sign in with the browser, on a server that wants that.
     SignIn,
     /// Take back someone's membership.
@@ -71,6 +73,8 @@ pub struct Start {
     pub connect: bool,
     /// Suggested to the user, as in [`Command::Connect`].
     pub direct_voice: bool,
+    /// Whether the 3D client is installed.
+    pub has_3d: bool,
     /// The first is joined on connecting.
     pub channels: Vec<String>,
 }

@@ -102,9 +102,15 @@ what passkeys belong to: changing it makes all of them useless.
 | R, F | Send the lift up or down. Everyone on it comes along |
 | E | Call the lift to your floor |
 | Enter | Say something in a bubble that nearby people see for a few seconds |
+| X | Go to the text view, in browsers |
 | V, M, C | Voice, mute, captions |
 | T | Arrange, for owners: drag servers and rooms around |
 | Mouse wheel | Zoom |
+
+On phones, a thumbstick walks, pushing far beyond it runs, and two fingers zoom.
+
+The text clients have a "3D" button that leads there. In the desktop client it
+needs `beamspeak-tower`, which the packages include.
 
 On the lift you hear the lobbies on both sides, on this floor and those above
 and below. They fade as you walk down a corridor, while rooms get louder near
@@ -122,9 +128,9 @@ addresses. The other servers need no changes, unless they have an allowlist or
 a trusted issuer: then they must also allow the home server with
 `--trust-gateway URL`.
 
-The other clients can go through a server as well, with "Through" when
-connecting or `--through URL`. The server in between must allow it with
-`--gateway-to URL` or have the other in its tower.
+The other clients can go through a server as well, with "Through" among the
+options when connecting or `--through URL`. The server in between must allow it
+with `--gateway-to URL` or have the other in its tower.
 
 ## Captions
 
@@ -187,10 +193,10 @@ The packages install the clients as `beamspeak` and `beamspeak-tower`. macOS has
 a place in these commands but no package yet.
 
 `infra/pulumi` describes one Hetzner machine, its DNS records and what runs on it:
-both servers and the account service, each as a user of its own, and Caddy for
+all servers and the account service, each as a user of its own, and Caddy for
 TLS. `just deploy` needs the tokens for Hetzner, Cloudflare and the Pulumi
 backend, and must run from an address in `adminCidrs`. The private server's tower
-has the public one in it, never the other way around.
+has the others in it, never the other way around.
 
 ## Security
 

@@ -10,8 +10,8 @@ const config = new pulumi.Config();
 const domain = config.require("domain");
 const zoneId = config.require("zoneId");
 const location = config.require("location");
-// Account ids. The private server finds its own first owner; see its log.
-const owners = config.getObject<string[]>("owners") ?? [];
+// Account ids. Without any, each server prints an owner link in its log.
+const owners = config.getSecretObject<string[]>("owners") ?? pulumi.output<string[]>([]);
 const adminCidrs = config.requireSecretObject<string[]>("adminCidrs");
 
 // From `just package debian`.
@@ -41,16 +41,25 @@ const servers: Server[] = [
   {
     name: "private",
     port: 8080,
-    // Members reach the public server through this one. Never the other way
-    // around: the server in between can act as its users.
-    tower: [{ left: site("private", "Private"), right: site("public", "Public") }],
-    flags: ["--members=/var/lib/beamspeak/private/members"],
+    // Members reach the others through this one, if invited there too. Never
+    // the other way around: the server in between can act as its users.
+    tower: [
+      { left: site("private", "Private"), right: site("public", "Public") },
+      { left: site("thinktank", "Think Tank") },
+    ],
+    flags: [],
   },
   {
     name: "public",
     port: 8090,
     tower: [{ left: site("public", "Public") }],
     flags: ["--max-clients=100"],
+  },
+  {
+    name: "thinktank",
+    port: 8100,
+    tower: [{ left: site("thinktank", "Think Tank") }],
+    flags: [],
   },
 ];
 
@@ -108,9 +117,11 @@ const records = [...servers.map(it => it.name), "id"].map(name => new cloudflare
 const serverFlags = (server: Server) => [
   `127.0.0.1:${server.port}`, `--public-url=${url(server.name)}`,
   `--accounts=https://${accountsHost}`, `--trust-gateway=${url("private")}`,
-  ...owners.map(owner => `--owner=${owner}`),
+  // Only people with an invite may enter.
+  `--members=/var/lib/beamspeak/${server.name}/members`,
   `--tower=/var/lib/beamspeak/${server.name}/tower.json`, ...server.flags,
 ];
+const ownerFlags = owners.apply(it => it.map(owner => ` --owner=${owner}`).join(""));
 const accountsFlags = [
   `127.0.0.1:${accountsPort}`, `--url=https://${accountsHost}`, `--domain=${domain}`,
   ...servers.map(it => `--server=${url(it.name)}`),
@@ -137,7 +148,7 @@ const file = (path: string, content: pulumi.Input<string>) =>
 const files = pulumi.all([
   ...servers.flatMap(it => [
     file(`/etc/beamspeak/${it.name}.env`,
-      pulumi.interpolate`BEAMSPEAK_ARGS=${serverFlags(it).join(" ")} --trust-issuer=${issuer.publicKeyPem.apply(rawKey)}`),
+      pulumi.interpolate`BEAMSPEAK_ARGS=${serverFlags(it).join(" ")}${ownerFlags} --trust-issuer=${issuer.publicKeyPem.apply(rawKey)}`),
     file(`/etc/beamspeak/${it.name}.tower.json`, JSON.stringify({ floors: it.tower }, null, 2)),
   ]),
   file("/etc/beamspeak/accounts.env", `BEAMSPEAK_ACCOUNTS_ARGS=${accountsFlags.join(" ")}`),

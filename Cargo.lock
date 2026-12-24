@@ -1198,6 +1198,8 @@ dependencies = [
  "beamspeak-voice",
  "bevy",
  "clap",
+ "js-sys",
+ "wasm-bindgen",
  "web-sys",
 ]
 

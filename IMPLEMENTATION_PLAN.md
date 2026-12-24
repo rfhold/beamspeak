@@ -154,13 +154,13 @@ clash, and servers refuse invisible characters that would hide a clash.
 
 ## Deployment
 
-`infra/pulumi` runs two servers on beamspeak.io: `private`, by invitation, and
-`public`, for anyone with an account, up to a limit. They share a small machine
-with the account service, which costs half as much as two. Each runs as a user of
-its own, but whoever breaks out of one could reach all. Caddy
+`infra/pulumi` runs three servers on beamspeak.io: `private`, `public` and
+`thinktank`. All need an account and an invite, and an invite to one is good for
+that one only. They share a small machine with the account service. Each runs as
+a user of its own, but whoever breaks out of one could reach all. Caddy
 serves the browser client and passes on WebSockets on one domain, so an invite
 link is all that a guest needs. DNS does not go through Cloudflare's proxy,
-which would not carry voice. The private server is the gateway to the public one
+which would not carry voice. The private server is the gateway to the others
 and never the reverse, as a gateway can act as its users.
 
 ## Decisions
@@ -239,4 +239,5 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
   people behind them can take up slots.
 - Voice to other servers must be at the IP address the home server connects to.
 - Never tested: the 3D page on weak graphics hardware.
-- Never tested: touch screens, input methods, real screen readers.
+- Never tested: real touch screens (only a simulated finger in Firefox), input
+  methods, real screen readers.

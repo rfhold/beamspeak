@@ -89,11 +89,11 @@ struct Args {
     #[arg(long, value_name = "FILE")]
     tower: Option<PathBuf>,
 
-    /// Let the user with this public key, in hexadecimal, invite others with
-    /// `--members`, and rearrange the tower from the 3D client, which changes
-    /// its file. May be repeated.
-    #[arg(long = "owner", value_name = "KEY", value_parser = Trust::parse_issuer)]
-    owners: Vec<VerifyingKey>,
+    /// Let the user with this public key or account id, in hexadecimal, invite
+    /// others with `--members`, and rearrange the tower from the 3D client,
+    /// which changes its file. May be repeated.
+    #[arg(long = "owner", value_name = "KEY", value_parser = Trust::parse_user)]
+    owners: Vec<[u8; 32]>,
 
     /// Let clients reach this server through this one, so that it never sees
     /// their IP address. May be repeated.
@@ -204,7 +204,7 @@ async fn main() -> Result<()> {
         gateway: (!gateway.neighbors.is_empty()).then_some(gateway),
         trusted_gateways: (!args.trusted_gateways.is_empty()).then_some(args.trusted_gateways),
         objects: layout.as_ref().map(tower_objects).unwrap_or_default(),
-        owners: args.owners.iter().map(VerifyingKey::to_bytes).collect(),
+        owners: args.owners.iter().copied().collect(),
         on_change: args.tower.map(save_tower),
     };
     let server = Server::bind(args.addr, config).await?;

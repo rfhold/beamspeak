@@ -13,20 +13,23 @@
 <main id="welcome">
   <form id="connect">
     <h1>BeamSpeak</h1>
-    <p>Talk and write with everyone on a server.</p>
+    <p id="destination"></p>
     <label for="alias">Your name <span class="hint">(optional)</span></label>
     <input id="alias" placeholder="What others call you" maxlength="32" autocomplete="nickname">
-    <label for="server">Server address or invite link</label>
-    <!-- Browsers would take anything else for a path on this site. -->
-    <input id="server" placeholder="ws://host:8080" pattern="\s*(wss?|https)://.+" title="ws://host:port, wss://host or an invite link" autocapitalize="off" spellcheck="false" required>
-    <label for="through">Through <span class="hint">(optional)</span></label>
-    <input id="through" placeholder="ws://host:8080" pattern="\s*(wss?://.+)?" title="ws://host:port or wss://host" autocapitalize="off" spellcheck="false" aria-describedby="through-hint">
-    <p id="through-hint" class="hint">Another server to connect by way of, so that this one cannot see your IP address. Whoever runs it can read your messages.</p>
-    <label class="choice">
-      <input id="direct" type="checkbox" autocomplete="off" aria-describedby="direct-hint">
-      Allow direct voice
-    </label>
-    <p id="direct-hint" class="hint">Only matters on servers that do not relay voice. There, others in voice can see your IP address.</p>
+    <details id="options">
+      <summary>Other servers and options</summary>
+      <label for="server">Server address or invite link</label>
+      <!-- Browsers would take anything else for a path on this site. -->
+      <input id="server" placeholder="wss://host" pattern="\s*(wss?|https)://.+" title="ws://host:port, wss://host or an invite link" autocapitalize="off" spellcheck="false" required>
+      <label for="through">Through <span class="hint">(optional)</span></label>
+      <input id="through" placeholder="wss://host" pattern="\s*(wss?://.+)?" title="ws://host:port or wss://host" autocapitalize="off" spellcheck="false" aria-describedby="through-hint">
+      <p id="through-hint" class="hint">Another server to connect by way of, so that this one cannot see your IP address. Whoever runs it can read your messages.</p>
+      <label class="choice">
+        <input id="direct" type="checkbox" autocomplete="off" aria-describedby="direct-hint">
+        Allow direct voice
+      </label>
+      <p id="direct-hint" class="hint">Only matters on servers that do not relay voice. There, others in voice can see your IP address.</p>
+    </details>
     <!-- autocomplete: Firefox otherwise restores the enabled state on reload. -->
     <button id="enter" class="primary" autocomplete="off" disabled>Connect</button>
     <button id="visit" type="button" title="Walk around the server's tower in 3D. Loads about 10 MB.">Visit in 3D</button>
@@ -41,6 +44,7 @@
         <strong id="host"></strong>
         <span id="status" role="status"></span>
       </div>
+      <button id="visit-3d" class="quiet" title="Walk around in 3D. Loads about 10 MB." aria-label="Visit in 3D">3D</button>
       <button id="leave" class="quiet" title="Leave this server" aria-label="Leave this server"><i class="icon leave"></i></button>
     </header>
     <nav aria-label="Channels">

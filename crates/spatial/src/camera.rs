@@ -16,6 +16,12 @@ const FOLLOW_RATE: f32 = 7.0;
 #[derive(Resource)]
 pub struct Zoom(pub f32);
 
+impl Zoom {
+    pub fn scale(&mut self, factor: f32) {
+        self.0 = (self.0 * factor).clamp(NEAREST, FURTHEST);
+    }
+}
+
 pub fn plugin(app: &mut App) {
     if !app.world().contains_resource::<Zoom>() {
         app.insert_resource(Zoom(19.0));
@@ -42,7 +48,7 @@ fn zoom(mut wheel: MessageReader<MouseWheel>, mut zoom: ResMut<Zoom>) {
             MouseScrollUnit::Line => event.y,
             MouseScrollUnit::Pixel => event.y / 50.0,
         };
-        zoom.0 = (zoom.0 * (-0.12 * lines).exp()).clamp(NEAREST, FURTHEST);
+        zoom.scale((-0.12 * lines).exp());
     }
 }
 

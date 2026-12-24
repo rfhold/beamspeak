@@ -178,7 +178,18 @@ listen(get("add-device"), "click", async () => {
 listen(get("link"), "focus", () => get("link").select());
 
 if (linking) {
-  get("purpose").textContent = `Sign in to use BeamSpeak: ${wanted.get("device") || "this device"}.`;
+  const device = wanted.get("device") || "this device";
+  const site = device.startsWith("Browser at ") && device.slice("Browser at ".length);
+  get("purpose").textContent = site ? `Sign in to ${site}.` : `Sign in to the BeamSpeak app: ${device}.`;
+  if (wanted.has("invited")) {
+    get("purpose").textContent = `You are invited to ${site || "a BeamSpeak server"}.`;
+    get("name-label").textContent = "Choose a name for your account.";
+    get("login").textContent = "I already have an account";
+    get("purpose").after(get("new"));
+    get("or").after(get("login"));
+    get("login").classList.remove("primary");
+    get("create").classList.add("primary");
+  }
   get("name").value = wanted.get("name") ?? "";
 }
 if (recovery) {

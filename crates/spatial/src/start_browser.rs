@@ -1,11 +1,19 @@
 //! Fills the page and connects to the server named in its address.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use beamspeak_browser::{
     Config, Engine, default_server, document, gave_up, load_alias, load_identity, returned, window,
 };
+use beamspeak_core::parse_server;
 use beamspeak_tower::{CHANNEL, HEARING};
 use bevy::prelude::*;
-use web_sys::UrlSearchParams;
+use wasm_bindgen::prelude::*;
+use web_sys::{HtmlInputElement, UrlSearchParams};
+
+use crate::touch::TouchScreen;
+use crate::world::Client;
 
 pub fn run() {
     match connect() {
@@ -22,6 +30,12 @@ pub fn run() {
                 ..default()
             }));
             app.world_mut().spawn(Camera3d::default());
+            let touch = document()
+                .body()
+                .is_some_and(|body| body.class_list().contains("touch"));
+            app.insert_resource(TouchScreen(touch));
+            app.insert_non_send(listen_for_words())
+                .add_systems(Update, say);
             crate::add_client(&mut app, engine, sign_in);
             app.run();
         }
@@ -31,6 +45,62 @@ pub fn run() {
             }
         }
     }
+}
+
+pub const HAS_TEXT_CLIENT: bool = true;
+
+/// Goes to the page of the client without 3D, which connects at once.
+pub fn open_text_client() {
+    let server = String::from(js_sys::encode_uri_component(&parse_server(&server()).0));
+    let _ = window().location().assign(&format!("./?server={server}"));
+}
+
+/// The page's own text field, which phones need to show their keyboard, and
+/// whether the user is done typing.
+struct Words {
+    field: Option<HtmlInputElement>,
+    done: Rc<Cell<bool>>,
+}
+
+fn listen_for_words() -> Words {
+    let done = Rc::new(Cell::new(false));
+    let field = document().get_element_by_id("words");
+    if let Some(form) = document().get_element_by_id("say") {
+        let done = done.clone();
+        let listener = Closure::<dyn Fn(web_sys::Event)>::new(move |event: web_sys::Event| {
+            event.prevent_default();
+            done.set(true);
+        });
+        let _ = form.add_event_listener_with_callback("submit", listener.as_ref().unchecked_ref());
+        listener.forget();
+    }
+    Words {
+        field: field.and_then(|field| field.dyn_into().ok()),
+        done,
+    }
+}
+
+fn say(words: NonSend<Words>, client: NonSend<Client>) {
+    let Some(field) = words.field.as_ref().filter(|_| words.done.take()) else {
+        return;
+    };
+    // What cannot be sent stays, so that it can be sent later.
+    if client.0.state.borrow().is_online() {
+        let line = field.value().trim().to_string();
+        field.set_value("");
+        if !line.is_empty() {
+            client.0.update(|client| client.utter(&line));
+        }
+    }
+}
+
+/// As named in the page's address.
+fn server() -> String {
+    let search = window().location().search().unwrap_or_default();
+    let search = UrlSearchParams::new_with_str(&search).ok();
+    search
+        .and_then(|search| search.get("server"))
+        .unwrap_or_else(default_server)
 }
 
 /// What the page has room for. The default can be more than the browser manages.
@@ -46,12 +116,8 @@ fn connect() -> Result<(Engine, bool), String> {
     let returned = returned();
     // Going back from there should not lead there again.
     let sign_in = returned.is_none() && !gave_up();
-    let search = window().location().search().unwrap_or_default();
-    let search = UrlSearchParams::new_with_str(&search).ok();
     let engine = Engine::start(Config {
-        url: search
-            .and_then(|search| search.get("server"))
-            .unwrap_or_else(default_server),
+        url: server(),
         through: None,
         identity: load_identity()?,
         sign_in: returned,

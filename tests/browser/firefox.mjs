@@ -253,6 +253,22 @@ class Page {
     return this.send("input.performActions", { context: this.context, actions: [source] });
   }
 
+  // Puts a finger down at one place, moves it to another, and holds it there.
+  touch([fromX, fromY], [toX, toY], ms) {
+    return this.perform({
+      type: "pointer",
+      id: "finger",
+      parameters: { pointerType: "touch" },
+      actions: [
+        { type: "pointerMove", x: fromX, y: fromY },
+        { type: "pointerDown", button: 0 },
+        { type: "pointerMove", x: toX, y: toY, duration: 100 },
+        { type: "pause", duration: ms },
+        { type: "pointerUp", button: 0 },
+      ],
+    });
+  }
+
   async screenshot() {
     const { data } = await this.send("browsingContext.captureScreenshot", { context: this.context });
     return data;

@@ -1,5 +1,6 @@
 //! Asks which server to connect to.
 
+use beamspeak_core::parse_server;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Input;
@@ -16,8 +17,17 @@ const DIRECT_VOICE: &str = "Only matters on servers that do not relay voice. \
 
 impl BeamSpeak {
     pub(crate) fn welcome(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let options = self.options.then(|| self.options(cx));
         let theme = cx.theme();
-        let ready = !self.server.read(cx).value().trim().is_empty();
+        let (server, invite) = parse_server(&self.server.read(cx).value());
+        let host = server.split("://").last().unwrap_or_default();
+        let (destination, action) = match invite {
+            Some(_) => (format!("You are invited to {host}."), "Accept invite"),
+            None => (
+                "Talk and write with everyone on a server.".into(),
+                "Connect",
+            ),
+        };
         let form = v_flex()
             .w(px(360.))
             .gap_3()
@@ -31,12 +41,55 @@ impl BeamSpeak {
                 div()
                     .pb_3()
                     .text_color(theme.muted_foreground)
-                    .child("Talk and write with everyone on a server."),
+                    .child(destination),
             )
             .child(div().text_sm().child("Your name (optional)"))
             .child(Input::new(&self.alias).aria_label("Your name"))
             .child(div().text_sm().child("Server address or invite link"))
             .child(Input::new(&self.server).aria_label("Server address"))
+            .child(
+                Button::new("options")
+                    .ghost()
+                    .small()
+                    .label(if self.options {
+                        "Fewer options"
+                    } else {
+                        "More options"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.options = !this.options;
+                        cx.notify();
+                    })),
+            )
+            .children(options)
+            .child(
+                Button::new("connect")
+                    .primary()
+                    .large()
+                    .label(action)
+                    .disabled(host.is_empty())
+                    .loading(self.connected)
+                    .on_click(cx.listener(|this, _, window, cx| this.connect(window, cx))),
+            )
+            .children(self.problem.clone().map(|problem| {
+                div()
+                    .text_sm()
+                    .text_color(theme.danger)
+                    .child(format!("Cannot connect: {problem}"))
+            }));
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .child(form)
+    }
+
+    /// What few people need.
+    fn options(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        v_flex()
+            .gap_3()
             .child(div().text_sm().child("Through (optional)"))
             .child(Input::new(&self.through).aria_label("Through"))
             .child(
@@ -66,26 +119,5 @@ impl BeamSpeak {
                             .child(DIRECT_VOICE),
                     ),
             )
-            .child(
-                Button::new("connect")
-                    .primary()
-                    .large()
-                    .label("Connect")
-                    .disabled(!ready)
-                    .loading(self.connected)
-                    .on_click(cx.listener(|this, _, window, cx| this.connect(window, cx))),
-            )
-            .children(self.problem.clone().map(|problem| {
-                div()
-                    .text_sm()
-                    .text_color(theme.danger)
-                    .child(format!("Cannot connect: {problem}"))
-            }));
-        v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .p_4()
-            .child(form)
     }
 }

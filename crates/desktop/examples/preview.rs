@@ -104,6 +104,7 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
         connect: state.is_some(),
         direct_voice: false,
         through: None,
+        has_3d: true,
         channels: ["lobby", "general", "music"].map(Into::into).into(),
     };
     cx.update(|cx| beamspeak_desktop::open(cx, start, commands, receiver));

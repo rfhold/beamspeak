@@ -35,8 +35,16 @@ pub(crate) fn is_for(pass: &[u8], address: &str) -> bool {
 }
 
 /// The page where the user links the device with this key to their account.
-/// Then it goes to `back`, with a code added at the end.
-pub fn sign_in_link(accounts: &str, key: &str, back: &str, device: &str, alias: &str) -> String {
+/// Then it goes to `back`, with a code added at the end. Whoever was `invited`
+/// probably has no account yet.
+pub fn sign_in_link(
+    accounts: &str,
+    key: &str,
+    back: &str,
+    device: &str,
+    alias: &str,
+    invited: bool,
+) -> String {
     let escape = |text: &str| -> String {
         let escape = |byte: u8| match byte {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' => char::from(byte).into(),
@@ -45,7 +53,8 @@ pub fn sign_in_link(accounts: &str, key: &str, back: &str, device: &str, alias: 
         text.bytes().map(escape).collect()
     };
     let (back, device, alias) = (escape(back), escape(device), escape(alias));
-    format!("{accounts}/#key={key}&return={back}&device={device}&name={alias}")
+    let invited = if invited { "&invited" } else { "" };
+    format!("{accounts}/#key={key}&return={back}&device={device}&name={alias}{invited}")
 }
 
 #[cfg(test)]
@@ -79,10 +88,11 @@ mod tests {
                 "ab",
                 "http://127.0.0.1:1/?code=",
                 "a&b",
-                "\u{f6}"
+                "\u{f6}",
+                true
             ),
             "https://id.example/#key=ab&return=http%3A%2F%2F127.0.0.1%3A1%2F%3Fcode%3D\
-             &device=a%26b&name=%C3%B6"
+             &device=a%26b&name=%C3%B6&invited"
         );
     }
 }
