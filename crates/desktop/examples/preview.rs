@@ -1,0 +1,138 @@
+//! Draws the window with made-up content into PNG files, without a screen.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use beamspeak_core::{Chat, Entry, Identity, Member, Session, State, Status};
+use beamspeak_desktop::{Icons, Start, Update};
+use futures_channel::mpsc::unbounded;
+use gpui_kit::{AnyWindowHandle, HeadlessAppContext, px, size};
+
+const CHAT: [(&str, &str); 6] = [
+    (
+        "3fa1c2d4",
+        "Morning! Does the **new build** work for everyone?",
+    ),
+    (
+        "3fa1c2d4",
+        "Steps I tried:\n\n1. joined `#lobby`\n2. muted, *unmuted*\n3. pulled the network cable",
+    ),
+    (
+        "c91e07ab",
+        "Works here. This is the part that changed:\n\n```rust\nlet gains = session.gains();\nmixer.set_gains(link, gains);\n```",
+    ),
+    (
+        "c91e07ab",
+        "> pulled the network cable\n\nBrave. See [the notes](https://example.com).",
+    ),
+    (
+        "7bd05e11",
+        "| Client | Voice |\n| --- | --- |\n| desktop | yes |\n| browser | yes |",
+    ),
+    (
+        "7bd05e11",
+        "![tracker](https://example.com/pixel.png) <img src=x onerror=alert(1)> ~~old~~",
+    ),
+];
+
+fn main() -> gpui_kit::Result<()> {
+    let folder = std::env::args().nth(1).unwrap_or("target/preview".into());
+    std::fs::create_dir_all(&folder)?;
+    let state = state();
+    let quiet = State {
+        in_voice: false,
+        speaking: false,
+        audio: String::new(),
+        ..state.clone()
+    };
+    let offline = State {
+        status: Status::Offline("connection lost".into()),
+        members: Default::default(),
+        ..quiet.clone()
+    };
+    for (name, width, state) in [
+        ("welcome", 1080., None),
+        ("voice", 1080., Some(state)),
+        ("quiet", 1080., Some(quiet)),
+        ("offline", 640., Some(offline)),
+    ] {
+        draw(
+            &Path::new(&folder).join(name).with_extension("png"),
+            width,
+            state,
+        )?;
+    }
+    Ok(())
+}
+
+fn state() -> State {
+    let session = Session::new(Identity::from_seed([7; 32]), None);
+    let member = |name: &str, in_voice, speaking| Member {
+        name: name.into(),
+        in_voice,
+        speaking,
+        ..Default::default()
+    };
+    let members = [
+        member("3fa1c2d4", true, true),
+        member("c91e07ab", true, false),
+        member("7bd05e11", false, false),
+    ];
+    State {
+        status: Status::Online,
+        channel: "lobby".into(),
+        in_voice: true,
+        speaking: true,
+        audio: "microphone live".into(),
+        members: members.map(|m| (m.name.clone(), m)).into(),
+        ..session.state().clone()
+    }
+}
+
+fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
+    let platform = gpui_kit::platform::current_platform(true);
+    let mut cx = HeadlessAppContext::with_platform(
+        platform.text_system(),
+        Arc::new(Icons),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    let (commands, _commands) = unbounded();
+    let (updates, receiver) = unbounded();
+    let start = Start {
+        server: "ws://127.0.0.1:8080".into(),
+        connect: state.is_some(),
+        direct_voice: false,
+        through: None,
+        channels: ["lobby", "general", "music"].map(Into::into).into(),
+    };
+    cx.update(|cx| beamspeak_desktop::open(cx, start, commands, receiver));
+    cx.run_until_parked();
+    if let Some(state) = state {
+        let _ = updates.unbounded_send(Update::State(state));
+        for (index, (name, text)) in (0..).zip(CHAT) {
+            let entry = Entry::Message {
+                name: name.into(),
+                text: text.into(),
+                timestamp_ms: 1_800_000_000_000 + index * 60_000,
+            };
+            let channel = "lobby".into();
+            let _ = updates.unbounded_send(Update::Chat(Chat { channel, entry }));
+        }
+    }
+    cx.run_until_parked();
+    let window: AnyWindowHandle = cx.update(|cx| cx.windows()[0]);
+    cx.update_window(window, |_, window, cx| {
+        window.resize(size(px(width), px(720.)));
+        window.bounds_changed(cx);
+    })?;
+    for _ in 0..4 {
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        })?;
+    }
+    cx.capture_screenshot(window)?.save(path)?;
+    println!("{}", path.display());
+    Ok(())
+}

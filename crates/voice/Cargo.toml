@@ -1,0 +1,12 @@
+[package]
+name = "beamspeak-voice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Encoding and mixing. Browsers bring their own.
+opus = ["dep:opus"]
+
+[dependencies]
+opus = { version = "0.3", optional = true }

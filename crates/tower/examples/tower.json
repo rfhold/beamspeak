@@ -1,0 +1,12 @@
+{
+  "floors": [
+    {
+      "left": { "name": "Home", "url": "ws://127.0.0.1:8080", "rooms": ["general", "music"] },
+      "right": { "name": "Workshop", "url": "ws://127.0.0.1:8090", "rooms": ["design", "build", "review"] }
+    },
+    {
+      "left": { "name": "Arcade", "url": "ws://127.0.0.1:8091", "rooms": ["party", "ranked"] },
+      "right": { "name": "Library", "url": "ws://127.0.0.1:8092", "rooms": ["reading", "quiet"] }
+    }
+  ]
+}

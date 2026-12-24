@@ -1,0 +1,526 @@
+//! What is on the screen in front of the tower, and the keys that go with it.
+
+use beamspeak_core::Status;
+use beamspeak_tower as tower;
+use beamspeak_tower::{Area, Lift, Side, Slot};
+use bevy::input::keyboard::{Key, KeyboardInput};
+use bevy::picking::events::PointerPress;
+use bevy::picking::hover::Hovered;
+use bevy::prelude::*;
+
+use crate::arrange::Arranging;
+use crate::look::{AMBER, Fonts, GREEN, MUTED, PANEL, RAISED, RED, TEXT, name_color};
+use crate::world::{Client, Person, Player, Tower, Typing, in_earshot};
+
+/// How many floors the panel shows, below and above the user.
+const FLOORS_LISTED: usize = 5;
+const PEOPLE_LISTED: usize = 8;
+
+pub fn plugin(app: &mut App) {
+    app.add_observer(press_button)
+        .add_systems(Startup, build)
+        .add_systems(
+            Update,
+            (
+                press_keys,
+                (
+                    show_place,
+                    show_people,
+                    show_floors,
+                    show_buttons,
+                    show_typing,
+                ),
+            )
+                .chain(),
+        );
+}
+
+/// What a button or key does.
+#[derive(Component, Debug, Clone, Copy, PartialEq)]
+enum Action {
+    Voice,
+    Mute,
+    Captions,
+    Up,
+    Down,
+    /// Send the lift to a floor.
+    Lift(usize),
+    /// Send the lift to the user.
+    Call,
+    Arrange,
+    Say,
+}
+
+#[derive(Component)]
+struct PlaceText;
+#[derive(Component)]
+struct StatusText;
+#[derive(Component)]
+struct PeopleList;
+#[derive(Component)]
+struct FloorList;
+#[derive(Component)]
+struct SayText;
+/// The words on a button.
+#[derive(Component)]
+struct ButtonText(Action);
+
+fn panel() -> impl Bundle {
+    (
+        Node {
+            position_type: PositionType::Absolute,
+            flex_direction: FlexDirection::Column,
+            padding: UiRect::all(px(12)),
+            row_gap: px(4),
+            border_radius: BorderRadius::all(px(10)),
+            ..default()
+        },
+        BackgroundColor(PANEL),
+    )
+}
+
+fn build(mut commands: Commands, fonts: Res<Fonts>) {
+    commands
+        .spawn(panel())
+        .entry::<Node>()
+        .and_modify(|mut node| {
+            node.left = px(16);
+            node.top = px(16);
+            node.max_width = px(300);
+        })
+        .entity()
+        .with_children(|panel| {
+            panel.spawn((
+                PlaceText,
+                Text::default(),
+                fonts.bold(18.0),
+                TextColor(TEXT),
+            ));
+            panel.spawn((
+                StatusText,
+                Text::default(),
+                fonts.regular(13.0),
+                TextColor(MUTED),
+            ));
+            panel.spawn((
+                PeopleList,
+                Node {
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(2),
+                    ..default()
+                },
+            ));
+        });
+    commands
+        .spawn((FloorList, panel()))
+        .entry::<Node>()
+        .and_modify(|mut node| {
+            node.right = px(16);
+            node.top = px(16);
+            node.padding = UiRect::all(px(6));
+            node.row_gap = px(2);
+        });
+
+    let bar = Node {
+        position_type: PositionType::Absolute,
+        bottom: px(16),
+        width: percent(100),
+        flex_direction: FlexDirection::Column,
+        align_items: AlignItems::Center,
+        row_gap: px(8),
+        ..default()
+    };
+    commands
+        .spawn((bar, Pickable::IGNORE))
+        .with_children(|bar| {
+            bar.spawn((
+                Action::Say,
+                Hovered::default(),
+                Node {
+                    min_width: px(380),
+                    max_width: px(640),
+                    padding: UiRect::axes(px(14), px(9)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(10)),
+                    ..default()
+                },
+                BackgroundColor(PANEL),
+                BorderColor::all(RAISED),
+            ))
+            .with_child((
+                SayText,
+                Text::default(),
+                fonts.regular(15.0),
+                TextColor(MUTED),
+            ));
+            bar.spawn((
+                Node {
+                    column_gap: px(6),
+                    padding: UiRect::all(px(6)),
+                    border_radius: BorderRadius::all(px(10)),
+                    ..default()
+                },
+                BackgroundColor(PANEL),
+            ))
+            .with_children(|buttons| {
+                for action in [
+                    Action::Voice,
+                    Action::Mute,
+                    Action::Captions,
+                    Action::Call,
+                    Action::Up,
+                    Action::Down,
+                    Action::Arrange,
+                ] {
+                    buttons.spawn(button(action)).with_child((
+                        ButtonText(action),
+                        Text::default(),
+                        fonts.bold(14.0),
+                        TextColor(TEXT),
+                    ));
+                }
+            });
+        });
+}
+
+fn button(action: Action) -> impl Bundle {
+    (
+        action,
+        Hovered::default(),
+        Node {
+            padding: UiRect::axes(px(12), px(7)),
+            border_radius: BorderRadius::all(px(7)),
+            ..default()
+        },
+        BackgroundColor(Color::NONE),
+    )
+}
+
+/// What it takes to do anything.
+#[derive(bevy::ecs::system::SystemParam)]
+struct Controls<'w, 's> {
+    client: NonSend<'w, Client>,
+    tower: Res<'w, Tower>,
+    typing: ResMut<'w, Typing>,
+    arranging: ResMut<'w, Arranging>,
+    player: Single<'w, 's, &'static Transform, With<Player>>,
+}
+
+impl Controls<'_, '_> {
+    fn here(&self) -> usize {
+        tower::nearest_floor(self.player.translation.y)
+    }
+
+    fn on_lift(&self) -> bool {
+        Area::of(self.player.translation.to_array()) == Area::Lift
+    }
+
+    /// Whether there is any point in this now.
+    fn offers(&self, action: Action) -> bool {
+        let state = self.client.0.state.borrow();
+        let last = self.tower.layout.floors.len().saturating_sub(1);
+        match action {
+            Action::Voice => state.in_voice || state.is_online(),
+            Action::Mute => state.in_voice,
+            // Browsers have nothing to recognize speech with.
+            Action::Captions => state.in_voice && cfg!(not(target_arch = "wasm32")),
+            Action::Up => self.on_lift() && self.tower.destination() < last,
+            Action::Down => self.on_lift() && self.tower.destination() > 0,
+            Action::Call => {
+                let away = self.tower.destination() != self.here()
+                    || Lift::floor_at(self.tower.height) != Some(self.here());
+                !self.on_lift() && away
+            }
+            Action::Arrange => self.tower.writable,
+            Action::Lift(_) | Action::Say => state.is_online(),
+        }
+    }
+
+    fn perform(&mut self, action: Action) {
+        if !self.offers(action) {
+            return;
+        }
+        let (client, tower) = (&*self.client, &*self.tower);
+        match action {
+            Action::Voice => client
+                .0
+                .update(|client| client.set_voice(!client.state().in_voice)),
+            Action::Mute => client
+                .0
+                .update(|client| client.set_muted(!client.state().muted)),
+            Action::Captions => client
+                .0
+                .update(|client| client.set_captions(!client.state().captioning)),
+            Action::Up => tower.send_lift(client, tower.destination() + 1),
+            Action::Down => tower.send_lift(client, tower.destination().saturating_sub(1)),
+            Action::Lift(floor) => tower.send_lift(client, floor),
+            Action::Call => tower.send_lift(client, self.here()),
+            Action::Arrange => self.arranging.toggle(),
+            Action::Say => self.typing.0 = Some(String::new()),
+        }
+    }
+}
+
+fn press_button(press: On<PointerPress>, buttons: Query<&Action>, mut controls: Controls) {
+    if press.button == PointerButton::Primary
+        && let Ok(action) = buttons.get(press.entity)
+    {
+        controls.perform(*action);
+    }
+}
+
+fn press_keys(mut events: MessageReader<KeyboardInput>, mut controls: Controls) {
+    for event in events.read().filter(|event| event.state.is_pressed()) {
+        // The same keys as in the other clients work even while typing.
+        let action = match event.key_code {
+            _ if event.repeat => None,
+            KeyCode::F2 => Some(Action::Voice),
+            KeyCode::F3 => Some(Action::Mute),
+            KeyCode::F4 => Some(Action::Captions),
+            _ if controls.typing.0.is_some() => None,
+            KeyCode::KeyV => Some(Action::Voice),
+            KeyCode::KeyM => Some(Action::Mute),
+            KeyCode::KeyC => Some(Action::Captions),
+            KeyCode::KeyR | KeyCode::PageUp => Some(Action::Up),
+            KeyCode::KeyF | KeyCode::PageDown => Some(Action::Down),
+            KeyCode::KeyE => Some(Action::Call),
+            KeyCode::KeyT => Some(Action::Arrange),
+            KeyCode::Enter | KeyCode::NumpadEnter => Some(Action::Say),
+            _ => None,
+        };
+        if let Some(action) = action {
+            controls.perform(action);
+            continue;
+        }
+        // What cannot be sent stays, so that it can be sent later.
+        let ready = !event.repeat && controls.offers(Action::Say);
+        let Some(line) = &mut controls.typing.0 else {
+            continue;
+        };
+        match &event.logical_key {
+            Key::Enter if ready => {
+                let line = std::mem::take(line).trim().to_string();
+                controls.typing.0 = None;
+                if !line.is_empty() {
+                    controls.client.0.update(move |client| client.utter(&line));
+                }
+            }
+            Key::Escape => controls.typing.0 = None,
+            Key::Backspace => drop(line.pop()),
+            _ => {
+                let text = event.text.as_deref().unwrap_or_default();
+                let room = beamspeak_core::MAX_TEXT_BYTES.saturating_sub(line.len() + 4);
+                if text.len() <= room {
+                    line.extend(text.chars().filter(|c| !c.is_control()));
+                }
+            }
+        }
+    }
+}
+
+fn show_place(
+    client: NonSend<Client>,
+    tower: Res<Tower>,
+    player: Single<&Transform, With<Player>>,
+    mut place: Single<&mut Text, (With<PlaceText>, Without<StatusText>)>,
+    mut status: Single<(&mut Text, &mut TextColor), With<StatusText>>,
+) {
+    let state = client.0.state.borrow();
+    place.set_if_neq(Text(name_place(&tower, &player)));
+    let trouble = state.status.trouble();
+    let (text, color) = if let Some(trouble) = trouble {
+        let refused = matches!(state.status, Status::Refused(_));
+        (trouble, if refused { RED } else { AMBER })
+    } else if !state.is_online() {
+        ("Connecting".into(), MUTED)
+    } else if !tower.is_known() {
+        let text = "There is no tower on this server. Whoever runs it can add one with --tower.";
+        (text.into(), AMBER)
+    } else if state.in_voice {
+        (state.voice_summary(), MUTED)
+    } else {
+        ("You are not in voice".into(), MUTED)
+    };
+    status.0.set_if_neq(Text(text));
+    status.1.set_if_neq(TextColor(color));
+}
+
+fn name_place(tower: &Tower, player: &Transform) -> String {
+    if !tower.is_known() {
+        return "BeamSpeak".into();
+    }
+    let floor = tower::nearest_floor(player.translation.y);
+    let site = |side: Side| tower.layout.site(Slot { floor, side });
+    let area = Area::of(player.translation.to_array());
+    match (area, area.side().and_then(site)) {
+        (Area::Room(_, room), Some(site)) => match site.rooms.get(room) {
+            Some(room) => format!("# {room} at {}", site.name),
+            None => site.name.clone(),
+        },
+        (Area::Lobby(_), Some(site)) => format!("{}, lobby", site.name),
+        (Area::Corridor(_), Some(site)) => format!("{}, corridor", site.name),
+        _ => format!("Lift, floor {}", floor + 1),
+    }
+}
+
+/// Lists whoever is in earshot, the nearest first.
+fn show_people(
+    mut commands: Commands,
+    list: Single<Entity, With<PeopleList>>,
+    player: Single<&Transform, With<Player>>,
+    people: Query<(&Person, &Transform), Without<Player>>,
+    fonts: Res<Fonts>,
+    mut shown: Local<Vec<(String, bool, bool)>>,
+) {
+    let mut near: Vec<_> = people
+        .iter()
+        .filter(|(_, at)| in_earshot(&player, at))
+        .map(|(person, at)| (at.translation.distance(player.translation), &person.member))
+        .collect();
+    near.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+    let more = near.len().saturating_sub(PEOPLE_LISTED);
+    let mut rows: Vec<_> = near
+        .iter()
+        .take(PEOPLE_LISTED)
+        .map(|(_, member)| (member.name.clone(), member.in_voice, member.speaking))
+        .collect();
+    if more > 0 {
+        rows.push((format!("and {more} more"), false, false));
+    }
+    if rows == *shown {
+        return;
+    }
+    let mut list = commands.entity(*list);
+    list.despawn_related::<Children>();
+    list.with_children(|list| {
+        for (name, in_voice, speaking) in &rows {
+            let color = match (speaking, in_voice) {
+                (true, _) => GREEN,
+                (false, true) => name_color(name),
+                (false, false) => MUTED,
+            };
+            list.spawn((Text::new(name), fonts.regular(14.0), TextColor(color)));
+        }
+    });
+    *shown = rows;
+}
+
+/// The part of the tower around the user. Choosing a floor sends the lift.
+fn show_floors(
+    mut commands: Commands,
+    list: Single<Entity, With<FloorList>>,
+    tower: Res<Tower>,
+    player: Single<&Transform, With<Player>>,
+    fonts: Res<Fonts>,
+    mut shown: Local<Option<(usize, usize)>>,
+) {
+    let here = tower::nearest_floor(player.translation.y);
+    let now = Some((here, tower.destination()));
+    if !tower.is_changed() && *shown == now {
+        return;
+    }
+    *shown = now;
+    let mut list = commands.entity(*list);
+    list.despawn_related::<Children>();
+    let first = here.saturating_sub(FLOORS_LISTED);
+    let floors = tower.layout.floors.iter().enumerate().skip(first);
+    let floors: Vec<_> = floors.take(2 * FLOORS_LISTED + 1).collect();
+    list.with_children(|list| {
+        for (index, floor) in floors.into_iter().rev() {
+            let sites = [&floor.left, &floor.right].into_iter().flatten();
+            let names: Vec<_> = sites.map(|site| site.name.as_str()).collect();
+            let number = if index == tower.destination() {
+                AMBER
+            } else {
+                MUTED
+            };
+            let mut row = list.spawn(button(Action::Lift(index)));
+            row.entry::<Node>().and_modify(|mut node| {
+                node.column_gap = px(10);
+                node.padding = UiRect::axes(px(10), px(5));
+            });
+            row.with_children(|row| {
+                let color = if index == here { TEXT } else { MUTED };
+                row.spawn((
+                    Text::new((index + 1).to_string()),
+                    fonts.bold(14.0),
+                    TextColor(number),
+                ));
+                let names = names.join("  \u{b7}  ");
+                row.spawn((Text::new(names), fonts.regular(14.0), TextColor(color)));
+            });
+        }
+    });
+}
+
+fn show_buttons(
+    controls: Controls,
+    mut buttons: Query<(&Action, &Hovered, &mut Node, &mut BackgroundColor)>,
+    mut texts: Query<(&ButtonText, &mut Text)>,
+) {
+    let (in_voice, muted, captioning) = {
+        let state = controls.client.0.state.borrow();
+        (state.in_voice, state.muted, state.captioning)
+    };
+    for (action, hovered, mut node, mut color) in &mut buttons {
+        if matches!(action, Action::Say) {
+            continue;
+        }
+        let display = if controls.offers(*action) || matches!(action, Action::Lift(_)) {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if node.display != display {
+            node.display = display;
+        }
+        let active = match action {
+            Action::Voice => !in_voice,
+            Action::Arrange => controls.arranging.is_on(),
+            Action::Captions => captioning,
+            _ => false,
+        };
+        let shade = match hovered.get() {
+            true => RAISED.lighter(0.06),
+            false if active => RAISED,
+            false => Color::NONE,
+        };
+        color.set_if_neq(BackgroundColor(shade));
+    }
+    for (ButtonText(action), mut text) in &mut texts {
+        let words = match action {
+            Action::Voice if in_voice => "Leave voice (V)",
+            Action::Voice => "Join voice (V)",
+            Action::Mute if muted => "Unmute (M)",
+            Action::Mute => "Mute (M)",
+            Action::Captions => "Captions (C)",
+            Action::Up => "Up (R)",
+            Action::Down => "Down (F)",
+            Action::Call => "Call the lift (E)",
+            Action::Arrange if controls.arranging.is_on() => "Done (T)",
+            Action::Arrange => "Arrange (T)",
+            Action::Lift(_) | Action::Say => continue,
+        };
+        text.set_if_neq(Text::new(words));
+    }
+}
+
+fn show_typing(
+    typing: Res<Typing>,
+    arranging: Res<Arranging>,
+    mut say: Single<(&mut Text, &mut TextColor), With<SayText>>,
+) {
+    let (text, color) = match &typing.0 {
+        _ if arranging.is_on() => {
+            let text = "Drag servers and rooms to where you want them";
+            (text.into(), AMBER)
+        }
+        Some(line) => (format!("{line}_"), TEXT),
+        None => (
+            "Press Enter to say something nearby. WASD walks.".into(),
+            MUTED,
+        ),
+    };
+    say.0.set_if_neq(Text(text));
+    say.1.set_if_neq(TextColor(color));
+}

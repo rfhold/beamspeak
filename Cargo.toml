@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+beamspeak-protocol = { path = "crates/protocol" }
+beamspeak-pass = { path = "crates/pass" }
+beamspeak-core = { path = "crates/core" }
+beamspeak-voice = { path = "crates/voice" }
+beamspeak-relay = { path = "crates/relay" }
+beamspeak-server = { path = "crates/server" }
+beamspeak-tower = { path = "crates/tower" }
+beamspeak-browser = { path = "crates/browser" }
+beamspeak-native = { path = "crates/native" }
+
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ed25519-dalek = "3"
+futures-util = "0.3"
+getrandom = "0.4"
+prost = "0.14"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = "0.30"
+
+# Bevy and Opus are unusably slow without optimized dependencies.
+[profile.dev.package."*"]
+opt-level = 2
+
+# People download this one.
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"

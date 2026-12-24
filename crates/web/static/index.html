@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- A second line of defence: nothing in a message can run or load anything. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self' ws: wss:; form-action 'none'; base-uri 'none'">
+<title>BeamSpeak</title>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="main.js"></script>
+</head>
+<body id="page">
+<main id="welcome">
+  <form id="connect">
+    <h1>BeamSpeak</h1>
+    <p>Talk and write with everyone on a server.</p>
+    <label for="server">Server address</label>
+    <!-- Browsers would take anything else for a path on this site. -->
+    <input id="server" placeholder="ws://host:8080" pattern="\s*wss?://.+" title="ws://host:port or wss://host" autocapitalize="off" spellcheck="false" required>
+    <label for="through">Through <span class="hint">(optional)</span></label>
+    <input id="through" placeholder="ws://host:8080" pattern="\s*(wss?://.+)?" title="ws://host:port or wss://host" autocapitalize="off" spellcheck="false" aria-describedby="through-hint">
+    <p id="through-hint" class="hint">Another server to connect by way of, so that this one cannot see your IP address. Whoever runs it can read your messages.</p>
+    <label class="choice">
+      <input id="direct" type="checkbox" autocomplete="off" aria-describedby="direct-hint">
+      Allow direct voice
+    </label>
+    <p id="direct-hint" class="hint">Only matters on servers that do not relay voice. There, others in voice can see your IP address.</p>
+    <!-- autocomplete: Firefox otherwise restores the enabled state on reload. -->
+    <button id="enter" class="primary" autocomplete="off" disabled>Connect</button>
+    <button id="visit" type="button" title="Walk around the server's tower in 3D. Loads about 10 MB.">Visit in 3D</button>
+    <p id="problem" role="alert"></p>
+  </form>
+</main>
+
+<div id="window" hidden>
+  <div class="sidebar">
+    <header id="place">
+      <div>
+        <strong id="host"></strong>
+        <span id="status" role="status"></span>
+      </div>
+      <button id="leave" class="quiet" title="Leave this server" aria-label="Leave this server"><i class="icon leave"></i></button>
+    </header>
+    <nav aria-label="Channels">
+      <ul id="channels"></ul>
+      <form id="new-channel">
+        <i class="icon plus"></i>
+        <input id="channel" placeholder="Join a channel" aria-label="Join a channel" maxlength="64" autocapitalize="off" autocomplete="off">
+      </form>
+    </nav>
+    <section id="controls" aria-label="Your voice">
+      <div class="myself">
+        <span id="me"></span>
+        <div>
+          <strong id="name"></strong>
+          <span id="audio" role="status"></span>
+        </div>
+      </div>
+      <select id="microphone" aria-label="Microphone" hidden><option value="">Default microphone</option></select>
+      <div class="buttons">
+        <button id="mute" title="F3" hidden></button>
+        <button id="voice" title="F2"></button>
+      </div>
+    </section>
+  </div>
+
+  <main id="chat">
+    <header>
+      <i class="icon hash"></i>
+      <h1 id="title"></h1>
+      <span id="count"></span>
+    </header>
+    <p id="trouble" role="alert" hidden></p>
+    <div class="messages">
+      <div id="logs"></div>
+      <button id="latest" title="Jump to latest" aria-label="Jump to latest" hidden><i class="icon down"></i></button>
+    </div>
+    <div id="captions" role="log" aria-label="Captions"></div>
+    <form id="composer">
+      <textarea id="text" rows="1" aria-label="Message" aria-describedby="hint"></textarea>
+      <button id="send" title="Send" aria-label="Send" disabled><i class="icon send"></i></button>
+      <p id="hint"></p>
+    </form>
+  </main>
+
+  <aside id="people" aria-label="People"></aside>
+</div>
+
+<div id="playback" hidden></div>
+</body>
+</html>

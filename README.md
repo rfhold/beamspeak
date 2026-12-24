@@ -1,0 +1,182 @@
+# BeamSpeak
+
+Text chat and voice with a small Rust server. Voice goes through the server, so
+participants never see each other's IP addresses. In 3D, servers are the floors
+of a tower: ride the lift, hear the lobbies you pass, and walk into a room to
+join its channel.
+
+| Crate | What it is |
+| --- | --- |
+| `crates/server` | The server |
+| `crates/desktop` | Desktop client |
+| `crates/web` | Browser client |
+| `crates/spatial` | 3D client, for desktops and browsers |
+| `crates/tower` | The tower without graphics: where things are, where one can walk, who hears whom |
+| `crates/core` | Every client's rules, without I/O |
+| `crates/browser` | Runs `core` on browser networking, WebRTC and sound |
+| `crates/native` | Runs `core` on desktop networking, WebRTC and sound devices |
+| `crates/relay` | Passes voice on to whoever is near. Part of the server, or for games to build in |
+| `crates/pass` | Lets a central service vouch for users of many servers |
+| `crates/voice` | Voice detection, jitter buffer, proximity, Opus, mixing |
+| `crates/protocol` | Messages generated from `proto/` |
+
+[IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) explains how these fit
+together, and [proto/README.md](proto/README.md) describes the protocol.
+
+## Run it
+
+Linux needs the ALSA, Opus, Fontconfig, Wayland and xkbcommon (with X11)
+development packages. `rust-toolchain.toml` picks the Rust version, which
+`rustup` installs by itself.
+
+```sh
+scripts/build-web.sh   # only for the browser client
+cargo run -p beamspeak-server -- --web-dir target/web
+
+cargo run -p beamspeak-desktop
+```
+
+The tower needs a home server that knows the layout. This one has four servers
+in it, of which the other three can be started the same way on their ports:
+
+```sh
+cargo run -p beamspeak-server -- --tower crates/tower/examples/tower.json --web-dir target/web
+cargo run -p beamspeak-server -- 127.0.0.1:8090
+cargo run --release -p beamspeak-spatial
+```
+
+The browser client is at <http://127.0.0.1:8081>, and "Visit in 3D" there leads
+to the tower, which is a download of about 10 MB. Building it needs the
+`wasm32-unknown-unknown` target and a `wasm-bindgen` CLI matching `Cargo.lock`.
+
+Two desktop clients on one machine share a key, and so a name, unless one of them
+gets `--identity other.key`. Use headphones: desktop clients have no echo
+cancellation.
+
+If your voice is cut off, or silence is not, measure your microphone with
+`cargo run -p beamspeak-desktop -- --check-mic` and set `--gate` between the
+quiet level and your speaking level.
+
+## The tower
+
+| Key | |
+| --- | --- |
+| WASD or arrows, Shift | Walk, run |
+| R, F | Send the lift up or down. Everyone on it comes along |
+| E | Call the lift to your floor |
+| Enter | Say something in a bubble that nearby people see for a few seconds |
+| V, M, C | Voice, mute, captions |
+| T | Arrange, for owners: drag servers and rooms around |
+| Mouse wheel | Zoom |
+
+On the lift you hear the lobbies on both sides, on this floor and those above
+and below. They fade as you walk down a corridor, while rooms get louder near
+their doors. Being heard works the same way. People who use a server with the
+other clients stand around the table in the lobby or room of their channel.
+
+The tower file lists floors from the ground up, each with a server on the
+`left`, on the `right`, or both. Start the home server with `--owner KEY` to let
+someone rearrange it; the key is printed by `beamspeak-desktop --show-key`.
+Everybody sees the change at once, and the file is updated.
+
+Everyone who wants to meet in a tower connects to the same home server. It
+reaches the other servers on their behalf, so those never see their IP
+addresses. The other servers need no changes, unless they have an allowlist or
+a trusted issuer: then they must also allow the home server with
+`--trust-gateway URL`.
+
+The other clients can go through a server as well, with "Through" when
+connecting or `--through URL`. The server in between must allow it with
+`--gateway-to URL` or have the other in its tower.
+
+## Captions
+
+The desktop and 3D clients can write down what you say, for whoever would hear
+you. Turn that on while in voice with F4, the button, or `--captions` from the
+start. Everyone, including those in browsers, sees the captions; browsers cannot
+make them.
+
+Speech is recognized on your machine, never on the server, by one of these:
+
+- [Hex](https://github.com/anomalyco/hex), if it is running. Its own dictation goes
+  first.
+- A model that transcribe.cpp supports, loaded into the client itself. This needs
+  CMake and a C++ compiler to build:
+
+  ```sh
+  cargo run --release -p beamspeak-desktop --features speech-model -- --speech-model MODEL.gguf
+  ```
+
+## Other machines
+
+```sh
+cargo run -p beamspeak-server -- 0.0.0.0:8080 --web-dir target/web --web-addr 0.0.0.0:8081
+cargo run -p beamspeak-desktop -- ws://SERVER:8080
+```
+
+- Clients that connect by host name or through a proxy need the server to know
+  that name: `--public-url wss://voice.example.com`. It then refuses every other
+  address, including its own IP.
+- Browsers allow the microphone only on `https://` or localhost, so remote
+  browser users need a TLS proxy in front of both ports.
+- Open the server's TCP port, and the UDP port with the same number for voice.
+  Voice goes straight to that UDP port, never through a proxy.
+- A server with a tower or `--gateway-to` needs one more UDP port, by default the
+  next one: 8081 beside 8080. The browser client uses TCP, so both fit.
+- The server prints the address where it expects voice. If that is not one that
+  others can reach, as behind a router, pass `--voice-address IP`.
+- `--voice-workers 4` uses more threads for hundreds of people in voice, and as
+  many UDP ports, counting up.
+- `--direct-voice` turns the relay off for small private servers: people in voice
+  then connect to each other, see each other's IP addresses, and must each allow
+  that when connecting. This may need `--ice-server turn:HOST:3478,USER,PASSWORD`,
+  which is untested.
+
+## Security
+
+- A user is an Ed25519 key. By default anyone may join; restrict that with
+  `--allowlist FILE`, one key per line from `beamspeak-desktop --show-key`.
+- For many servers with one central service, start them with
+  `--trust-issuer KEY`. The service then signs short-lived passes with
+  `beamspeak_pass::Issuer`. Programs built on `crates/native` can show passes;
+  the desktop, browser and 3D clients cannot yet.
+- Logins are bound to the address the user connected to, so a malicious server
+  cannot pass them on to another.
+- Displayed names are the first 8 digits of a key and can be imitated.
+- Connections are unencrypted without a TLS proxy. Voice is always encrypted,
+  but its keys are exchanged through the server, so the server must be trusted.
+- Only whoever runs the server sees your IP address. Clients refuse voice on
+  servers that would show it to others, unless you allow direct voice.
+- Whoever runs the server could also listen in, since it relays the voice.
+- A home server sees the IP addresses of those who reach other servers through
+  it, and could read and change their text there, or act as them. Voice to those
+  servers stays encrypted on the way through. So visit through servers you trust.
+- The 3D client reports its own position, so a modified one can listen anywhere
+  in the tower.
+- The browser keeps its key unencrypted in local storage.
+- Messages are shown as Markdown, but never load images or HTML, and their
+  links open only `http` and `https` addresses.
+- Never give away a build with the `driver` feature: it lets other programs
+  control the window.
+- This has not had a security review.
+
+## Test it
+
+```sh
+cargo test --workspace
+scripts/test-desktop-client.sh    # these use a temporary virtual sink,
+scripts/test-spatial-client.sh    # never the real microphone or speakers
+scripts/test-browser.sh           # needs Firefox and Node.js 22+
+scripts/test-relay.sh             # so does this, and a network
+scripts/test-privacy.sh           # who learns whose IP address
+scripts/test-captions.sh SPEECH.wav    # needs Hex running
+```
+
+`cargo run -p beamspeak-desktop --example preview` draws the window with sample
+content into `target/preview`, which helps when changing how it looks.
+
+`cargo run --release -p beamspeak-relay --example load -- --help` measures how
+many players the voice relay can take. With `--converge --players 100`, everyone
+walks from 30 cells to one spot, reported second by second.
+
+After editing `proto/`, run `buf generate`.

@@ -1,0 +1,115 @@
+//! BeamSpeak wire format.
+//!
+//! Everything under `src/gen` is generated from `proto/` by `buf generate`.
+
+use std::net::Ipv6Addr;
+
+mod generated {
+    include!("gen/mod.rs");
+}
+
+pub use generated::beamspeak::v1::*;
+pub use prost::Message;
+
+pub use envelope::Body;
+pub use rtc_signal::Signal;
+
+pub const VERSION: u32 = 4;
+/// The longest message a server accepts.
+pub const MAX_TEXT_BYTES: usize = 4096;
+
+impl Envelope {
+    pub fn new(request_id: u64, body: Body) -> Self {
+        Self {
+            request_id,
+            body: Some(body),
+        }
+    }
+}
+
+/// The bytes a client signs to answer a login challenge. `gateway` is empty
+/// unless the login goes through one.
+pub fn login_payload(address: &str, gateway: &str, challenge: &[u8], public_key: &[u8]) -> Vec<u8> {
+    let mut payload = b"beamspeak-auth-v3\0".to_vec();
+    for field in [address.as_bytes(), gateway.as_bytes(), challenge] {
+        payload.extend((field.len() as u32).to_be_bytes());
+        payload.extend(field);
+    }
+    payload.extend(public_key);
+    payload
+}
+
+/// The bytes a service signs to issue a pass.
+pub fn pass_payload(pass: &[u8]) -> Vec<u8> {
+    [b"beamspeak-pass-v1\0", pass].concat()
+}
+
+/// The part of a server's URL that logins are bound to: `host:port`.
+///
+/// Turns down anything unusual, so that this cannot see another host in a URL
+/// than whatever connects to it.
+pub fn address(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let default_port = match scheme.to_ascii_lowercase().as_str() {
+        "ws" => 80,
+        "wss" => 443,
+        _ => return None,
+    };
+    let authority = rest.split(['/', '?', '#']).next()?.to_ascii_lowercase();
+    // The last colon of an IPv6 address is inside its brackets.
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !port.contains(']') => (host, port.parse::<u16>().ok()?),
+        _ => (authority.as_str(), default_port),
+    };
+    let bare = host.strip_prefix('[').and_then(|it| it.strip_suffix(']'));
+    let valid = match bare {
+        Some(ip) => ip.parse::<Ipv6Addr>().is_ok(),
+        None => {
+            let allowed = |c: char| c.is_ascii_alphanumeric() || "-._".contains(c);
+            !host.is_empty() && host.chars().all(allowed)
+        }
+    };
+    valid.then(|| format!("{host}:{port}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_are_what_urls_connect_to() {
+        for (url, expected) in [
+            ("ws://localhost:8080", "localhost:8080"),
+            ("wss://Voice.Example.com/path?x#y", "voice.example.com:443"),
+            ("ws://10.0.0.1", "10.0.0.1:80"),
+            ("ws://[::1]:8080/", "[::1]:8080"),
+            ("wss://[::1]", "[::1]:443"),
+        ] {
+            assert_eq!(address(url).as_deref(), Some(expected), "{url}");
+        }
+        for url in [
+            "",
+            "example.com",
+            "https://example.com",
+            "ws://",
+            "ws://:80",
+            "ws://good.example@evil.example",
+            "ws://evil.example\\@good.example",
+            "ws://good.example:80:81",
+            "ws://good.example:99999",
+            "ws://b\u{fc}cher.example",
+            "ws://a b",
+            "ws://[good.example]",
+        ] {
+            assert_eq!(address(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn login_payload_fields_cannot_be_shifted_into_each_other() {
+        assert_ne!(
+            login_payload("ab", "", b"c", b"key"),
+            login_payload("a", "b", b"c", b"key")
+        );
+    }
+}

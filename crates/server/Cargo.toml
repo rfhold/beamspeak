@@ -1,0 +1,25 @@
+[package]
+name = "beamspeak-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum = "0.8"
+beamspeak-pass.workspace = true
+beamspeak-protocol.workspace = true
+beamspeak-relay.workspace = true
+beamspeak-tower.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+tokio.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
+tower-http = { version = "0.7", features = ["fs"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+beamspeak-core.workspace = true

@@ -1,0 +1,131 @@
+// The 3D client in headless Firefox, in a tower of two servers. Run through
+// scripts/test-browser.sh.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { launch, sleep, until } from "./firefox.mjs";
+
+const HOME = 18796;
+const FAR = 18806;
+const WEB = 18799;
+const FAKE_MIC_HZ = 1000;
+const url = (port) => `ws://127.0.0.1:${port}`;
+const children = [];
+const step = (name) => console.log(`ok - ${name}`);
+
+function run(program, args) {
+  const child = spawn(program, args, { stdio: ["ignore", "pipe", "inherit"] });
+  children.push(child);
+  const process = { log: "" };
+  child.stdout.on("data", (chunk) => (process.log += chunk));
+  return process;
+}
+const probe = (...args) => run("target/debug/examples/probe", ["--seconds", "300", ...args]);
+const hears = (target, what, hz = FAKE_MIC_HZ) => {
+  const from = target.log.length;
+  return until(what, () =>
+    [...target.log.slice(from).matchAll(/heard hz=([\d.]+) left=([\d.]+)/g)]
+      .slice(1)
+      .some(([, heard, level]) => Math.abs(heard - hz) < 15 && level > 0.005), 40);
+};
+
+const work = mkdtempSync(join(tmpdir(), "beamspeak-"));
+const file = join(work, "tower.json");
+writeFileSync(file, JSON.stringify({
+  floors: [
+    { left: { name: "Home", url: url(HOME), rooms: ["general"] } },
+    { right: { name: "Far", url: url(FAR), rooms: ["design"] } },
+  ],
+}));
+
+// The user owns the tower.
+const user = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
+const hex = (part) => Buffer.from(part, "base64url").toString("hex");
+
+let firefox, page;
+try {
+  const far = run("target/debug/beamspeak-server", [`127.0.0.1:${FAR}`]);
+  const home = run("target/debug/beamspeak-server", [
+    `127.0.0.1:${HOME}`, "--tower", file, "--owner", hex(user.x),
+    "--web-dir", "target/web", "--web-addr", `127.0.0.1:${WEB}`,
+  ]);
+  await until("servers", () => home.log.includes("web client") && far.log.includes("server"));
+  const mate = probe(url(HOME), "--channel", "tower", "--hz", "0", "--at", "2,2");
+  const guest = probe(url(FAR), "--hz", "440");
+  const inside = probe(url(FAR), "--channel", "design", "--hz", "0");
+
+  firefox = await launch(18797, {
+    "media.navigator.streams.fake": true,
+    "media.navigator.audio.fake_frequency": FAKE_MIC_HZ,
+    "media.navigator.permission.disabled": true,
+    "media.autoplay.default": 0,
+    "webgl.force-enabled": true,
+  });
+  page = await firefox.page(`http://127.0.0.1:${WEB}/`);
+  await until("form", () => page.eval(`document.activeElement?.id === "server"`));
+  await page.eval(`void localStorage.setItem("beamspeak.identity", "${hex(user.d)}")`);
+  await page.selectAll();
+  await page.keys(url(HOME));
+  await page.click("#visit");
+  await until("tower", () => page.eval(`document.getElementById("problem")?.hidden && !!document.getElementById("tower")`), 60);
+  await until("arrival", () => /^joined/m.test(mate.log) && /^joined/m.test(guest.log), 60);
+  step("the 3D client arrives, and visits a server on the next floor");
+
+  await page.click("#tower");
+  await page.keys("v");
+  await hears(mate, "microphone in the tower");
+  await hears(guest, "microphone at the far server");
+  await until("tone", async () =>
+    (await page.heard()).some(({ hz, db }) => Math.abs(hz - 440) < 12 && db > -60));
+  step("voice flows both ways through the home server");
+
+  await page.keys("Enter");
+  await sleep(300);
+  await page.keys("hello tower", "Enter");
+  await until("remark", () => /^remark .*: hello tower$/m.test(mate.log));
+  await until("remark", () => /^remark .*: hello tower$/m.test(guest.log));
+  step("what is typed appears in both places");
+  const heardInside = () => /^joined/m.test(inside.log);
+  await page.keys("r");
+  // To the front, then along the corridor.
+  await page.hold("s");
+  await sleep(6000);
+  await page.release("s");
+  assert.ok(!heardInside(), "a room is not visited from the lift");
+  await page.hold("d");
+  await until("room", heardInside, 60);
+  await hears(inside, "microphone in the room");
+  await page.release("d");
+  step("the lift goes up, and a room hears who comes near");
+
+  await page.hold("a");
+  await until("leaving the room", () => /linked 0\n(?!.*linked)/s.test(inside.log), 60);
+  await sleep(8000);
+  await page.release("a");
+  await page.keys("f");
+  await sleep(6000);
+  // The camera shows about 49 pixels per meter, and the user is in the middle.
+  await page.keys("t");
+  await page.drag([940, 125], [140, 125]);
+  await page.keys("t");
+  const floors = () => JSON.parse(readFileSync(file, "utf8")).floors;
+  await until("new order", () => floors()[1].left?.name === "Far", 10);
+  assert.equal(floors()[1].right, undefined);
+  assert.equal(floors()[0].left.name, "Home");
+  step("an owner drags a server elsewhere, and the home server keeps it");
+  console.log("PASS");
+} catch (error) {
+  console.error(error);
+  process.exitCode = 1;
+} finally {
+  const picture = await page?.screenshot().catch(() => null);
+  if (picture) writeFileSync("target/tower-browser.png", Buffer.from(picture, "base64"));
+  await firefox?.close();
+  for (const child of children) child.kill();
+}
+rmSync(work, { recursive: true, force: true });
+await sleep(100);
+process.exit();

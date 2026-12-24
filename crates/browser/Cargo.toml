@@ -1,0 +1,64 @@
+[package]
+name = "beamspeak-browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+beamspeak-core.workspace = true
+beamspeak-voice.workspace = true
+getrandom = { workspace = true, features = ["wasm_js"] }
+gloo-timers = { version = "0.4", features = ["futures"] }
+js-sys = "0.3"
+tokio = { version = "1", default-features = false, features = ["sync"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
+version = "0.3"
+features = [
+    "AnalyserNode",
+    "AudioContext",
+    "AudioContextState",
+    "AudioDestinationNode",
+    "AudioNode",
+    "AudioParam",
+    "BinaryType",
+    "ChannelCountMode",
+    "ChannelMergerNode",
+    "Document",
+    "Element",
+    "Event",
+    "GainNode",
+    "HtmlAudioElement",
+    "HtmlElement",
+    "HtmlMediaElement",
+    "Location",
+    "MediaDeviceInfo",
+    "MediaDeviceKind",
+    "MediaDevices",
+    "MediaStream",
+    "MediaStreamAudioSourceNode",
+    "MediaStreamConstraints",
+    "MediaStreamTrack",
+    "MessageEvent",
+    "Navigator",
+    "RtcConfiguration",
+    "RtcIceGatheringState",
+    "RtcIceServer",
+    "RtcPeerConnection",
+    "RtcPeerConnectionState",
+    "RtcRtpContributingSource",
+    "RtcRtpReceiver",
+    "RtcRtpSender",
+    "RtcRtpTransceiver",
+    "RtcRtpTransceiverDirection",
+    "RtcRtpTransceiverInit",
+    "RtcSdpType",
+    "RtcSessionDescription",
+    "RtcSessionDescriptionInit",
+    "RtcTrackEvent",
+    "Storage",
+    "WebSocket",
+    "Window",
+]

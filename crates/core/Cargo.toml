@@ -1,0 +1,12 @@
+[package]
+name = "beamspeak-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+beamspeak-protocol.workspace = true
+beamspeak-voice.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false }

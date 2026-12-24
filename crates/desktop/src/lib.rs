@@ -1,0 +1,94 @@
+//! The window of the desktop client.
+//!
+//! It knows nothing about networks or sound. What the user wants leaves as
+//! [`Command`]s, and what happened arrives as [`Update`]s.
+
+mod app;
+mod assets;
+mod chat;
+mod log;
+mod people;
+mod sidebar;
+mod theme;
+mod welcome;
+
+use beamspeak_core::{Chat, State};
+use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
+use gpui_kit::prelude::*;
+use gpui_kit::{App, WindowOptions};
+
+pub use assets::Icons;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    /// Leave any current server for this one.
+    Connect {
+        server: String,
+        channel: String,
+        /// Another server to go through, which hides the user's IP address.
+        through: Option<String>,
+        /// Whether others in voice may see the user's IP address, on servers
+        /// that do not relay voice.
+        direct_voice: bool,
+    },
+    Disconnect,
+    Join(String),
+    Say(String),
+    SetVoice(bool),
+    SetMuted(bool),
+    /// Whether to show people what the user says as text.
+    SetCaptions(bool),
+}
+
+#[derive(Debug, Clone)]
+pub enum Update {
+    State(State),
+    Chat(Chat),
+    /// The last [`Command::Connect`] cannot work, for this reason.
+    Problem(String),
+}
+
+/// What to show first.
+pub struct Start {
+    /// Suggested to the user.
+    pub server: String,
+    /// Suggested to the user, as in [`Command::Connect`].
+    pub through: Option<String>,
+    /// Connect to the server without asking.
+    pub connect: bool,
+    /// Suggested to the user, as in [`Command::Connect`].
+    pub direct_voice: bool,
+    /// The first is joined on connecting.
+    pub channels: Vec<String>,
+}
+
+pub fn open(
+    cx: &mut App,
+    start: Start,
+    commands: UnboundedSender<Command>,
+    updates: UnboundedReceiver<Update>,
+) {
+    gpui_kit::init(cx);
+    assets::load_fonts(cx);
+    theme::apply(cx);
+    app::bind_keys(cx);
+    gpui_kit::open_window(window_options(cx), cx, |window, cx| {
+        cx.new(|cx| app::BeamSpeak::new(start, commands, updates, window, cx))
+    })
+    .detach_and_log_err(cx);
+}
+
+fn window_options(cx: &App) -> WindowOptions {
+    use gpui_kit::{Bounds, TitlebarOptions, WindowBounds, px, size};
+    let bounds = Bounds::centered(None, size(px(1080.), px(720.)), cx);
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(480.), px(400.))),
+        app_id: Some("beamspeak".into()),
+        titlebar: Some(TitlebarOptions {
+            title: Some("BeamSpeak".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}

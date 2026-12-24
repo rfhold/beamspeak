@@ -1,0 +1,112 @@
+# BeamSpeak protocol, version 4
+
+Clients and server exchange one `beamspeak.v1.Envelope` per binary WebSocket
+message. Voice travels separately, over WebRTC.
+
+## Login
+
+1. The client sends `ClientHello` with its Ed25519 public key.
+2. The server replies with `ServerHello`, containing a random challenge that is
+   valid once, on this connection.
+3. The client sends `AuthProof`, a signature over the payload documented in
+   `protocol.proto`, the address it connected to, and a pass if it has one.
+4. The server replies with `SessionReady`, or with `Error` and disconnects.
+
+The signature covers the address the client connected to, and servers accept
+only addresses of their own. So a malicious server that passes on another
+server's challenge gets a signature that is worthless there. The client must
+take the address from what it dialed, never from the server.
+
+## Passes
+
+A server can trust a central service instead of knowing every user. The service
+signs a `Pass` that names a user's key, the servers it is for, and when it
+expires; the server checks it without contacting the service. It works only
+together with the login signature, so a stolen pass is useless.
+
+Before it expires, the client sends a new one in `PassRenewal`. Otherwise the
+server replies with the error `pass_expired` and disconnects. How clients get
+passes from the service is up to the service.
+
+## Requests
+
+The server answers every request with `Ack` or `Error`, echoing its
+`request_id`. The exception is `SpatialUpdate`, which only gets errors. Events
+have the `request_id` 0.
+
+A scope is any name up to 128 bytes; clients use one per channel. After
+`Subscribe`, the server reports everyone already there with `PresenceEvent`,
+`VoiceEvent` and `SpatialEvent`, and then every change. Nothing is stored: text
+reaches those present and is gone.
+
+## Voice
+
+`VoicePublish` announces that a participant is ready to talk. That ends their
+voice in any other scope. `SessionReady.relayed_voices` tells how voice travels.
+
+If it is not zero, everyone in voice connects to the server's relay:
+
+1. The client sends an offer in an `RtcSignal` to nobody in particular. It has
+   one audio section to send, and one to receive for each voice to hear at once,
+   exactly `relayed_voices`. ICE candidates can be left out.
+2. The server replies with an answer. A new offer replaces the connection, which
+   otherwise lasts until `VoiceStop`, across scopes.
+3. The only CSRC of each packet is the speaker's `voice_id` from `VoiceEvent`.
+   Any section may carry any speaker.
+
+Participants with a position hear others with one, if within the server's range.
+Participants without a position hear each other. The server refuses signals
+between participants.
+
+If it is zero, any two participants in voice in the same scope connect directly,
+which shows them each other's IP address. Clients must ask their user first.
+
+1. The one with the smaller participant id (compared as bytes) sends an offer
+   in an `RtcSignal`. The other replies with an answer.
+2. Both send their description only after gathering ICE candidates, which are
+   part of it. Clients ignore separate `IceCandidate` signals.
+3. A new offer replaces the connection.
+
+Voice is Opus, announced as `opus/48000/2`.
+
+## Positions
+
+Meters in a right-handed space with +Y up and -Z forward. `sequence` must
+increase; older updates are dropped.
+
+Without a position there is still `VoicePublish.volume`, for someone whose
+client knows how far away they are. Everyone else plays them that loud.
+
+## Other servers
+
+A server can carry connections to others it lists, so that these do not see
+where users come from.
+
+1. The client sends `GatewayOpen` with the other server's address and a tunnel
+   number of its choice, then its messages to that server as `GatewayData`. The
+   replies come back the same way. `GatewayClose` ends it, from either side.
+2. Inside, it logs in as usual. Its signature covers the address of the other
+   server and that of the gateway, so neither can be exchanged. The other
+   server decides whether to accept logins from that gateway.
+3. In answers to WebRTC offers the gateway replaces the other server's address
+   with its own, and forwards the packets. They remain encrypted between the
+   client and the other server, but the messages in a tunnel are not hidden from
+   the gateway.
+
+## Utterances
+
+`UtterancePublish` is for what people say in passing, whether typed or
+recognized by their client from speech. It reaches those in range, or everyone
+in the scope without positions. Sending the same `utterance_id` again replaces
+the text, as when recognition improves. Clients show it for a few seconds.
+
+## Objects
+
+A scope can have objects that everyone in it sees alike, such as a lift. The
+server keeps the latest value of each and does not look inside. `ObjectPublish`
+changes one, and `ObjectEvent` reports it, along with its age and whether the
+receiver may change it. The server decides which objects exist.
+
+## Unused so far
+
+`capabilities` and `kinds` are reserved for extensions and currently ignored.

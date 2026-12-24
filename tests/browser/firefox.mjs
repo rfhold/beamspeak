@@ -1,0 +1,230 @@
+// Minimal WebDriver BiDi driver for headless Firefox.
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export async function until(what, check, seconds = 20) {
+  const end = Date.now() + seconds * 1000;
+  let last;
+  while (Date.now() < end) {
+    last = await check();
+    if (last) return last;
+    await sleep(100);
+  }
+  throw new Error(`timed out waiting for ${what}`);
+}
+
+export async function launch(port, prefs) {
+  // Set by scripts/virtual-audio.sh once routing is confirmed.
+  if (!process.env.PULSE_SINK) throw new Error("refusing to use the real speakers");
+  const profile = mkdtempSync(join(tmpdir(), "beamspeak-firefox-"));
+  const lines = Object.entries(prefs).map(
+    ([key, value]) => `user_pref(${JSON.stringify(key)}, ${JSON.stringify(value)});`,
+  );
+  writeFileSync(join(profile, "user.js"), lines.join("\n"));
+  const child = spawn(
+    "firefox",
+    ["--headless", "--no-remote", "--profile", profile, `--remote-debugging-port=${port}`],
+    { stdio: "ignore" },
+  );
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+
+  const socket = await until("Firefox", () => open(`ws://127.0.0.1:${port}/session`), 30);
+  const pending = new Map();
+  let next = 0;
+  socket.onmessage = ({ data }) => {
+    const message = JSON.parse(data);
+    const request = pending.get(message.id);
+    if (!request) return;
+    pending.delete(message.id);
+    if (message.type === "error") request.reject(new Error(`${message.error}: ${message.message}`));
+    else request.resolve(message.result);
+  };
+  const send = (method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const id = ++next;
+      pending.set(id, { resolve, reject });
+      socket.send(JSON.stringify({ id, method, params }));
+    });
+  const session = await send("session.new", { capabilities: {} });
+
+  return {
+    version: session.capabilities.browserVersion,
+    async page(url) {
+      const { context } = await send("browsingContext.create", { type: "window" });
+      await send("browsingContext.setViewport", { context, viewport: { width: 1080, height: 720 } });
+      await send("browsingContext.navigate", { context, url, wait: "complete" });
+      return new Page(send, context);
+    },
+    async close() {
+      socket.close();
+      child.kill();
+      await exited;
+      rmSync(profile, { recursive: true, force: true });
+    },
+  };
+}
+
+function open(url) {
+  return new Promise((resolve) => {
+    const socket = new WebSocket(url);
+    socket.onopen = () => resolve(socket);
+    socket.onerror = () => resolve(null);
+  });
+}
+
+// As WebDriver names them.
+const KEYS = { Enter: "\uE007", F2: "\uE032", F3: "\uE033" };
+
+class Page {
+  constructor(send, context) {
+    this.send = send;
+    this.context = context;
+  }
+
+  async eval(expression) {
+    const { result, exceptionDetails } = await this.send("script.evaluate", {
+      expression: `(async () => JSON.stringify(await (${expression})))()`,
+      target: { context: this.context },
+      awaitPromise: true,
+      userActivation: true,
+    });
+    if (exceptionDetails) throw new Error(exceptionDetails.text);
+    return result.type === "string" ? JSON.parse(result.value) : undefined;
+  }
+
+  count(selector) {
+    return this.eval(`document.querySelectorAll(${JSON.stringify(selector)}).length`);
+  }
+
+  text(id) {
+    return this.eval(`document.getElementById(${JSON.stringify(id)}).textContent`);
+  }
+
+  // Types text and presses keys, given by name, on whatever has focus.
+  keys(...keys) {
+    const actions = keys.flatMap((key) => {
+      const value = KEYS[key];
+      return [...(value ? [value] : key)].flatMap((value) => [
+        { type: "keyDown", value },
+        { type: "keyUp", value },
+      ]);
+    });
+    return this.perform({ type: "key", id: "keyboard", actions });
+  }
+
+  // Holds a key until released.
+  hold(value) {
+    return this.perform({ type: "key", id: "keyboard", actions: [{ type: "keyDown", value }] });
+  }
+
+  release(value) {
+    return this.perform({ type: "key", id: "keyboard", actions: [{ type: "keyUp", value }] });
+  }
+
+  // Slowly enough for something that looks at the mouse once per frame.
+  drag([fromX, fromY], [toX, toY]) {
+    const wait = { type: "pause", duration: 700 };
+    return this.perform({
+      type: "pointer",
+      id: "mouse",
+      actions: [
+        { type: "pointerMove", x: fromX, y: fromY }, wait,
+        { type: "pointerDown", button: 0 }, wait,
+        { type: "pointerMove", x: toX, y: toY }, wait,
+        { type: "pointerUp", button: 0 }, wait,
+      ],
+    });
+  }
+
+  selectAll() {
+    return this.perform({
+      type: "key",
+      id: "keyboard",
+      actions: [
+        { type: "keyDown", value: "\uE009" },
+        { type: "keyDown", value: "a" },
+        { type: "keyUp", value: "a" },
+        { type: "keyUp", value: "\uE009" },
+      ],
+    });
+  }
+
+  // Clicks the middle of the first element that matches, wherever that is.
+  async click(selector) {
+    const [x, y] = await this.eval(`(() => {
+      const box = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+      return [box.x + box.width / 2, box.y + box.height / 2].map(Math.round);
+    })()`);
+    await this.perform({
+      type: "pointer",
+      id: "mouse",
+      actions: [
+        { type: "pointerMove", x, y },
+        { type: "pointerDown", button: 0 },
+        { type: "pointerUp", button: 0 },
+      ],
+    });
+  }
+
+  // Whether assistive technology finds something with this role and name.
+  async offers(role, name) {
+    const { nodes } = await this.send("browsingContext.locateNodes", {
+      context: this.context,
+      locator: { type: "accessibility", value: { role, name } },
+    });
+    return nodes.length > 0;
+  }
+
+  resize(width, height) {
+    return this.send("browsingContext.setViewport", {
+      context: this.context,
+      viewport: { width, height },
+    });
+  }
+
+  perform(source) {
+    return this.send("input.performActions", { context: this.context, actions: [source] });
+  }
+
+  async screenshot() {
+    const { data } = await this.send("browsingContext.captureScreenshot", { context: this.context });
+    return data;
+  }
+
+  reload() {
+    return this.send("browsingContext.reload", { context: this.context, wait: "complete" });
+  }
+
+  close() {
+    return this.send("browsingContext.close", { context: this.context });
+  }
+
+  // Dominant frequency and level of every stream the page is playing.
+  heard() {
+    return this.eval(`(async () => {
+      const context = new AudioContext();
+      await context.resume();
+      const taps = [...document.querySelectorAll("#playback audio")]
+        .filter((audio) => audio.srcObject && !audio.paused)
+        .map((audio) => {
+          const analyser = context.createAnalyser();
+          analyser.fftSize = 8192;
+          context.createMediaStreamSource(audio.srcObject).connect(analyser);
+          return analyser;
+        });
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      const heard = taps.map((analyser) => {
+        const bins = new Float32Array(analyser.frequencyBinCount);
+        analyser.getFloatFrequencyData(bins);
+        const peak = bins.indexOf(Math.max(...bins));
+        return { hz: (peak * context.sampleRate) / analyser.fftSize, db: bins[peak] };
+      });
+      await context.close();
+      return heard;
+    })()`);
+  }
+}

@@ -1,0 +1,332 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use anyhow::Result;
+use beamspeak_core::{Call, Chat, Client, Guest, Identity, Object, Output, State, TICK};
+use beamspeak_voice::codec::Encoder;
+use beamspeak_voice::mixer::Mixer;
+use beamspeak_voice::proximity::Hearing;
+use tokio::sync::{mpsc, watch};
+use tokio::time::{MissedTickBehavior, interval};
+
+use crate::audio::{Audio, AudioEvent, AudioThread, Wanted};
+use crate::captions::{self, Caption, CaptionThread, Recognizer};
+use crate::link::{Link, LinkCommand, LinkEvent};
+use crate::socket::{self, SocketEvent};
+
+/// Packets waiting for one voice link. A stalled link loses audio rather
+/// than playing it late.
+const LINK_QUEUE: usize = 32;
+const INPUT_BATCH: usize = 64;
+
+pub struct Config {
+    pub url: String,
+    /// Another server to go through, so that the one at `url` never sees this
+    /// machine's IP address.
+    pub through: Option<String>,
+    pub identity: Identity,
+    /// For servers that need one. Replace it with [`Client::set_pass`]
+    /// before it expires.
+    pub pass: Option<Vec<u8>>,
+    pub audio: Box<dyn Audio>,
+    /// Makes captions of what the user says.
+    pub recognizer: Option<Box<dyn Recognizer>>,
+    /// Whether to begin with captions on.
+    pub captions: bool,
+    /// How loud the user must be to transmit, in dB of full scale.
+    pub gate_db: f32,
+    /// Whether to use voice on servers without a relay, where others in voice
+    /// can see this machine's IP address.
+    pub direct_voice: bool,
+    /// Present for proximity voice.
+    pub hearing: Option<Hearing>,
+}
+
+/// A running client. Dropping it disconnects.
+pub struct Engine {
+    pub state: watch::Receiver<State>,
+    pub chat: mpsc::UnboundedReceiver<Chat>,
+    /// People on the servers being visited.
+    pub guests: watch::Receiver<Vec<Guest>>,
+    /// What the channel shares, whenever it changes.
+    pub objects: mpsc::UnboundedReceiver<Object>,
+    inputs: Inputs,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Engine {
+    pub fn start(config: Config) -> Result<Self> {
+        let (url, behind) = match config.through {
+            Some(gateway) => (gateway, Some(config.url)),
+            None => (config.url, None),
+        };
+        let mut client = Client::new(config.identity, config.hearing, behind);
+        client.allow_direct_voice(config.direct_voice);
+        client.set_captions(config.captions && config.recognizer.is_some());
+        if let Some(pass) = config.pass {
+            client.set_pass(pass);
+        }
+        let (state_sender, state) = watch::channel(client.state().clone());
+        let (chat_sender, chat) = mpsc::unbounded_channel();
+        let (guests_sender, guests) = watch::channel(Vec::new());
+        let (objects_sender, objects) = mpsc::unbounded_channel();
+        let (inputs, inbox) = mpsc::unbounded_channel();
+        let (wanted, wanted_receiver) = std::sync::mpsc::channel();
+        let mixer = Arc::new(Mutex::new(Mixer::default()));
+
+        let (heard_sender, heard) = std::sync::mpsc::sync_channel(captions::QUEUE);
+        let report = inputs.clone();
+        let captions = config.recognizer.map(|recognizer| CaptionThread {
+            recognizer,
+            heard,
+            report: Box::new(move |caption| drop(report.send(Input::Caption(caption)))),
+        });
+
+        let report = inputs.clone();
+        let audio = AudioThread {
+            audio: config.audio,
+            encoder: Encoder::new()?,
+            gate_db: config.gate_db,
+            mixer: Arc::clone(&mixer),
+            wanted: wanted_receiver,
+            captions: captions.is_some().then_some(heard_sender),
+            report: Box::new(move |event| drop(report.send(Input::Audio(event)))),
+        };
+        let driver = Driver {
+            url,
+            client,
+            state: state_sender,
+            chat: chat_sender,
+            guests: guests_sender,
+            objects: objects_sender,
+            inputs: inputs.clone(),
+            // Replaced as soon as the driver dials.
+            socket: mpsc::unbounded_channel().0,
+            links: HashMap::new(),
+            mixer,
+            wanted,
+        };
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let audio = std::thread::Builder::new()
+            .name("beamspeak-audio".into())
+            .spawn(|| audio.run())?;
+        let captions = captions.map(|captions| {
+            std::thread::Builder::new()
+                .name("beamspeak-captions".into())
+                .spawn(|| captions.run())
+        });
+        let captions = captions.transpose()?;
+        let thread = std::thread::Builder::new()
+            .name("beamspeak".into())
+            .spawn(move || {
+                runtime.block_on(driver.run(inbox));
+                runtime.shutdown_background();
+                for thread in [Some(audio), captions].into_iter().flatten() {
+                    let _ = thread.join();
+                }
+            })?;
+        Ok(Self {
+            state,
+            chat,
+            guests,
+            objects,
+            inputs,
+            thread: Some(thread),
+        })
+    }
+
+    /// Applies what the user wants, soon.
+    pub fn update(&self, change: impl FnOnce(&mut Client) + Send + 'static) {
+        let _ = self.inputs.send(Input::Update(Box::new(change)));
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.inputs.send(Input::Stop);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+type Inputs = mpsc::UnboundedSender<Input>;
+
+/// Everything that can happen to a client.
+enum Input {
+    Update(Box<dyn FnOnce(&mut Client) + Send>),
+    Socket(SocketEvent),
+    Link(u64, LinkEvent),
+    Audio(AudioEvent),
+    Caption(Caption),
+    Stop,
+}
+
+/// Feeds the client and carries out what it asks for.
+struct Driver {
+    url: String,
+    client: Client,
+    state: watch::Sender<State>,
+    chat: mpsc::UnboundedSender<Chat>,
+    guests: watch::Sender<Vec<Guest>>,
+    objects: mpsc::UnboundedSender<Object>,
+    inputs: Inputs,
+    socket: mpsc::UnboundedSender<Vec<u8>>,
+    links: HashMap<u64, mpsc::Sender<LinkCommand>>,
+    mixer: Arc<Mutex<Mixer>>,
+    wanted: std::sync::mpsc::Sender<Wanted>,
+}
+
+impl Driver {
+    async fn run(mut self, mut inbox: mpsc::UnboundedReceiver<Input>) {
+        self.dial(Duration::ZERO);
+        let mut inputs = Vec::new();
+        let mut tick = interval(TICK);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                // Together, as sharing the new state takes longer.
+                _ = inbox.recv_many(&mut inputs, INPUT_BATCH) => {
+                    for input in inputs.drain(..) {
+                        if let Input::Stop = input {
+                            return;
+                        }
+                        self.handle(input);
+                    }
+                }
+                _ = tick.tick() => self.client.tick(),
+            }
+            self.carry_out();
+            self.publish();
+        }
+    }
+
+    fn handle(&mut self, input: Input) {
+        match input {
+            Input::Update(change) => change(&mut self.client),
+            Input::Socket(event) => self.socket_event(event),
+            Input::Link(link, event) => self.link_event(link, event),
+            Input::Audio(event) => self.audio_event(event),
+            Input::Caption(Caption::Text { text, done }) => self.client.caption(&text, done),
+            Input::Caption(Caption::Failed(why)) => self.client.caption_failed(&why),
+            Input::Stop => {}
+        }
+    }
+
+    fn socket_event(&mut self, event: SocketEvent) {
+        match event {
+            SocketEvent::Opened => self.client.opened(&self.url),
+            SocketEvent::Received(message) => self.client.received(&message),
+            SocketEvent::Closed(reason) => {
+                if let Some(delay) = self.client.closed(&reason) {
+                    self.dial(delay);
+                }
+            }
+        }
+    }
+
+    fn link_event(&mut self, link: u64, event: LinkEvent) {
+        match event {
+            LinkEvent::Described(sdp) => self.client.link_described(link, sdp),
+            LinkEvent::Connected => self.client.link_connected(link),
+            LinkEvent::Failed => self.client.link_failed(link),
+        }
+    }
+
+    fn audio_event(&mut self, event: AudioEvent) {
+        match event {
+            AudioEvent::Packet(packet) => {
+                for link in self.client.listeners() {
+                    if let Some(commands) = self.links.get(&link) {
+                        let _ = commands.try_send(LinkCommand::Packet(Arc::clone(&packet)));
+                    }
+                }
+            }
+            AudioEvent::Speaking { me, sources } => self.client.set_speaking(me, &sources),
+            AudioEvent::Status(status) => self.client.set_audio(status),
+        }
+    }
+
+    fn carry_out(&mut self) {
+        while let Some(output) = self.client.poll() {
+            match output {
+                Output::Send(message) => drop(self.socket.send(message)),
+                Output::Open { link, call } => self.open_link(link, call),
+                Output::Answer { link, sdp } => {
+                    if let Some(commands) = self.links.get(&link) {
+                        let _ = commands.try_send(LinkCommand::Answer(sdp));
+                    }
+                }
+                // The link shuts down once nobody can send it commands.
+                Output::Close { link } => drop(self.links.remove(&link)),
+                Output::Chat(chat) => drop(self.chat.send(chat)),
+                Output::Object(object) => drop(self.objects.send(object)),
+            }
+        }
+    }
+
+    /// Shares the new state with everyone who depends on it.
+    fn publish(&self) {
+        // Outside of the lock, which the audio thread needs.
+        let gains = self.client.gains();
+        self.mixer.lock().unwrap().set_gains(gains);
+
+        let guests = self.client.guests();
+        self.guests.send_if_modified(|published| {
+            let changed = *published != guests;
+            *published = guests;
+            changed
+        });
+
+        let state = self.client.state();
+        let wanted = |state: &State| Wanted {
+            in_voice: state.in_voice,
+            muted: state.muted,
+            captions: state.captioning,
+        };
+        self.state.send_if_modified(|published| {
+            if wanted(published) != wanted(state) {
+                let _ = self.wanted.send(wanted(state));
+            }
+            let changed = published != state;
+            if changed {
+                published.clone_from(state);
+            }
+            changed
+        });
+    }
+
+    /// Connects to the server after `delay`.
+    fn dial(&mut self, delay: Duration) {
+        let (socket, outgoing) = mpsc::unbounded_channel();
+        self.socket = socket;
+        let (url, inputs) = (self.url.clone(), self.inputs.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let report = |event| drop(inputs.send(Input::Socket(event)));
+            socket::run(&url, outgoing, report).await;
+        });
+    }
+
+    fn open_link(&mut self, id: u64, call: Call) {
+        let (commands, receiver) = mpsc::channel(LINK_QUEUE);
+        self.links.insert(id, commands);
+        let inputs = self.inputs.clone();
+        let ice_servers = self.client.ice_servers(&call).to_vec();
+        let link = Link {
+            id,
+            call,
+            ice_servers,
+            mixer: Arc::clone(&self.mixer),
+            commands: receiver,
+            report: Box::new(move |event| drop(inputs.send(Input::Link(id, event)))),
+        };
+        tokio::spawn(link.run());
+    }
+}

@@ -1,0 +1,1339 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::Duration;
+
+use beamspeak_protocol as pb;
+use beamspeak_protocol::{Body, Envelope, Message, Signal};
+use beamspeak_voice::proximity::{Gains, Hearing, Pose};
+
+use crate::identity::{self, Identity};
+use crate::state::{Link, LinkPhase, Member, Remark, State, Status};
+
+/// How often to call [`Session::tick`].
+pub const TICK: Duration = Duration::from_millis(50);
+/// In ticks: 20 seconds to connect, and 2 before trying again.
+const LINK_TIMEOUT: u64 = 400;
+const LINK_RETRY: u64 = 40;
+/// Each voice costs something even while silent.
+const MAX_VOICES: usize = 32;
+
+const MIN_BACKOFF: Duration = Duration::from_millis(250);
+const MAX_BACKOFF: Duration = Duration::from_secs(10);
+
+/// How long someone's messages stay under one heading.
+const GROUP_MS: i64 = 5 * 60 * 1000;
+
+/// How long remarks stay, in ticks: 4 seconds, and more for long ones.
+const REMARK: u64 = 80;
+const REMARK_PER_CHAR: u64 = 1;
+const MAX_REMARK: u64 = 300;
+
+/// Each client sends at most one voice stream.
+const STREAM_ID: &str = "voice";
+
+/// Work for whoever drives the session.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Output {
+    /// Send this to the server.
+    Send(Vec<u8>),
+    /// Start a voice link.
+    Open {
+        link: u64,
+        call: Call,
+    },
+    /// Pass the remote's answer to the link that offered.
+    Answer {
+        link: u64,
+        sdp: String,
+    },
+    Close {
+        link: u64,
+    },
+    /// Add this to the chat history.
+    Chat(Chat),
+    /// Something shared was there already, or has changed.
+    Object(Object),
+}
+
+/// What a voice link leads to, and who begins.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Call {
+    /// Make an offer to the server's relay, to send one voice and receive
+    /// this many. Their packets name who is speaking.
+    Relay { voices: usize },
+    /// Make an offer to another participant.
+    Offer,
+    /// Answer another participant's offer.
+    Answer(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chat {
+    pub channel: String,
+    pub entry: Entry,
+}
+
+/// Something that everyone in the channel shares.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Object {
+    pub name: String,
+    pub value: Vec<u8>,
+    /// How long ago it got this value.
+    pub age: Duration,
+    /// Whether the user may change it.
+    pub writable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Entry {
+    Message {
+        name: String,
+        text: String,
+        timestamp_ms: i64,
+    },
+    Notice(String),
+}
+
+impl Entry {
+    /// Whether this can go under the same heading as the entry before it.
+    pub fn continues(&self, previous: &Entry) -> bool {
+        match (previous, self) {
+            (
+                Self::Message {
+                    name: author,
+                    timestamp_ms: then,
+                    ..
+                },
+                Self::Message {
+                    name, timestamp_ms, ..
+                },
+            ) => author == name && timestamp_ms - then < GROUP_MS,
+            _ => false,
+        }
+    }
+}
+
+pub struct Session {
+    identity: Identity,
+    /// The server this is connected to, as logins name it.
+    address: String,
+    /// The server that passes everything on, if one does.
+    gateway: String,
+    pass: Vec<u8>,
+    /// How loud others should play the user, from 0 to 1.
+    volume: f32,
+    /// Present for proximity voice; otherwise everyone is at full volume.
+    hearing: Option<Hearing>,
+    /// Whether others may learn the user's IP address.
+    direct_allowed: bool,
+    /// How many voices the server relays at once. Zero if it has no relay.
+    relayed_voices: usize,
+    state: State,
+    ice_servers: Vec<pb::IceServer>,
+    outputs: VecDeque<Output>,
+    pose: Option<Pose>,
+    sent_pose: Option<Pose>,
+    ticks: u64,
+    last_id: u64,
+    backoff: Duration,
+}
+
+impl Session {
+    pub fn new(identity: Identity, hearing: Option<Hearing>) -> Self {
+        let state = State {
+            status: Status::Connecting,
+            id: String::new(),
+            name: identity::name(&identity.public_key()),
+            channel: String::new(),
+            in_voice: false,
+            muted: false,
+            speaking: false,
+            captioning: false,
+            caption_problem: None,
+            remark: None,
+            audio: String::new(),
+            relay: None,
+            members: BTreeMap::new(),
+        };
+        Self {
+            identity,
+            address: String::new(),
+            gateway: String::new(),
+            pass: Vec::new(),
+            volume: 1.0,
+            hearing,
+            direct_allowed: false,
+            relayed_voices: 0,
+            state,
+            ice_servers: Vec::new(),
+            outputs: VecDeque::new(),
+            pose: None,
+            sent_pose: None,
+            ticks: 0,
+            last_id: 0,
+            backoff: MIN_BACKOFF,
+        }
+    }
+
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    /// The next thing to do. Drain this after every other call.
+    pub fn poll(&mut self) -> Option<Output> {
+        self.outputs.pop_front()
+    }
+
+    pub fn ice_servers(&self) -> &[pb::IceServer] {
+        &self.ice_servers
+    }
+
+    /// Links to send the user's voice over. Direct ones to people out of
+    /// earshot are left out: distance fades both directions alike.
+    pub fn listeners(&self) -> Vec<u64> {
+        match self.state.relay {
+            Some(relay) => vec![relay.id],
+            None => {
+                let audible = self.gains().filter(|(_, gains)| *gains != Gains::SILENT);
+                audible.map(|(source, _)| source).collect()
+            }
+        }
+    }
+
+    /// How loud everyone's voice should play. Voices are known by the number
+    /// that the relay marks them with, or else by their link's.
+    pub fn gains(&self) -> impl Iterator<Item = (u64, Gains)> {
+        self.state.members.values().filter_map(|member| {
+            let gains = match (&self.hearing, &self.pose, &member.pose) {
+                (None, ..) => Gains::FULL,
+                (Some(hearing), Some(own), Some(other)) => hearing.gains(own, other.position),
+                _ => Gains::SILENT,
+            };
+            Some((self.source(member)?, gains * member.volume.unwrap_or(1.0)))
+        })
+    }
+}
+
+/// What the user wants. Kept across reconnects.
+impl Session {
+    /// Whether to use voice on servers without a relay. There, everyone in
+    /// voice can see each other's IP address.
+    pub fn allow_direct_voice(&mut self, allowed: bool) {
+        self.direct_allowed = allowed;
+        if !allowed && self.is_exposed() {
+            self.set_voice(false);
+        }
+    }
+
+    pub fn join(&mut self, channel: &str) {
+        if self.state.channel == channel {
+            return;
+        }
+        let scope = std::mem::replace(&mut self.state.channel, channel.into());
+        if self.state.is_online() {
+            self.clear_members();
+            if !scope.is_empty() {
+                let kinds = Vec::new();
+                self.send(Body::Unsubscribe(pb::Unsubscribe { scope, kinds }));
+            }
+            self.enter_channel();
+        }
+    }
+
+    pub fn say(&mut self, text: &str) {
+        if self.state.is_online() {
+            self.send(Body::TextPublish(pb::TextPublish {
+                scope: self.state.channel.clone(),
+                text: text.into(),
+            }));
+        } else {
+            self.notice("not sent: no connection");
+        }
+    }
+
+    pub(crate) fn set_captions(&mut self, on: bool) {
+        self.state.captioning = on;
+        self.state.caption_problem = None;
+    }
+
+    pub(crate) fn set_caption_problem(&mut self, problem: Option<&str>) {
+        self.state.caption_problem = problem.map(Into::into);
+    }
+
+    /// See [`crate::Client::utter`].
+    pub(crate) fn utter(&mut self, id: u64, text: &str, spoken: bool) {
+        if self.state.is_online() && !text.is_empty() {
+            self.state.remark = Some(self.remark(id, text, spoken, false));
+            self.send(Body::UtterancePublish(pb::UtterancePublish {
+                scope: self.state.channel.clone(),
+                utterance_id: id,
+                text: text.into(),
+                spoken,
+            }));
+        }
+    }
+
+    pub(crate) fn set_volume(&mut self, volume: f32) {
+        self.volume = volume;
+        if self.state.in_voice {
+            self.publish_voice();
+        }
+    }
+
+    pub(crate) fn set_object(&mut self, name: &str, value: Vec<u8>) {
+        if self.state.is_online() {
+            self.send(Body::ObjectPublish(pb::ObjectPublish {
+                scope: self.state.channel.clone(),
+                name: name.into(),
+                value: value.into(),
+            }));
+        }
+    }
+
+    pub fn set_voice(&mut self, in_voice: bool) {
+        if self.state.in_voice == in_voice {
+            return;
+        }
+        if in_voice && self.is_exposed() {
+            return self.explain_exposure();
+        }
+        self.state.in_voice = in_voice;
+        if in_voice {
+            self.publish_voice();
+            for peer in self.peers() {
+                self.offer(&peer);
+            }
+        } else {
+            self.state.speaking = false;
+            self.state.audio.clear();
+            self.close_relay();
+            for peer in self.peers() {
+                self.close(&peer);
+            }
+            if self.state.is_online() {
+                let stream_id = STREAM_ID.into();
+                self.send(Body::VoiceStop(pb::VoiceStop { stream_id }));
+            }
+        }
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.state.muted = muted;
+    }
+
+    /// Shows the server a pass from the service it trusts. Set the first one
+    /// before connecting, and a new one before each expires.
+    pub fn set_pass(&mut self, pass: Vec<u8>) {
+        self.pass = pass;
+        if self.state.is_online() {
+            let pass = self.pass.clone().into();
+            self.send(Body::PassRenewal(pb::PassRenewal { pass }));
+        }
+    }
+
+    /// Cheap enough to call every frame.
+    pub fn set_pose(&mut self, pose: Pose) {
+        self.pose = Some(pose);
+    }
+}
+
+/// What happened on the connection to the server.
+impl Session {
+    /// `url` is where the connection leads.
+    pub fn opened(&mut self, url: &str) {
+        let Some(address) = pb::address(url) else {
+            self.state.status = Status::Refused("this server's address is not usable".into());
+            return;
+        };
+        self.address = address;
+        self.state.status = Status::Connecting;
+        self.send(Body::ClientHello(pb::ClientHello {
+            supported_versions: vec![pb::VERSION],
+            capabilities: Vec::new(),
+            public_key: self.identity.public_key().to_vec().into(),
+        }));
+    }
+
+    /// As [`Self::opened`], but by way of the server at `gateway`.
+    pub(crate) fn opened_through(&mut self, url: &str, gateway: &str) {
+        self.gateway = pb::address(gateway).unwrap_or_default();
+        self.opened(url);
+    }
+
+    /// Gives up on connecting.
+    pub(crate) fn refuse(&mut self, reason: &str) {
+        self.state.status = Status::Refused(reason.into());
+    }
+
+    /// Returns how long to wait before connecting again, if that is worth it.
+    pub fn closed(&mut self, reason: &str) -> Option<Duration> {
+        self.clear_members();
+        self.close_relay();
+        self.state.id.clear();
+        if let Status::Refused(_) = self.state.status {
+            return None;
+        }
+        self.state.status = Status::Offline(reason.into());
+        let delay = self.backoff;
+        self.backoff = (delay * 2).min(MAX_BACKOFF);
+        Some(delay)
+    }
+
+    pub fn received(&mut self, message: &[u8]) {
+        let Ok(envelope) = Envelope::decode(message) else {
+            return self.notice("the server sent something unreadable");
+        };
+        let Some(body) = envelope.body else {
+            return;
+        };
+        let channel = &self.state.channel;
+        match body {
+            Body::ServerHello(hello) => {
+                let signature = self
+                    .identity
+                    .sign(&self.address, &self.gateway, &hello.challenge);
+                self.send(Body::AuthProof(pb::AuthProof {
+                    signature: signature.to_vec().into(),
+                    address: self.address.clone(),
+                    gateway: self.gateway.clone(),
+                    pass: self.pass.clone().into(),
+                }));
+            }
+            Body::SessionReady(ready) => {
+                self.state.status = Status::Online;
+                self.state.id = ready.participant_id;
+                self.ice_servers = ready.ice_servers;
+                self.relayed_voices = (ready.relayed_voices as usize).min(MAX_VOICES);
+                self.backoff = MIN_BACKOFF;
+                if self.state.in_voice && self.is_exposed() {
+                    self.state.in_voice = false;
+                    self.state.audio.clear();
+                    self.explain_exposure();
+                }
+                self.enter_channel();
+            }
+            Body::Error(error) if self.state.is_online() => self.notice(&error.message),
+            // Worth another try, because a new pass may be on its way.
+            Body::Error(error) if error.code == "pass_expired" => {}
+            Body::Error(error) => self.state.status = Status::Refused(error.message),
+            Body::PresenceEvent(event) if event.scope == *channel => self.presence(event),
+            Body::VoiceEvent(event) if event.scope == *channel => self.voice(event),
+            Body::SpatialEvent(event) if event.scope == *channel => self.moved(event),
+            Body::TextEvent(event) if event.scope == *channel => self.text(event),
+            Body::UtteranceEvent(event) if event.scope == *channel => self.uttered(event),
+            Body::ObjectEvent(event) if event.scope == *channel => {
+                self.outputs.push_back(Output::Object(Object {
+                    name: event.name,
+                    value: event.value.into(),
+                    age: Duration::from_millis(event.age_ms),
+                    writable: event.writable,
+                }));
+            }
+            Body::RtcSignal(signal) => self.signal(signal),
+            _ => {}
+        }
+    }
+
+    fn presence(&mut self, event: pb::PresenceEvent) {
+        if event.present {
+            let member = self.state.members.entry(event.participant_id).or_default();
+            member.name = identity::name(&event.public_key);
+            member.key = event.public_key.as_ref().try_into().unwrap_or_default();
+        } else {
+            self.close(&event.participant_id);
+            self.state.members.remove(&event.participant_id);
+        }
+    }
+
+    fn voice(&mut self, event: pb::VoiceEvent) {
+        let peer = event.participant_id;
+        let Some(member) = self.state.members.get_mut(&peer) else {
+            return;
+        };
+        let before = std::mem::replace(&mut member.in_voice, event.active);
+        member.voice_id = event.voice_id;
+        // Nonsense, even NaN, counts as full volume.
+        member.volume = event.volume.filter(|it| (0.0..=1.0).contains(it));
+        if event.active {
+            // Otherwise only the volume has changed.
+            if !before {
+                self.offer(&peer);
+            }
+        } else {
+            self.close(&peer);
+        }
+    }
+
+    fn moved(&mut self, event: pb::SpatialEvent) {
+        if let Some(member) = self.state.members.get_mut(&event.participant_id)
+            && let Some(pose) = read_pose(&event)
+        {
+            member.pose = Some(pose);
+        }
+    }
+
+    fn text(&mut self, event: pb::TextEvent) {
+        let name = if event.participant_id == self.state.id {
+            &self.state.name
+        } else if let Some(member) = self.state.members.get(&event.participant_id) {
+            &member.name
+        } else {
+            return;
+        };
+        let entry = Entry::Message {
+            name: name.clone(),
+            text: printable(&event.text),
+            timestamp_ms: event.timestamp_ms,
+        };
+        let remark = Some(self.remark(0, &event.text, false, true));
+        match self.state.members.get_mut(&event.participant_id) {
+            Some(member) => member.remark = remark,
+            None => self.state.remark = remark,
+        }
+        self.chat(entry);
+    }
+
+    fn uttered(&mut self, event: pb::UtteranceEvent) {
+        let remark = self.remark(event.utterance_id, &event.text, event.spoken, false);
+        if let Some(member) = self.state.members.get_mut(&event.participant_id) {
+            // An update from before the latest utterance is late.
+            let newest = member.remark.as_ref().map(|remark| remark.id);
+            if newest.is_none_or(|newest| newest <= event.utterance_id) {
+                member.remark = Some(remark);
+            }
+        }
+    }
+
+    fn remark(&self, id: u64, text: &str, spoken: bool, kept: bool) -> Remark {
+        let length = text.chars().count() as u64;
+        Remark {
+            text: printable(text),
+            spoken,
+            kept,
+            id,
+            until: self.ticks + (REMARK + REMARK_PER_CHAR * length).min(MAX_REMARK),
+        }
+    }
+
+    fn signal(&mut self, message: pb::RtcSignal) {
+        if self.relayed_voices > 0 {
+            // Never talks to participants, whatever the server says.
+            if let (Some(Signal::AnswerSdp(sdp)), Some(link), true) = (
+                message.signal,
+                self.state.relay,
+                message.from_participant_id.is_empty(),
+            ) {
+                self.outputs
+                    .push_back(Output::Answer { link: link.id, sdp });
+            }
+            return;
+        }
+        let peer = message.from_participant_id;
+        let Some(member) = self.state.members.get(&peer) else {
+            return;
+        };
+        // Links exist only among those in voice.
+        if !(self.state.in_voice && member.in_voice) {
+            return;
+        }
+        let offers = self.offers_to(&peer);
+        match (message.signal, member.link) {
+            (Some(Signal::OfferSdp(sdp)), _) if !offers => self.open(&peer, Call::Answer(sdp)),
+            (Some(Signal::AnswerSdp(sdp)), Some(link)) if offers => {
+                self.outputs
+                    .push_back(Output::Answer { link: link.id, sdp });
+            }
+            // BeamSpeak clients put their ICE candidates in the SDP.
+            _ => {}
+        }
+    }
+
+    fn enter_channel(&mut self) {
+        if self.state.channel.is_empty() {
+            return;
+        }
+        self.sent_pose = None;
+        self.send(Body::Subscribe(pb::Subscribe {
+            scope: self.state.channel.clone(),
+            kinds: Vec::new(),
+        }));
+        if self.state.in_voice {
+            self.publish_voice();
+        }
+        self.notice(&format!("joined #{}", self.state.channel));
+    }
+
+    fn publish_voice(&mut self) {
+        if self.state.is_online() && !self.state.channel.is_empty() {
+            self.send(Body::VoicePublish(pb::VoicePublish {
+                scope: self.state.channel.clone(),
+                stream_id: STREAM_ID.into(),
+                volume: (self.volume < 1.0).then_some(self.volume),
+            }));
+            if self.relayed_voices > 0 && self.state.relay.is_none() {
+                self.open_relay();
+            }
+        }
+    }
+
+    /// Whether voice here would show the user's IP address to others although
+    /// they do not want that.
+    fn is_exposed(&self) -> bool {
+        self.state.is_online() && self.relayed_voices == 0 && !self.direct_allowed
+    }
+
+    fn explain_exposure(&mut self) {
+        self.notice(
+            "This server does not relay voice, so others in voice could see your IP address. \
+             To use voice here anyway, reconnect with direct voice allowed.",
+        );
+    }
+
+    /// The number that a member's voice goes by, if there may be one.
+    pub(crate) fn source(&self, member: &Member) -> Option<u64> {
+        if self.relayed_voices > 0 {
+            member.in_voice.then_some(member.voice_id.into())
+        } else {
+            Some(member.link?.id)
+        }
+    }
+
+    fn clear_members(&mut self) {
+        for peer in self.peers() {
+            self.close(&peer);
+        }
+        self.state.members.clear();
+    }
+
+    pub(crate) fn send(&mut self, body: Body) {
+        let message = Envelope::new(self.next_id(), body).encode_to_vec();
+        self.outputs.push_back(Output::Send(message));
+    }
+
+    fn notice(&mut self, text: &str) {
+        self.chat(Entry::Notice(printable(text)));
+    }
+
+    fn chat(&mut self, entry: Entry) {
+        let channel = self.state.channel.clone();
+        self.outputs
+            .push_back(Output::Chat(Chat { channel, entry }));
+    }
+
+    fn next_id(&mut self) -> u64 {
+        self.last_id += 1;
+        self.last_id
+    }
+
+    fn peers(&self) -> Vec<String> {
+        self.state.members.keys().cloned().collect()
+    }
+}
+
+/// What happened on voice links and sound devices.
+impl Session {
+    /// The link's own offer or answer is ready, ICE candidates included.
+    pub fn link_described(&mut self, link: u64, sdp: String) {
+        if self.state.relay.is_some_and(|relay| relay.id == link) {
+            return self.send(Body::RtcSignal(pb::RtcSignal {
+                signal: Some(Signal::OfferSdp(without_addresses(&sdp))),
+                ..Default::default()
+            }));
+        }
+        let Some((peer, _)) = self.find_link(link) else {
+            return;
+        };
+        let signal = if self.offers_to(&peer) {
+            Signal::OfferSdp(sdp)
+        } else {
+            Signal::AnswerSdp(sdp)
+        };
+        self.send(Body::RtcSignal(pb::RtcSignal {
+            signal: Some(signal),
+            to_participant_id: peer,
+            from_participant_id: String::new(),
+        }));
+    }
+
+    pub fn link_connected(&mut self, link: u64) {
+        let since = self.ticks;
+        if let Some(link) = self.live_link(link) {
+            link.phase = LinkPhase::Connected;
+            link.since = since;
+        }
+    }
+
+    pub fn link_failed(&mut self, link: u64) {
+        let since = self.ticks;
+        if let Some(found) = self.live_link(link) {
+            found.phase = LinkPhase::Failed;
+            found.since = since;
+            self.outputs.push_back(Output::Close { link });
+        }
+    }
+
+    /// Reports whether the user is talking, and whose voices are heard, by
+    /// their numbers as in [`Self::gains`].
+    pub fn set_speaking(&mut self, me: bool, sources: &BTreeSet<u64>) {
+        self.state.speaking = me && self.state.in_voice;
+        let mut members = std::mem::take(&mut self.state.members);
+        for member in members.values_mut() {
+            let source = self.source(member);
+            member.speaking = source.is_some_and(|source| sources.contains(&source));
+        }
+        self.state.members = members;
+    }
+
+    pub fn set_audio(&mut self, description: String) {
+        if self.state.in_voice {
+            self.state.audio = description;
+        }
+    }
+
+    /// Handles everything that depends on time. Call once per [`TICK`].
+    pub fn tick(&mut self) {
+        self.ticks += 1;
+        let ticks = self.ticks;
+        let members = self.state.members.values_mut();
+        let remarks = members.map(|member| &mut member.remark);
+        for remark in remarks.chain([&mut self.state.remark]) {
+            if remark.as_ref().is_some_and(|remark| remark.until <= ticks) {
+                *remark = None;
+            }
+        }
+        if let Some(link) = self.state.relay {
+            match link.phase {
+                LinkPhase::Connecting if self.age(&link) >= LINK_TIMEOUT => {
+                    self.link_failed(link.id);
+                }
+                LinkPhase::Failed if self.age(&link) >= LINK_RETRY => self.open_relay(),
+                _ => {}
+            }
+        }
+        for peer in self.peers() {
+            let Some(link) = self.state.members[&peer].link else {
+                continue;
+            };
+            match link.phase {
+                LinkPhase::Connecting if self.age(&link) >= LINK_TIMEOUT => {
+                    self.link_failed(link.id);
+                }
+                LinkPhase::Failed if self.age(&link) >= LINK_RETRY => self.offer(&peer),
+                _ => {}
+            }
+        }
+        if self.pose != self.sent_pose
+            && let Some(pose) = self.pose
+            && self.state.is_online()
+        {
+            self.sent_pose = Some(pose);
+            let sequence = self.next_id();
+            let update = write_pose(&pose, &self.state.channel, sequence);
+            self.send(Body::SpatialUpdate(update));
+        }
+    }
+
+    /// Of any two participants, the one with the smaller id makes the offers.
+    fn offers_to(&self, peer: &str) -> bool {
+        self.state.id.as_str() < peer
+    }
+
+    /// Calls `peer` if both are in voice and it is up to this side.
+    fn offer(&mut self, peer: &str) {
+        let direct = self.relayed_voices == 0;
+        let both = self.state.in_voice && self.state.members[peer].in_voice;
+        if direct && both && self.offers_to(peer) {
+            self.open(peer, Call::Offer);
+        }
+    }
+
+    fn open(&mut self, peer: &str, call: Call) {
+        self.close(peer);
+        let link = self.new_link();
+        if let Some(member) = self.state.members.get_mut(peer) {
+            member.link = Some(link);
+            let link = link.id;
+            self.outputs.push_back(Output::Open { link, call });
+        }
+    }
+
+    fn open_relay(&mut self) {
+        self.close_relay();
+        let link = self.new_link();
+        self.state.relay = Some(link);
+        let voices = self.relayed_voices;
+        self.outputs.push_back(Output::Open {
+            link: link.id,
+            call: Call::Relay { voices },
+        });
+    }
+
+    fn close_relay(&mut self) {
+        if let Some(link) = self.state.relay.take()
+            && link.phase != LinkPhase::Failed
+        {
+            self.outputs.push_back(Output::Close { link: link.id });
+        }
+    }
+
+    fn new_link(&mut self) -> Link {
+        Link {
+            id: self.next_id(),
+            phase: LinkPhase::Connecting,
+            since: self.ticks,
+        }
+    }
+
+    /// Ticks since a link's phase began.
+    fn age(&self, link: &Link) -> u64 {
+        self.ticks - link.since
+    }
+
+    fn close(&mut self, peer: &str) {
+        if let Some(member) = self.state.members.get_mut(peer) {
+            member.speaking = false;
+            if let Some(link) = member.link.take()
+                && link.phase != LinkPhase::Failed
+            {
+                self.outputs.push_back(Output::Close { link: link.id });
+            }
+        }
+    }
+
+    /// Any link, unless it was closed or has failed.
+    fn live_link(&mut self, id: u64) -> Option<&mut Link> {
+        let direct = self.state.members.values_mut();
+        let mut links = direct
+            .filter_map(|member| member.link.as_mut())
+            .chain(&mut self.state.relay);
+        links.find(|link| link.id == id && link.phase != LinkPhase::Failed)
+    }
+
+    /// The link and whose it is, unless it was closed or has failed.
+    fn find_link(&self, id: u64) -> Option<(String, Link)> {
+        self.state.members.iter().find_map(|(peer, member)| {
+            let link = member.link?;
+            let live = link.id == id && link.phase != LinkPhase::Failed;
+            live.then(|| (peer.clone(), link))
+        })
+    }
+}
+
+/// An SDP without this machine's addresses, which the relay does not need: it
+/// answers to wherever voice comes from.
+fn without_addresses(sdp: &str) -> String {
+    let lines = sdp.split_inclusive('\n');
+    lines
+        .filter(|line| {
+            !["a=candidate:", "a=rtcp:"]
+                .iter()
+                .any(|it| line.starts_with(it))
+        })
+        .map(|line| match line.starts_with("c=") {
+            true => "c=IN IP4 0.0.0.0\r\n",
+            false => line,
+        })
+        .collect()
+}
+
+/// Control characters could take over a terminal. Line breaks are kept.
+fn printable(text: &str) -> String {
+    text.replace(|c: char| c.is_control() && c != '\n', " ")
+}
+
+fn write_pose(pose: &Pose, scope: &str, sequence: u64) -> pb::SpatialUpdate {
+    let [x, y, z] = pose.position;
+    let position = pb::Vector3 { x, y, z };
+    let [x, y, z, w] = pose.orientation;
+    let orientation = pb::Quaternion { x, y, z, w };
+    pb::SpatialUpdate {
+        scope: scope.into(),
+        position: Some(position),
+        orientation: Some(orientation),
+        sequence,
+    }
+}
+
+/// Rejects poses that would put NaN into anything computed from them.
+fn read_pose(event: &pb::SpatialEvent) -> Option<Pose> {
+    let (p, q) = (event.position?, event.orientation?);
+    let position = [p.x, p.y, p.z];
+    let length = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt();
+    let valid = length.is_normal() && position.iter().all(|v| v.is_finite());
+    valid.then(|| Pose {
+        position,
+        orientation: [q.x, q.y, q.z, q.w].map(|v| v / length),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use beamspeak_voice::proximity::Falloff;
+
+    use super::*;
+
+    const ME: &str = "m";
+
+    /// Online at a server without a relay, with direct voice allowed.
+    fn session(falloff: Option<Falloff>) -> Session {
+        let mut session = Session::new(Identity::from_seed([7; 32]), falloff.map(Into::into));
+        session.allow_direct_voice(true);
+        session.join("lobby");
+        login(&mut session);
+        session
+    }
+
+    /// Online at a server with a relay.
+    fn relayed(falloff: Option<Falloff>) -> Session {
+        let mut session = Session::new(Identity::from_seed([7; 32]), falloff.map(Into::into));
+        session.join("lobby");
+        login_with(&mut session, 8);
+        session
+    }
+
+    fn login(session: &mut Session) {
+        login_with(session, 0);
+    }
+
+    fn login_with(session: &mut Session, relayed_voices: u32) {
+        session.opened("ws://localhost:8080");
+        let ready = pb::SessionReady {
+            participant_id: ME.into(),
+            relayed_voices,
+            ..Default::default()
+        };
+        receive(session, Body::SessionReady(ready));
+    }
+
+    fn receive(session: &mut Session, body: Body) {
+        session.received(&Envelope::new(0, body).encode_to_vec());
+    }
+
+    fn enters(session: &mut Session, peer: &str) {
+        let event = pb::PresenceEvent {
+            scope: "lobby".into(),
+            participant_id: peer.into(),
+            present: true,
+            public_key: vec![0xbb; 32].into(),
+        };
+        receive(session, Body::PresenceEvent(event));
+    }
+
+    fn voice(session: &mut Session, peer: &str, active: bool) {
+        let event = pb::VoiceEvent {
+            scope: "lobby".into(),
+            participant_id: peer.into(),
+            stream_id: "voice".into(),
+            active,
+            voice_id: 70,
+            volume: None,
+        };
+        receive(session, Body::VoiceEvent(event));
+    }
+
+    fn signal(session: &mut Session, peer: &str, signal: Signal) {
+        let signal = pb::RtcSignal {
+            signal: Some(signal),
+            to_participant_id: ME.into(),
+            from_participant_id: peer.into(),
+        };
+        receive(session, Body::RtcSignal(signal));
+    }
+
+    fn moves(session: &mut Session, peer: &str, x: f32, w: f32) {
+        let (y, z) = (0.0, 0.0);
+        let event = pb::SpatialEvent {
+            scope: "lobby".into(),
+            participant_id: peer.into(),
+            position: Some(pb::Vector3 { x, y, z }),
+            orientation: Some(pb::Quaternion { x: 0.0, y, z, w }),
+            sequence: 1,
+        };
+        receive(session, Body::SpatialEvent(event));
+    }
+
+    fn drain(session: &mut Session) -> Vec<Output> {
+        std::iter::from_fn(|| session.poll()).collect()
+    }
+
+    /// Messages to the server among the pending outputs.
+    fn sent(session: &mut Session) -> Vec<Body> {
+        let outputs = drain(session).into_iter();
+        let sent = outputs.filter_map(|output| match output {
+            Output::Send(bytes) => Envelope::decode(bytes.as_slice()).unwrap().body,
+            _ => None,
+        });
+        sent.collect()
+    }
+
+    /// The signal among the pending outputs.
+    fn sent_signal(session: &mut Session) -> Option<Signal> {
+        sent(session).into_iter().find_map(|body| match body {
+            Body::RtcSignal(message) => message.signal,
+            _ => None,
+        })
+    }
+
+    /// Link instructions among the pending outputs.
+    fn link_outputs(session: &mut Session) -> Vec<Output> {
+        let mut outputs = drain(session);
+        outputs.retain(|output| !matches!(output, Output::Send(_) | Output::Chat(_)));
+        outputs
+    }
+
+    /// Joins voice with `peer` and returns the resulting link, if any.
+    fn call(session: &mut Session, peer: &str) -> Option<u64> {
+        session.set_voice(true);
+        enters(session, peer);
+        voice(session, peer, true);
+        session.state().members[peer].link.map(|link| link.id)
+    }
+
+    fn wait(session: &mut Session, ticks: u64) {
+        (0..ticks).for_each(|_| session.tick());
+    }
+
+    #[test]
+    fn the_smaller_id_offers() {
+        let mut session = session(None);
+        let link = call(&mut session, "z").unwrap();
+        let call = Call::Offer;
+        assert_eq!(link_outputs(&mut session), [Output::Open { link, call }]);
+
+        session.link_described(link, "mine".into());
+        let mine = Signal::OfferSdp("mine".into());
+        assert_eq!(sent_signal(&mut session), Some(mine));
+
+        signal(&mut session, "z", Signal::OfferSdp("out of turn".into()));
+        signal(&mut session, "z", Signal::AnswerSdp("theirs".into()));
+        let sdp = "theirs".into();
+        assert_eq!(link_outputs(&mut session), [Output::Answer { link, sdp }]);
+    }
+
+    #[test]
+    fn the_larger_id_answers() {
+        let mut session = session(None);
+        assert_eq!(call(&mut session, "a"), None);
+        signal(&mut session, "a", Signal::OfferSdp("theirs".into()));
+        let link = session.state().members["a"].link.unwrap().id;
+        let call = Call::Answer("theirs".into());
+        assert_eq!(link_outputs(&mut session), [Output::Open { link, call }]);
+
+        session.link_described(link, "mine".into());
+        let mine = Signal::AnswerSdp("mine".into());
+        assert_eq!(sent_signal(&mut session), Some(mine));
+    }
+
+    #[test]
+    fn offers_are_ignored_unless_both_are_in_voice() {
+        let mut session = session(None);
+        enters(&mut session, "a");
+        signal(&mut session, "a", Signal::OfferSdp("early".into()));
+        session.set_voice(true);
+        signal(&mut session, "a", Signal::OfferSdp("not in voice".into()));
+        signal(&mut session, "stranger", Signal::OfferSdp("who?".into()));
+        assert_eq!(link_outputs(&mut session), []);
+    }
+
+    #[test]
+    fn relayed_voice_never_talks_to_participants() {
+        let mut session = relayed(None);
+        enters(&mut session, "z");
+        voice(&mut session, "z", true);
+        session.set_voice(true);
+        let link = session.state().relay.unwrap().id;
+        let call = Call::Relay { voices: 8 };
+        assert_eq!(link_outputs(&mut session), [Output::Open { link, call }]);
+
+        let sdp = "v=0\r\nc=IN IP4 10.1.2.3\r\na=candidate:1 1 udp 1 10.1.2.3 9 typ host\r\na=rtcp:9 IN IP4 10.1.2.3\r\na=x\r\n";
+        session.link_described(link, sdp.into());
+        let offer = "v=0\r\nc=IN IP4 0.0.0.0\r\na=x\r\n".into();
+        assert_eq!(sent_signal(&mut session), Some(Signal::OfferSdp(offer)));
+
+        for peer in ["a", "z"] {
+            signal(&mut session, peer, Signal::OfferSdp("call me".into()));
+            signal(
+                &mut session,
+                peer,
+                Signal::AnswerSdp("I am the relay".into()),
+            );
+        }
+        assert_eq!(link_outputs(&mut session), []);
+        signal(&mut session, "", Signal::AnswerSdp("theirs".into()));
+        let sdp = "theirs".into();
+        assert_eq!(link_outputs(&mut session), [Output::Answer { link, sdp }]);
+
+        assert_eq!(session.listeners(), [link]);
+        assert_eq!(session.gains().collect::<Vec<_>>(), [(70, Gains::FULL)]);
+        session.set_speaking(false, &BTreeSet::from([70]));
+        assert!(session.state().members["z"].speaking);
+    }
+
+    #[test]
+    fn the_relay_link_survives_channels_but_not_failure() {
+        let mut session = relayed(None);
+        session.set_voice(true);
+        let first = session.state().relay.unwrap().id;
+        session.link_connected(first);
+        drain(&mut session);
+        session.join("music");
+        assert_eq!(link_outputs(&mut session), []);
+
+        session.link_failed(first);
+        wait(&mut session, LINK_RETRY);
+        let second = session.state().relay.unwrap().id;
+        let call = Call::Relay { voices: 8 };
+        assert_eq!(
+            link_outputs(&mut session),
+            [
+                Output::Close { link: first },
+                Output::Open { link: second, call }
+            ]
+        );
+        session.set_voice(false);
+        assert_eq!(link_outputs(&mut session), [Output::Close { link: second }]);
+    }
+
+    #[test]
+    fn direct_voice_must_be_allowed() {
+        let mut session = relayed(None);
+        session.set_voice(true);
+        // The server returns without its relay, perhaps to learn addresses.
+        session.closed("lost");
+        drain(&mut session);
+        login(&mut session);
+        enters(&mut session, "a");
+        voice(&mut session, "a", true);
+        signal(&mut session, "a", Signal::OfferSdp("theirs".into()));
+        session.set_voice(true);
+        assert!(!session.state().in_voice);
+        let outputs = drain(&mut session);
+        assert!(!outputs.iter().any(|it| matches!(it, Output::Open { .. })));
+        let explained = |it: &Output| matches!(it, Output::Chat(chat) if matches!(&chat.entry, Entry::Notice(text) if text.contains("IP address")));
+        assert_eq!(outputs.iter().filter(|it| explained(it)).count(), 2);
+
+        session.allow_direct_voice(true);
+        session.set_voice(true);
+        assert!(session.state().in_voice);
+        session.allow_direct_voice(false);
+        assert!(!session.state().in_voice);
+    }
+
+    #[test]
+    fn stuck_links_are_replaced_and_their_late_news_ignored() {
+        let mut session = session(None);
+        let first = call(&mut session, "z").unwrap();
+        drain(&mut session);
+        wait(&mut session, LINK_TIMEOUT);
+        assert_eq!(link_outputs(&mut session), [Output::Close { link: first }]);
+        wait(&mut session, LINK_RETRY);
+        let second = session.state().members["z"].link.unwrap().id;
+        assert_ne!(first, second);
+
+        session.link_connected(first);
+        session.link_failed(first);
+        let phase = |session: &Session| session.state().members["z"].link_phase();
+        assert_eq!(phase(&session), Some(LinkPhase::Connecting));
+        session.link_connected(second);
+        drain(&mut session);
+        wait(&mut session, LINK_TIMEOUT);
+        assert_eq!(phase(&session), Some(LinkPhase::Connected));
+        assert_eq!(link_outputs(&mut session), []);
+    }
+
+    #[test]
+    fn links_close_when_either_side_leaves() {
+        let ways: [fn(&mut Session); 4] = [
+            |session| session.set_voice(false),
+            |session| voice(session, "z", false),
+            |session| session.join("elsewhere"),
+            |session| assert!(session.closed("lost").is_some()),
+        ];
+        for leave in ways {
+            let mut session = session(None);
+            let link = call(&mut session, "z").unwrap();
+            drain(&mut session);
+            leave(&mut session);
+            assert_eq!(link_outputs(&mut session), [Output::Close { link }]);
+        }
+    }
+
+    #[test]
+    fn reconnecting_restores_channel_and_voice() {
+        let mut session = session(None);
+        session.set_voice(true);
+        let delays = [(); 7].map(|()| session.closed("lost").unwrap());
+        assert_eq!(delays[..2], [MIN_BACKOFF, MIN_BACKOFF * 2]);
+        assert_eq!(delays[6], MAX_BACKOFF);
+
+        drain(&mut session);
+        login(&mut session);
+        assert!(matches!(
+            sent(&mut session)[..],
+            [
+                Body::ClientHello(_),
+                Body::Subscribe(_),
+                Body::VoicePublish(_)
+            ]
+        ));
+        assert_eq!(session.closed("lost"), Some(MIN_BACKOFF));
+    }
+
+    #[test]
+    fn a_refused_login_is_final() {
+        let mut session = Session::new(Identity::from_seed([7; 32]), None);
+        session.opened("ws://localhost:8080");
+        let error = pb::Error {
+            code: "untrusted_key".into(),
+            message: "unknown key".into(),
+        };
+        receive(&mut session, Body::Error(error));
+        assert_eq!(session.closed("closed"), None);
+        let refused = Status::Refused("unknown key".into());
+        assert_eq!(session.state().status, refused);
+    }
+
+    #[test]
+    fn logins_name_the_server_that_was_dialed() {
+        let mut session = Session::new(Identity::from_seed([7; 32]), None);
+        session.set_pass(b"first".to_vec());
+        session.opened("wss://Voice.example/");
+        drain(&mut session);
+        receive(&mut session, Body::ServerHello(pb::ServerHello::default()));
+        let sent = sent(&mut session);
+        let [Body::AuthProof(proof)] = &sent[..] else {
+            panic!("{sent:?}");
+        };
+        assert_eq!(proof.address, "voice.example:443");
+        assert_eq!(proof.pass.as_ref(), b"first");
+    }
+
+    #[test]
+    fn passes_are_renewed_and_expired_ones_retried() {
+        let mut session = session(None);
+        drain(&mut session);
+        session.set_pass(b"second".to_vec());
+        assert!(matches!(&sent(&mut session)[..], [Body::PassRenewal(_)]));
+
+        session.closed("lost");
+        session.opened("ws://localhost:8080");
+        let error = pb::Error {
+            code: "pass_expired".into(),
+            ..Default::default()
+        };
+        receive(&mut session, Body::Error(error));
+        assert!(session.closed("closed").is_some());
+    }
+
+    #[test]
+    fn volume_follows_distance_and_unknown_positions_are_silent() {
+        let falloff = Falloff {
+            near: 2.0,
+            far: 20.0,
+        };
+        let mut session = session(Some(falloff));
+        call(&mut session, "z");
+        let gains = |session: &Session| session.gains().next().unwrap().1;
+        session.set_pose(Pose::at([0.0; 3]));
+        assert_eq!(gains(&session), Gains::SILENT);
+        moves(&mut session, "z", 5.0, 1.0);
+        assert!(gains(&session).right > 0.0);
+        moves(&mut session, "z", 50.0, 1.0);
+        assert_eq!(gains(&session), Gains::SILENT);
+        // An impossible orientation discredits the position beside it.
+        moves(&mut session, "z", 5.0, 0.0);
+        assert_eq!(gains(&session), Gains::SILENT);
+    }
+
+    #[test]
+    fn a_change_of_volume_keeps_the_link() {
+        let mut session = session(None);
+        let link = call(&mut session, "z");
+        drain(&mut session);
+        let quieter = pb::VoiceEvent {
+            scope: "lobby".into(),
+            participant_id: "z".into(),
+            stream_id: "voice".into(),
+            active: true,
+            voice_id: 70,
+            volume: Some(0.5),
+        };
+        receive(&mut session, Body::VoiceEvent(quieter));
+        assert_eq!(session.state().members["z"].link.map(|it| it.id), link);
+        assert_eq!(session.gains().next().unwrap().1, Gains::FULL * 0.5);
+        assert_eq!(link_outputs(&mut session), []);
+    }
+
+    #[test]
+    fn remarks_grow_and_go_away() {
+        let mut session = session(None);
+        enters(&mut session, "z");
+        let utter = |session: &mut Session, id, text: &str| {
+            let event = pb::UtteranceEvent {
+                scope: "lobby".into(),
+                participant_id: "z".into(),
+                utterance_id: id,
+                text: text.into(),
+                spoken: true,
+            };
+            receive(session, Body::UtteranceEvent(event));
+            let remark = session.state().members["z"].remark.clone();
+            remark.unwrap().text
+        };
+        drain(&mut session);
+        assert_eq!(utter(&mut session, 4, "good"), "good");
+        assert_eq!(utter(&mut session, 4, "good morning"), "good morning");
+        assert_eq!(utter(&mut session, 3, "late"), "good morning");
+        assert_eq!(utter(&mut session, 5, "all"), "all");
+        // Not part of the history.
+        assert_eq!(drain(&mut session), []);
+        wait(&mut session, REMARK + 3);
+        assert_eq!(session.state().members["z"].remark, None);
+    }
+
+    #[test]
+    fn poses_are_sent_once_per_change() {
+        let mut session = session(None);
+        drain(&mut session);
+        session.set_pose(Pose::at([1.0; 3]));
+        session.set_pose(Pose::at([2.0; 3]));
+        wait(&mut session, 5);
+        assert_eq!(sent(&mut session).len(), 1);
+    }
+
+    #[test]
+    fn quick_messages_from_one_person_share_a_heading() {
+        let said = |name: &str, minutes: i64| Entry::Message {
+            name: name.into(),
+            text: String::new(),
+            timestamp_ms: minutes * 60_000,
+        };
+        let first = said("ann", 0);
+        assert!(said("ann", 4).continues(&first));
+        assert!(!said("ann", 6).continues(&first));
+        assert!(!said("bob", 1).continues(&first));
+        assert!(!first.continues(&Entry::Notice("hi".into())));
+    }
+
+    #[test]
+    fn text_cannot_carry_terminal_escapes() {
+        let mut session = session(None);
+        enters(&mut session, "z");
+        drain(&mut session);
+        let event = pb::TextEvent {
+            scope: "lobby".into(),
+            participant_id: "z".into(),
+            text: "a\x1b[2J\nb".into(),
+            ..Default::default()
+        };
+        receive(&mut session, Body::TextEvent(event));
+        let expected = Chat {
+            channel: "lobby".into(),
+            entry: Entry::Message {
+                name: "bbbbbbbb".into(),
+                text: "a [2J\nb".into(),
+                timestamp_ms: 0,
+            },
+        };
+        assert_eq!(drain(&mut session), [Output::Chat(expected)]);
+    }
+}

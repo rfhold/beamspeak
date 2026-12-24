@@ -1,0 +1,165 @@
+//! BeamSpeak server: login, channels, text, positions and voice.
+//!
+//! Voice normally goes through the relay, so participants never learn each
+//! other's IP address. Without a relay, the server only introduces them to
+//! each other and they connect directly.
+//!
+//! Connections are plain `ws://`. Put a TLS proxy in front for anything
+//! beyond localhost or a trusted network.
+
+mod connection;
+pub mod gateway;
+mod hub;
+mod trust;
+
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::sync::atomic::AtomicU32;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use beamspeak_protocol::IceServer;
+use beamspeak_relay::Relay;
+use tokio::net::TcpListener;
+use tokio::task::JoinSet;
+
+use gateway::Gateway;
+use hub::Hub;
+pub use trust::Trust;
+
+#[derive(Clone, Default)]
+pub struct Config {
+    pub trust: Trust,
+    /// Where clients connect to, as [`beamspeak_protocol::address`] writes
+    /// it. Without any, clients must use this machine's IP addresses.
+    pub addresses: Vec<String>,
+    /// Without it, voice goes directly between participants. Clients turn
+    /// that down unless their users allow it.
+    pub relay: Option<beamspeak_relay::Config>,
+    /// STUN and TURN servers handed to clients, for direct voice.
+    pub ice_servers: Vec<IceServer>,
+    /// Lets clients reach other servers without showing them their address.
+    pub gateway: Option<gateway::Config>,
+    /// Servers, as in `addresses`, through which users may log in here.
+    /// `None` for any, or for none if `trust` is limited, since whoever runs
+    /// such a server can act as those users.
+    pub trusted_gateways: Option<Vec<String>>,
+    /// Things that everyone in a scope shares.
+    pub objects: Vec<Object>,
+    /// Users who may change every object.
+    pub owners: HashSet<[u8; 32]>,
+    /// Told the name and new value of every object that changes.
+    pub on_change: Option<OnChange>,
+}
+
+pub type OnChange = Arc<dyn Fn(&str, &[u8]) + Send + Sync>;
+
+/// Something shared, such as a map or the state of a lift. The server does
+/// not look inside.
+#[derive(Debug, Clone)]
+pub struct Object {
+    pub scope: String,
+    pub name: String,
+    pub value: Vec<u8>,
+    /// Whether only the owners may change it.
+    pub owners_only: bool,
+}
+
+impl Config {
+    fn accepts_gateway(&self, address: &str) -> bool {
+        let open = matches!(self.trust, Trust::Anyone);
+        match &self.trusted_gateways {
+            _ if address.is_empty() => true,
+            Some(trusted) => trusted.iter().any(|it| it == address),
+            None => open,
+        }
+    }
+
+    /// How far utterances carry between people with a position.
+    fn range(&self) -> f32 {
+        self.relay
+            .as_ref()
+            .map_or(f32::INFINITY, |relay| relay.rules.range)
+    }
+}
+
+pub struct Server {
+    listener: TcpListener,
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    config: Config,
+    hub: Mutex<Hub>,
+    relay: Option<Relay>,
+    gateway: Option<Gateway>,
+    /// How many people the relay lets one hear at once.
+    voices: u32,
+    last_voice_id: AtomicU32,
+}
+
+impl Server {
+    pub async fn bind(addr: SocketAddr, config: Config) -> Result<Self> {
+        let voices = config.relay.as_ref().map_or(0, |relay| relay.rules.slots);
+        let mut hub = Hub::default();
+        for object in &config.objects {
+            let shared = hub::Object {
+                value: object.value.clone(),
+                changed: Instant::now(),
+                owners_only: object.owners_only,
+            };
+            hub.add_object(object.scope.clone(), object.name.clone(), shared);
+        }
+        let gateway = match config.gateway.clone() {
+            Some(config) => Some(Gateway::start(config).await?),
+            None => None,
+        };
+        let shared = Shared {
+            gateway,
+            relay: config.relay.clone().map(Relay::start).transpose()?,
+            voices: voices as u32,
+            last_voice_id: AtomicU32::new(0),
+            config,
+            hub: Mutex::new(hub),
+        };
+        Ok(Self {
+            listener: TcpListener::bind(addr).await?,
+            shared: Arc::new(shared),
+        })
+    }
+
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    /// Where voice goes, over UDP. Empty without a relay.
+    pub fn voice_addrs(&self) -> &[SocketAddr] {
+        self.shared.relay.as_ref().map_or(&[], Relay::addresses)
+    }
+
+    /// Where voice for other servers goes, over UDP, if this is a gateway.
+    pub fn gateway_addr(&self) -> Option<SocketAddr> {
+        self.shared.gateway.as_ref().map(Gateway::address)
+    }
+
+    /// Serves until dropped, which disconnects everyone.
+    pub async fn run(self) {
+        let mut connections = JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = self.listener.accept() => match accepted {
+                    Ok((tcp, _)) => {
+                        connections.spawn(connection::serve(tcp, Arc::clone(&self.shared)));
+                    }
+                    Err(err) => {
+                        // Usually too many open files, which passes.
+                        eprintln!("cannot accept connections: {err}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                },
+                Some(_) = connections.join_next() => {}
+            }
+        }
+    }
+}

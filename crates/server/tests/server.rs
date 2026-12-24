@@ -1,0 +1,720 @@
+//! Tests over real WebSocket connections.
+
+use std::collections::HashSet;
+use std::time::{Duration, SystemTime};
+
+use beamspeak_core::Identity;
+use beamspeak_pass::Issuer;
+use beamspeak_protocol as pb;
+use beamspeak_protocol::{Body, Envelope, Message, Signal};
+use beamspeak_server::{Config, Server, Trust};
+use futures_util::{SinkExt, StreamExt};
+use tokio::net::TcpStream;
+use tokio::time::{sleep, timeout};
+use tokio_tungstenite::tungstenite::Message as Frame;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn start(config: Config) -> String {
+    let addr = "127.0.0.1:0".parse().unwrap();
+    let server = Server::bind(addr, config).await.unwrap();
+    let url = format!("ws://{}", server.local_addr().unwrap());
+    tokio::spawn(server.run());
+    url
+}
+
+/// A client that can also misbehave.
+struct Client {
+    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    id: String,
+}
+
+impl Client {
+    async fn connect(url: &str) -> Self {
+        let (socket, _) = connect_async(url).await.unwrap();
+        let id = String::new();
+        Self { socket, id }
+    }
+
+    async fn login(url: &str, identity: &Identity) -> Self {
+        let mut client = Self::connect(url).await;
+        let hello = client.hello(identity).await;
+        client.send(proof(url, identity, &hello)).await;
+        match client.next().await {
+            Some(Body::SessionReady(ready)) => client.id = ready.participant_id,
+            other => panic!("not logged in: {other:?}"),
+        }
+        client
+    }
+
+    async fn join(url: &str, scope: &str) -> Self {
+        let mut client = Self::login(url, &Identity::generate().unwrap()).await;
+        client.request(subscribe(scope)).await.unwrap();
+        client
+    }
+
+    async fn hello(&mut self, identity: &Identity) -> pb::ServerHello {
+        let hello = pb::ClientHello {
+            supported_versions: vec![pb::VERSION],
+            capabilities: vec![],
+            public_key: identity.public_key().to_vec().into(),
+        };
+        self.send(Body::ClientHello(hello)).await;
+        match self.next().await {
+            Some(Body::ServerHello(hello)) => hello,
+            other => panic!("expected a challenge, got {other:?}"),
+        }
+    }
+
+    async fn send(&mut self, body: Body) {
+        let bytes = Envelope::new(1, body).encode_to_vec();
+        self.socket.send(Frame::Binary(bytes.into())).await.unwrap();
+    }
+
+    /// Sends a request and returns the error code if it is turned down.
+    async fn request(&mut self, body: Body) -> Result<(), String> {
+        self.send(body).await;
+        self.until(|body| match body {
+            Body::Ack(_) => Some(Ok(())),
+            Body::Error(error) => Some(Err(error.code)),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn next(&mut self) -> Option<Body> {
+        loop {
+            let frame = timeout(TIMEOUT, self.socket.next()).await;
+            match frame.expect("timed out")? {
+                Ok(Frame::Binary(bytes)) => return Envelope::decode(bytes).unwrap().body,
+                Ok(Frame::Close(_)) | Err(_) => return None,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    /// Skips messages until `pick` accepts one.
+    async fn until<T>(&mut self, mut pick: impl FnMut(Body) -> Option<T>) -> T {
+        loop {
+            let body = self.next().await.expect("disconnected");
+            if let Some(picked) = pick(body) {
+                return picked;
+            }
+        }
+    }
+
+    async fn presence(&mut self) -> pb::PresenceEvent {
+        self.until(|body| match body {
+            Body::PresenceEvent(event) => Some(event),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn text(&mut self) -> pb::TextEvent {
+        self.until(|body| match body {
+            Body::TextEvent(event) => Some(event),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn voice(&mut self) -> pb::VoiceEvent {
+        self.until(|body| match body {
+            Body::VoiceEvent(event) => Some(event),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn error(&mut self) -> String {
+        self.until(|body| match body {
+            Body::Error(error) => Some(error.code),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn assert_thrown_out(&mut self, code: &str) {
+        assert_eq!(self.error().await, code);
+        assert_eq!(self.next().await, None);
+    }
+}
+
+fn proof(url: &str, identity: &Identity, hello: &pb::ServerHello) -> Body {
+    proof_with_pass(url, identity, hello, b"")
+}
+
+fn proof_with_pass(url: &str, identity: &Identity, hello: &pb::ServerHello, pass: &[u8]) -> Body {
+    proof_through("", url, identity, hello, pass)
+}
+
+fn proof_through(
+    gateway: &str,
+    url: &str,
+    identity: &Identity,
+    hello: &pb::ServerHello,
+    pass: &[u8],
+) -> Body {
+    let address = pb::address(url).unwrap();
+    Body::AuthProof(pb::AuthProof {
+        signature: identity
+            .sign(&address, gateway, &hello.challenge)
+            .to_vec()
+            .into(),
+        address,
+        gateway: gateway.into(),
+        pass: pass.to_vec().into(),
+    })
+}
+
+fn subscribe(scope: &str) -> Body {
+    let (scope, kinds) = (scope.into(), vec![]);
+    Body::Subscribe(pb::Subscribe { scope, kinds })
+}
+
+fn text(scope: &str, text: &str) -> Body {
+    let (scope, text) = (scope.into(), text.into());
+    Body::TextPublish(pb::TextPublish { scope, text })
+}
+
+fn publish_voice(scope: &str, stream_id: &str) -> Body {
+    let (scope, stream_id) = (scope.into(), stream_id.into());
+    Body::VoicePublish(pb::VoicePublish {
+        scope,
+        stream_id,
+        volume: None,
+    })
+}
+
+fn offer(to: &str) -> Body {
+    Body::RtcSignal(pb::RtcSignal {
+        signal: Some(Signal::OfferSdp("sdp".into())),
+        to_participant_id: to.into(),
+        from_participant_id: "someone else".into(),
+    })
+}
+
+fn pose(x: f32, sequence: u64) -> Body {
+    let (y, z) = (0.0, 0.0);
+    Body::SpatialUpdate(pb::SpatialUpdate {
+        scope: "world".into(),
+        position: Some(pb::Vector3 { x, y, z }),
+        orientation: Some(pb::Quaternion {
+            x: 0.0,
+            y,
+            z,
+            w: 1.0,
+        }),
+        sequence,
+    })
+}
+
+#[tokio::test]
+async fn text_stays_within_its_scope() {
+    let url = start(Config::default()).await;
+    let mut alice = Client::join(&url, "lobby").await;
+    let mut bob = Client::join(&url, "lobby").await;
+    let mut carol = Client::join(&url, "other").await;
+
+    alice.send(text("lobby", "hello")).await;
+    let received = bob.text().await;
+    assert_eq!(received.text, "hello");
+    assert_eq!(received.participant_id, alice.id);
+    assert_eq!(alice.text().await, received);
+
+    // The first text Carol sees is her own, so "hello" never reached her.
+    let refused = carol.request(text("lobby", "intrusion")).await;
+    assert_eq!(refused, Err("not_in_scope".into()));
+    carol.send(text("other", "mine")).await;
+    assert_eq!(carol.text().await.text, "mine");
+}
+
+#[tokio::test]
+async fn members_learn_who_is_there_and_who_leaves() {
+    let url = start(Config::default()).await;
+    let identity = Identity::generate().unwrap();
+    let mut alice = Client::login(&url, &identity).await;
+    alice.request(subscribe("lobby")).await.unwrap();
+    let mut bob = Client::login(&url, &Identity::generate().unwrap()).await;
+    bob.send(subscribe("lobby")).await;
+
+    let seen = bob.presence().await;
+    assert_eq!((&seen.participant_id, seen.present), (&alice.id, true));
+    assert_eq!(seen.public_key.as_ref(), identity.public_key());
+
+    let joined = alice.presence().await;
+    assert_eq!((&joined.participant_id, joined.present), (&bob.id, true));
+    let bob_id = bob.id.clone();
+    drop(bob);
+    let left = alice.presence().await;
+    assert_eq!((left.participant_id, left.present), (bob_id, false));
+}
+
+#[tokio::test]
+async fn voice_is_announced_to_newcomers_and_ends_with_the_connection() {
+    let url = start(Config::default()).await;
+    let mut alice = Client::join(&url, "lobby").await;
+    alice.request(publish_voice("lobby", "a1")).await.unwrap();
+
+    let mut bob = Client::login(&url, &Identity::generate().unwrap()).await;
+    bob.send(subscribe("lobby")).await;
+    let started = bob.voice().await;
+    assert_eq!((&started.participant_id, started.active), (&alice.id, true));
+
+    drop(alice);
+    let stopped = bob.voice().await;
+    assert_eq!((stopped.stream_id.as_str(), stopped.active), ("a1", false));
+}
+
+#[tokio::test]
+async fn signals_need_a_shared_scope_and_name_their_real_sender() {
+    let url = start(Config::default()).await;
+    let mut alice = Client::join(&url, "lobby").await;
+    let mut bob = Client::join(&url, "lobby").await;
+    let carol = Client::join(&url, "other").await;
+
+    alice.request(offer(&bob.id)).await.unwrap();
+    let signal = bob.until(|body| match body {
+        Body::RtcSignal(signal) => Some(signal),
+        _ => None,
+    });
+    assert_eq!(signal.await.from_participant_id, alice.id);
+    for stranger in [&carol.id, "nobody"] {
+        let refused = alice.request(offer(stranger)).await;
+        assert_eq!(refused, Err("not_in_scope".into()));
+    }
+}
+
+#[tokio::test]
+async fn stale_and_invalid_poses_are_dropped() {
+    let url = start(Config::default()).await;
+    let mut alice = Client::join(&url, "world").await;
+    let mut bob = Client::join(&url, "world").await;
+    for (x, sequence) in [(1.0, 5), (2.0, 4), (f32::NAN, 6), (3.0, 7)] {
+        alice.send(pose(x, sequence)).await;
+    }
+    for expected in [1.0, 3.0] {
+        let position = bob.until(|body| match body {
+            Body::SpatialEvent(event) => event.position,
+            _ => None,
+        });
+        assert_eq!(position.await.x, expected);
+    }
+    assert_eq!(alice.error().await, "invalid_pose");
+}
+
+#[tokio::test]
+async fn an_allowlist_keeps_strangers_out() {
+    let friend = Identity::generate().unwrap();
+    let url = start(Config {
+        trust: Trust::Only {
+            keys: HashSet::from([friend.public_key()]),
+            issuers: vec![],
+        },
+        ..Default::default()
+    })
+    .await;
+    Client::login(&url, &friend).await;
+
+    let stranger = Identity::generate().unwrap();
+    let mut client = Client::connect(&url).await;
+    let hello = client.hello(&stranger).await;
+    client.send(proof(&url, &stranger, &hello)).await;
+    client.assert_thrown_out("untrusted_key").await;
+}
+
+#[tokio::test]
+async fn replayed_and_forged_logins_fail() {
+    let url = start(Config::default()).await;
+    let victim = Identity::generate().unwrap();
+    let mut first = Client::connect(&url).await;
+    let captured = proof(&url, &victim, &first.hello(&victim).await);
+    first.send(captured.clone()).await;
+    assert!(matches!(first.next().await, Some(Body::SessionReady(_))));
+
+    let mut replay = Client::connect(&url).await;
+    replay.hello(&victim).await;
+    replay.send(captured).await;
+    replay.assert_thrown_out("invalid_signature").await;
+
+    let mut forgery = Client::connect(&url).await;
+    let hello = forgery.hello(&victim).await;
+    let attacker = Identity::generate().unwrap();
+    forgery.send(proof(&url, &attacker, &hello)).await;
+    forgery.assert_thrown_out("invalid_signature").await;
+}
+
+/// The user connects to a malicious server, which passes on the challenge of
+/// another one to log in there as them.
+#[tokio::test]
+async fn a_login_meant_for_another_server_fails() {
+    let url = start(Config::default()).await;
+    let public = start(Config {
+        addresses: vec!["voice.example:443".into()],
+        ..Default::default()
+    })
+    .await;
+    let victim = Identity::generate().unwrap();
+    for (server, dialed) in [
+        (&url, "ws://evil.example:8080"),
+        (&public, "wss://evil.example"),
+        // Its own address no longer counts, as others may forward to it.
+        (&public, &public),
+    ] {
+        let mut relayed = Client::connect(server).await;
+        let hello = relayed.hello(&victim).await;
+        relayed.send(proof(dialed, &victim, &hello)).await;
+        relayed.assert_thrown_out("wrong_address").await;
+    }
+
+    let localhost = url.replace("127.0.0.1", "localhost");
+    for (server, dialed) in [(&url, &localhost[..]), (&public, "wss://Voice.example/")] {
+        let mut client = Client::connect(server).await;
+        let hello = client.hello(&victim).await;
+        client.send(proof(dialed, &victim, &hello)).await;
+        assert!(matches!(client.next().await, Some(Body::SessionReady(_))));
+    }
+}
+
+#[tokio::test]
+async fn passes_admit_until_they_expire() {
+    let issuer = Issuer::from_seed([5; 32]);
+    let url = start(Config {
+        trust: Trust::Only {
+            keys: HashSet::new(),
+            issuers: vec![issuer.public_key()],
+        },
+        ..Default::default()
+    })
+    .await;
+    let user = Identity::generate().unwrap();
+    let pass = |url: &str, ms| {
+        let expires = SystemTime::now() + Duration::from_millis(ms);
+        issuer.issue(user.public_key(), &[url], expires)
+    };
+    let enter = async |identity: &Identity, pass: &[u8]| {
+        let mut client = Client::connect(&url).await;
+        let hello = client.hello(identity).await;
+        client
+            .send(proof_with_pass(&url, identity, &hello, pass))
+            .await;
+        client
+    };
+
+    let thief = Identity::generate().unwrap();
+    for (identity, pass, code) in [
+        (&user, vec![], "pass_required"),
+        (&user, pass("ws://other.example", 60_000), "invalid_pass"),
+        (&user, pass(&url, 0), "pass_expired"),
+        (&thief, pass(&url, 60_000), "invalid_pass"),
+    ] {
+        enter(identity, &pass).await.assert_thrown_out(code).await;
+    }
+
+    let mut client = enter(&user, &pass(&url, 600)).await;
+    assert!(matches!(client.next().await, Some(Body::SessionReady(_))));
+    client.request(subscribe("lobby")).await.unwrap();
+    let renew = |pass: Vec<u8>| Body::PassRenewal(pb::PassRenewal { pass: pass.into() });
+    client.request(renew(pass(&url, 1500))).await.unwrap();
+    // A bad one changes nothing.
+    let refused = client.request(renew(b"junk".to_vec())).await;
+    assert_eq!(refused, Err("invalid_pass".into()));
+    sleep(Duration::from_millis(900)).await;
+    client.request(text("lobby", "still here")).await.unwrap();
+    client.assert_thrown_out("pass_expired").await;
+}
+
+#[tokio::test]
+async fn nothing_works_before_login() {
+    let url = start(Config::default()).await;
+    let mut hasty = Client::connect(&url).await;
+    hasty.send(subscribe("lobby")).await;
+    hasty.assert_thrown_out("unauthenticated").await;
+
+    let mut outdated = Client::connect(&url).await;
+    let hello = pb::ClientHello {
+        supported_versions: vec![99],
+        ..Default::default()
+    };
+    outdated.send(Body::ClientHello(hello)).await;
+    outdated.assert_thrown_out("unsupported_version").await;
+
+    let mut confused = Client::connect(&url).await;
+    let garbage = Frame::Binary(vec![0xff; 9].into());
+    confused.socket.send(garbage).await.unwrap();
+    confused.assert_thrown_out("malformed").await;
+}
+
+#[tokio::test]
+async fn floods_are_limited() {
+    let url = start(Config::default()).await;
+    let mut alice = Client::join(&url, "lobby").await;
+    for _ in 0..400 {
+        alice.send(text("lobby", "spam")).await;
+    }
+    assert_eq!(alice.error().await, "rate_limited");
+}
+
+#[tokio::test]
+async fn a_client_that_stops_reading_is_disconnected() {
+    let url = start(Config::default()).await;
+    let mut watcher = Client::join(&url, "lobby").await;
+    let stuck = Client::join(&url, "lobby").await;
+
+    for _ in 0..30 {
+        let url = url.clone();
+        tokio::spawn(async move {
+            let mut client = Client::join(&url, "lobby").await;
+            for _ in 0..290 {
+                client.send(text("lobby", &"x".repeat(4000))).await;
+                // Stay on top of our own messages.
+                while timeout(Duration::ZERO, client.socket.next()).await.is_ok() {}
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+    }
+    let gone = watcher.until(|body| match body {
+        Body::PresenceEvent(event) if event.participant_id == stuck.id => {
+            (!event.present).then_some(())
+        }
+        _ => None,
+    });
+    let gone = timeout(Duration::from_secs(20), gone).await;
+    gone.expect("never disconnected");
+}
+
+/// Without this, anyone could have the server show them others' addresses.
+#[tokio::test]
+async fn a_relaying_server_never_connects_participants() {
+    let url = start(Config {
+        relay: Some(relay()),
+        ..Default::default()
+    })
+    .await;
+    let mut alice = Client::join(&url, "lobby").await;
+    let mut bob = Client::join(&url, "lobby").await;
+    for client in [&mut alice, &mut bob] {
+        client.request(publish_voice("lobby", "a")).await.unwrap();
+    }
+    assert_eq!(alice.request(offer(&bob.id)).await, Err("relayed".into()));
+    // Not even in the name of the relay, or with something it cannot use.
+    let refused = alice.request(offer("")).await;
+    assert_eq!(refused, Err("invalid_signal".into()));
+
+    bob.send(text("lobby", "done")).await;
+    loop {
+        match bob.next().await.expect("disconnected") {
+            Body::RtcSignal(signal) => panic!("{signal:?}"),
+            Body::TextEvent(_) => break,
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn voice_moves_to_the_scope_published_last() {
+    let url = start(Config::default()).await;
+    let mut alice = Client::join(&url, "lobby").await;
+    let mut bob = Client::join(&url, "lobby").await;
+    alice.request(subscribe("music")).await.unwrap();
+    alice.request(publish_voice("lobby", "a")).await.unwrap();
+    assert!(bob.voice().await.active);
+    alice.request(publish_voice("music", "a")).await.unwrap();
+    assert!(!bob.voice().await.active);
+}
+
+#[tokio::test]
+async fn logins_through_other_servers_need_trust_unless_anyone_may_join() {
+    let user = Identity::generate().unwrap();
+    let only = || Trust::Only {
+        keys: HashSet::from([user.public_key()]),
+        issuers: vec![],
+    };
+    let trusted = Some(vec!["friend.example:443".into()]);
+    for (trust, trusted_gateways, gateway, accepted) in [
+        (Trust::Anyone, None, "any.example:1", true),
+        (only(), None, "", true),
+        (only(), None, "any.example:1", false),
+        (only(), trusted.clone(), "friend.example:443", true),
+        (Trust::Anyone, trusted, "any.example:1", false),
+    ] {
+        let url = start(Config {
+            trust,
+            trusted_gateways,
+            ..Default::default()
+        })
+        .await;
+        let mut client = Client::connect(&url).await;
+        let hello = client.hello(&user).await;
+        client
+            .send(proof_through(gateway, &url, &user, &hello, b""))
+            .await;
+        if accepted {
+            assert!(matches!(client.next().await, Some(Body::SessionReady(_))));
+        } else {
+            client.assert_thrown_out("untrusted_gateway").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn gateways_lead_only_to_their_neighbors() {
+    let neighbor = start(Config::default()).await;
+    let gateway = beamspeak_server::gateway::Config {
+        neighbors: vec![neighbor.clone(), "ws://127.0.0.1:1".into()],
+        address: "127.0.0.1".parse().unwrap(),
+        port: 0,
+    };
+    let url = start(Config {
+        gateway: Some(gateway),
+        ..Default::default()
+    })
+    .await;
+    let mut alice = Client::join(&url, "lobby").await;
+    let mut open = async |tunnel, url: &str| {
+        let url = url.into();
+        let request = Body::GatewayOpen(pb::GatewayOpen { tunnel, url });
+        alice.send(request).await;
+        let hello = pb::ClientHello {
+            supported_versions: vec![pb::VERSION],
+            public_key: Identity::generate().unwrap().public_key().to_vec().into(),
+            ..Default::default()
+        };
+        let envelope = Envelope::new(1, Body::ClientHello(hello)).encode_to_vec();
+        let envelope = envelope.into();
+        let data = Body::GatewayData(pb::GatewayData { tunnel, envelope });
+        alice.send(data).await;
+        alice
+            .until(|body| match body {
+                Body::GatewayData(data) => Some(Ok(data)),
+                Body::GatewayClose(close) => Some(Err(close)),
+                _ => None,
+            })
+            .await
+    };
+    let answer = open(1, &neighbor).await.unwrap();
+    let answer = Envelope::decode(answer.envelope).unwrap().body;
+    assert!(matches!(answer, Some(Body::ServerHello(_))), "{answer:?}");
+    let refused = open(2, "ws://127.0.0.1:22").await.unwrap_err();
+    assert_eq!(refused.tunnel, 2);
+    assert!(refused.reason.contains("does not connect"));
+    let failed = open(3, "ws://127.0.0.1:1").await.unwrap_err();
+    assert_eq!(failed.tunnel, 3);
+}
+
+#[tokio::test]
+async fn shared_objects_reach_everyone_and_respect_owners() {
+    let owner = Identity::generate().unwrap();
+    let object = |name: &str, owners_only| beamspeak_server::Object {
+        scope: "world".into(),
+        name: name.into(),
+        value: b"first".to_vec(),
+        owners_only,
+    };
+    let url = start(Config {
+        objects: vec![object("lift", false), object("map", true)],
+        owners: HashSet::from([owner.public_key()]),
+        ..Default::default()
+    })
+    .await;
+    let publish = |name: &str, value: &str| {
+        Body::ObjectPublish(pb::ObjectPublish {
+            scope: "world".into(),
+            name: name.into(),
+            value: value.as_bytes().to_vec().into(),
+        })
+    };
+    let next = async |client: &mut Client| {
+        client
+            .until(|body| match body {
+                Body::ObjectEvent(event) => Some(event),
+                _ => None,
+            })
+            .await
+    };
+    let mut bob = Client::login(&url, &Identity::generate().unwrap()).await;
+    assert_eq!(
+        bob.request(publish("lift", "early")).await,
+        Err("not_in_scope".into())
+    );
+    bob.send(subscribe("world")).await;
+    let (lift, map) = (next(&mut bob).await, next(&mut bob).await);
+    assert_eq!((lift.name.as_str(), lift.writable), ("lift", true));
+    assert_eq!((map.name.as_str(), map.writable), ("map", false));
+    bob.until(|body| matches!(body, Body::Ack(_)).then_some(()))
+        .await;
+    for (name, code) in [("map", "not_allowed"), ("other", "unknown_object")] {
+        let refused = bob.request(publish(name, "mine")).await;
+        assert_eq!(refused, Err(code.into()));
+    }
+
+    sleep(Duration::from_millis(60)).await;
+    bob.send(publish("lift", "second")).await;
+    let changed = next(&mut bob).await;
+    assert_eq!(changed.value, b"second".as_slice());
+    assert!(changed.age_ms < 50 && lift.age_ms < 50_000);
+
+    let mut boss = Client::login(&url, &owner).await;
+    boss.send(subscribe("world")).await;
+    assert_eq!(next(&mut boss).await.value, b"second".as_slice());
+    assert!(next(&mut boss).await.writable);
+    boss.send(publish("map", "better")).await;
+    let changed = next(&mut bob).await;
+    assert_eq!(changed.value, b"better".as_slice());
+    assert!(!changed.writable);
+}
+
+#[tokio::test]
+async fn utterances_reach_whoever_would_hear_them() {
+    let url = start(Config {
+        relay: Some(relay()),
+        ..Default::default()
+    })
+    .await;
+    let mut speaker = Client::join(&url, "world").await;
+    let mut near = Client::join(&url, "world").await;
+    let mut far = Client::join(&url, "world").await;
+    let mut nowhere = Client::join(&url, "world").await;
+    for (client, x) in [(&mut speaker, 0.0), (&mut near, 5.0), (&mut far, 50.0)] {
+        client.send(pose(x, 1)).await;
+        // Its pose has been dealt with once this is answered.
+        client.request(subscribe("world")).await.unwrap();
+    }
+    let utterance = Body::UtterancePublish(pb::UtterancePublish {
+        scope: "world".into(),
+        utterance_id: 9,
+        text: "psst".into(),
+        spoken: true,
+    });
+    speaker.request(utterance).await.unwrap();
+    speaker.send(text("world", "end")).await;
+    for (client, heard) in [(&mut near, true), (&mut far, false), (&mut nowhere, false)] {
+        let mut uttered = None;
+        loop {
+            match client.next().await.unwrap() {
+                Body::UtteranceEvent(event) => uttered = Some(event),
+                Body::TextEvent(_) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(uttered.is_some(), heard);
+        if let Some(event) = uttered {
+            assert_eq!(event.participant_id, speaker.id);
+            assert_eq!((event.text.as_str(), event.spoken), ("psst", true));
+        }
+    }
+}
+
+fn relay() -> beamspeak_relay::Config {
+    beamspeak_relay::Config {
+        address: "127.0.0.1".parse().unwrap(),
+        port: 0,
+        workers: 1,
+        rules: beamspeak_relay::Rules {
+            range: 20.0,
+            slots: 3,
+        },
+    }
+}

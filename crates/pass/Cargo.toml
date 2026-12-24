@@ -1,0 +1,9 @@
+[package]
+name = "beamspeak-pass"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+beamspeak-protocol.workspace = true
+ed25519-dalek.workspace = true

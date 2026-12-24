@@ -1,0 +1,915 @@
+//! A client's connections to several servers at once.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::time::Duration;
+
+use beamspeak_protocol as pb;
+use beamspeak_protocol::{Body, Envelope, Message};
+use beamspeak_voice::proximity::{Gains, Hearing, Pose};
+
+use crate::identity::Identity;
+use crate::session::{Call, Output, Session, TICK};
+use crate::state::{Member, State, Status};
+
+/// A channel on some server.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Destination {
+    pub url: String,
+    pub channel: String,
+}
+
+/// Someone met on a visit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Guest {
+    pub destination: Destination,
+    /// Their participant id there.
+    pub id: String,
+    pub member: Member,
+    /// Whether this is where to show and hear them. People can be met in
+    /// several places at once, and this is where they are loudest.
+    pub nearest: bool,
+}
+
+/// Everything the user is connected to.
+///
+/// There is one main channel. It is on the server that the socket leads to,
+/// or on another one behind that server's gateway. Beyond that the user can
+/// visit channels on other servers, always through the gateway, so that only
+/// one server ever sees their IP address.
+pub struct Client {
+    identity: Identity,
+    hearing: Option<Hearing>,
+    pose: Option<Pose>,
+    /// With the server that the socket leads to.
+    host: Session,
+    host_url: String,
+    /// The main channel, unless that is on the host.
+    behind: Option<Visit>,
+    visits: Vec<Visit>,
+    outputs: VecDeque<Output>,
+    ticks: u64,
+    last_tunnel: u32,
+    /// Counts what the user has said. Also the id of the latest.
+    utterances: u64,
+    /// The utterance that is being transcribed.
+    captioned: Option<u64>,
+}
+
+/// A session with a server behind the gateway.
+struct Visit {
+    destination: Destination,
+    session: Session,
+    /// Which of the gateway's tunnels it uses. 0 if none.
+    tunnel: u32,
+    /// The tick at which to connect again.
+    due: Option<u64>,
+    volume: f32,
+    /// Where people there stand, as far as this user is concerned.
+    places: HashMap<String, [f32; 3]>,
+}
+
+impl Client {
+    /// `behind` is the main channel's server if the socket leads to a gateway
+    /// on the way there.
+    pub fn new(identity: Identity, hearing: Option<Hearing>, behind: Option<String>) -> Self {
+        let behind = behind.map(|url| {
+            let channel = String::new();
+            let destination = Destination { url, channel };
+            Visit::new(destination, Session::new(identity.clone(), hearing))
+        });
+        Self {
+            host: Session::new(identity.clone(), hearing),
+            identity,
+            hearing,
+            pose: None,
+            host_url: String::new(),
+            behind,
+            visits: Vec::new(),
+            outputs: VecDeque::new(),
+            ticks: 0,
+            last_tunnel: 0,
+            utterances: 0,
+            captioned: None,
+        }
+    }
+
+    /// The next thing to do. Drain this after every other call.
+    pub fn poll(&mut self) -> Option<Output> {
+        self.outputs.pop_front()
+    }
+
+    /// The main channel.
+    pub fn state(&self) -> &State {
+        self.main().state()
+    }
+
+    /// Everyone met on visits. People in the main channel are left out, and so
+    /// is the user.
+    pub fn guests(&self) -> Vec<Guest> {
+        let guests = self.met().into_iter();
+        guests
+            .filter(|met| !met.known)
+            .map(|met| Guest {
+                destination: met.visit.destination.clone(),
+                id: met.id.clone(),
+                member: met.member.clone(),
+                nearest: met.chosen,
+            })
+            .collect()
+    }
+
+    /// What helps a link connect.
+    pub fn ice_servers(&self, call: &Call) -> &[pb::IceServer] {
+        match call {
+            // Always within reach.
+            Call::Relay { .. } => &[],
+            Call::Offer | Call::Answer(_) => self.host.ice_servers(),
+        }
+    }
+
+    /// Links to send the user's voice over.
+    pub fn listeners(&self) -> Vec<u64> {
+        let main = self.main().listeners().into_iter();
+        let main = main.map(|link| number(self.main_tunnel(), link));
+        let audible = self.visits.iter().filter(|visit| visit.volume > 0.0);
+        let visits = audible.flat_map(|visit| {
+            let links = visit.session.listeners().into_iter();
+            links.map(|link| number(visit.tunnel, link))
+        });
+        main.chain(visits).collect()
+    }
+
+    /// How loud everyone's voice should play, by their number: see
+    /// [`voice_number`].
+    pub fn gains(&self) -> Vec<(u64, Gains)> {
+        let tunnel = self.main_tunnel();
+        let main = self.main().gains();
+        let main = main.map(|(source, gains)| (number(tunnel, source), gains));
+        let met = self.met().into_iter().filter_map(|met| {
+            let source = met.visit.session.source(met.member)?;
+            let gains = if met.chosen { met.gains } else { Gains::SILENT };
+            Some((number(met.visit.tunnel, source), gains))
+        });
+        main.chain(met).collect()
+    }
+
+    /// Everyone on every visit.
+    fn met(&self) -> Vec<Met<'_>> {
+        let main = self.main().state().members.values();
+        let mut here: HashSet<_> = main.map(|member| member.key).collect();
+        here.insert(self.identity.public_key());
+        let mut met: Vec<Met> = Vec::new();
+        let mut loudest: HashMap<[u8; 32], usize> = HashMap::new();
+        for visit in &self.visits {
+            for (id, member) in &visit.session.state().members {
+                let gains = self.gains_at(visit.places.get(id)) * member.volume.unwrap_or(1.0);
+                let known = here.contains(&member.key);
+                let mut chosen = !known;
+                if chosen && let Some(&rival) = loudest.get(&member.key) {
+                    let rival: &mut Met = &mut met[rival];
+                    chosen = gains.left + gains.right > rival.gains.left + rival.gains.right;
+                    rival.chosen = !chosen;
+                }
+                if chosen {
+                    loudest.insert(member.key, met.len());
+                }
+                met.push(Met {
+                    known,
+                    visit,
+                    id,
+                    member,
+                    gains,
+                    chosen,
+                });
+            }
+        }
+        met
+    }
+
+    fn gains_at(&self, place: Option<&[f32; 3]>) -> Gains {
+        match (&self.hearing, &self.pose, place) {
+            (None, ..) => Gains::FULL,
+            (Some(hearing), Some(own), Some(place)) => hearing.gains(own, *place),
+            _ => Gains::SILENT,
+        }
+    }
+
+    fn main(&self) -> &Session {
+        self.behind.as_ref().map_or(&self.host, |it| &it.session)
+    }
+
+    fn main_mut(&mut self) -> &mut Session {
+        match &mut self.behind {
+            Some(visit) => &mut visit.session,
+            None => &mut self.host,
+        }
+    }
+
+    fn main_tunnel(&self) -> u32 {
+        self.behind.as_ref().map_or(0, |visit| visit.tunnel)
+    }
+}
+
+/// Someone on a visit, as this user hears them.
+struct Met<'a> {
+    visit: &'a Visit,
+    id: &'a String,
+    member: &'a Member,
+    gains: Gains,
+    /// Whether they are the user or in the main channel.
+    known: bool,
+    /// Whether this is where to hear and see them.
+    chosen: bool,
+}
+
+/// What the user wants. Kept across reconnects.
+impl Client {
+    /// See [`Session::allow_direct_voice`]. Never applies behind a gateway,
+    /// which would be pointless then.
+    pub fn allow_direct_voice(&mut self, allowed: bool) {
+        self.host.allow_direct_voice(allowed);
+        self.settle();
+    }
+
+    pub fn join(&mut self, channel: &str) {
+        self.main_mut().join(channel);
+        self.settle();
+    }
+
+    pub fn say(&mut self, text: &str) {
+        self.main_mut().say(text);
+        self.settle();
+    }
+
+    /// Says something that nobody needs to keep to whoever can hear the user.
+    pub fn utter(&mut self, text: &str) {
+        self.utterances += 1;
+        self.publish_utterance(self.utterances, text, false);
+    }
+
+    /// Turns transcribing what the user says on or off. This only records the
+    /// wish; whoever has the microphone calls [`Self::caption`].
+    pub fn set_captions(&mut self, on: bool) {
+        self.main_mut().set_captions(on);
+        self.captioned = None;
+    }
+
+    /// Shows people what the user is saying. Until it is `done`, each call
+    /// replaces the text before.
+    pub fn caption(&mut self, text: &str, done: bool) {
+        if !self.state().captioning {
+            return;
+        }
+        self.main_mut().set_caption_problem(None);
+        let id = self.captioned.take().unwrap_or_else(|| {
+            self.utterances += 1;
+            self.utterances
+        });
+        self.captioned = (!done).then_some(id);
+        // Anything typed since then is more recent.
+        if id == self.utterances {
+            self.publish_utterance(id, text, true);
+        }
+    }
+
+    pub fn caption_failed(&mut self, why: &str) {
+        if self.state().captioning {
+            self.main_mut().set_caption_problem(Some(why));
+        }
+        self.captioned = None;
+    }
+
+    fn publish_utterance(&mut self, id: u64, text: &str, spoken: bool) {
+        self.main_mut().utter(id, text, spoken);
+        for visit in self.visits.iter_mut().filter(|visit| visit.volume > 0.0) {
+            visit.session.utter(id, text, spoken);
+        }
+        self.settle();
+    }
+
+    pub fn set_voice(&mut self, in_voice: bool) {
+        self.main_mut().set_voice(in_voice);
+        self.settle();
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.main_mut().set_muted(muted);
+    }
+
+    /// See [`Session::set_pass`]. It is for the main channel's server.
+    pub fn set_pass(&mut self, pass: Vec<u8>) {
+        self.main_mut().set_pass(pass);
+        self.settle();
+    }
+
+    /// Cheap enough to call every frame.
+    pub fn set_pose(&mut self, pose: Pose) {
+        self.pose = Some(pose);
+        self.main_mut().set_pose(pose);
+    }
+
+    /// Changes something that the main channel shares.
+    pub fn set_object(&mut self, name: &str, value: Vec<u8>) {
+        self.main_mut().set_object(name, value);
+        self.settle();
+    }
+
+    /// Visits exactly these channels, being heard there at this volume from 0
+    /// to 1. The voice follows the user in and out of voice.
+    pub fn set_visits(&mut self, wanted: &BTreeMap<Destination, f32>) {
+        for visit in &mut self.visits {
+            if !wanted.contains_key(&visit.destination) {
+                visit.hang_up("", &mut self.host, &mut self.outputs);
+            }
+        }
+        self.visits
+            .retain(|it| wanted.contains_key(&it.destination));
+        for (destination, volume) in wanted {
+            // Fewer steps mean fewer messages.
+            let volume = (volume.clamp(0.0, 1.0) * 10.0).round() / 10.0;
+            let known = self.visits.iter_mut();
+            let mut known = known.filter(|visit| visit.destination == *destination);
+            if let Some(visit) = known.next() {
+                if visit.volume != volume {
+                    visit.volume = volume;
+                    visit.session.set_volume(volume);
+                }
+                continue;
+            }
+            let mut session = Session::new(self.identity.clone(), None);
+            session.join(&destination.channel);
+            session.set_volume(volume);
+            let mut visit = Visit::new(destination.clone(), session);
+            visit.volume = volume;
+            self.visits.push(visit);
+        }
+        self.settle();
+    }
+
+    /// Decides where someone met on a visit stands. They are silent before.
+    pub fn place_guest(&mut self, destination: &Destination, id: &str, place: [f32; 3]) {
+        let mut visits = self.visits.iter_mut();
+        if let Some(visit) = visits.find(|visit| visit.destination == *destination) {
+            visit.places.insert(id.into(), place);
+        }
+    }
+}
+
+/// What happened. These mirror [`Session`].
+impl Client {
+    pub fn opened(&mut self, url: &str) {
+        self.host_url = url.into();
+        self.host.opened(url);
+        self.settle();
+    }
+
+    /// Returns how long to wait before connecting again, if that is worth it.
+    pub fn closed(&mut self, reason: &str) -> Option<Duration> {
+        let delay = self.host.closed(reason);
+        for visit in self.behind.iter_mut().chain(&mut self.visits) {
+            visit.tunnel_closed(reason, &mut self.host, &mut self.outputs);
+            visit.due = Some(0);
+        }
+        if let (Status::Refused(reason), Some(visit)) =
+            (&self.host.state().status, &mut self.behind)
+        {
+            visit.session.refuse(reason);
+        }
+        self.settle();
+        delay
+    }
+
+    pub fn received(&mut self, message: &[u8]) {
+        match Envelope::decode(message).ok().and_then(|it| it.body) {
+            Some(Body::GatewayData(data)) => {
+                if let Some(visit) = self.visit_by(data.tunnel) {
+                    visit.session.received(&data.envelope);
+                }
+            }
+            Some(Body::GatewayClose(close)) => {
+                let ticks = self.ticks;
+                let mut visits = self.behind.iter_mut().chain(&mut self.visits);
+                if let Some(visit) = visits.find(|it| is(close.tunnel, it.tunnel)) {
+                    let reason = &close.reason;
+                    let delay = visit.tunnel_closed(reason, &mut self.host, &mut self.outputs);
+                    visit.due = delay
+                        .map(|delay| ticks + delay.as_millis().div_ceil(TICK.as_millis()) as u64);
+                }
+            }
+            _ => self.host.received(message),
+        }
+        self.settle();
+    }
+
+    pub fn link_described(&mut self, link: u64, sdp: String) {
+        self.on_link(link, |session, link| session.link_described(link, sdp));
+    }
+
+    pub fn link_connected(&mut self, link: u64) {
+        self.on_link(link, Session::link_connected);
+    }
+
+    pub fn link_failed(&mut self, link: u64) {
+        self.on_link(link, Session::link_failed);
+    }
+
+    /// Reports whether the user is talking, and whose voices are heard, by
+    /// their numbers.
+    pub fn set_speaking(&mut self, me: bool, voices: &BTreeSet<u64>) {
+        let of = |tunnel: u32| -> BTreeSet<u64> {
+            let voices = voices.iter().filter(|it| *it >> 32 == u64::from(tunnel));
+            voices.map(|it| it & u64::from(u32::MAX)).collect()
+        };
+        let main = of(self.main_tunnel());
+        self.main_mut().set_speaking(me, &main);
+        for visit in &mut self.visits {
+            visit.session.set_speaking(me, &of(visit.tunnel));
+        }
+    }
+
+    pub fn set_audio(&mut self, description: String) {
+        self.main_mut().set_audio(description);
+    }
+
+    /// Handles everything that depends on time. Call once per [`TICK`].
+    pub fn tick(&mut self) {
+        self.ticks += 1;
+        self.host.tick();
+        for visit in self.behind.iter_mut().chain(&mut self.visits) {
+            visit.session.tick();
+        }
+        self.settle();
+    }
+
+    fn on_link(&mut self, link: u64, action: impl FnOnce(&mut Session, u64)) {
+        let (tunnel, link) = ((link >> 32) as u32, link & u64::from(u32::MAX));
+        if tunnel == 0 {
+            action(&mut self.host, link);
+        } else if let Some(visit) = self.visit_by(tunnel) {
+            action(&mut visit.session, link);
+        }
+        self.settle();
+    }
+
+    fn visit_by(&mut self, tunnel: u32) -> Option<&mut Visit> {
+        let mut visits = self.behind.iter_mut().chain(&mut self.visits);
+        visits.find(|visit| is(tunnel, visit.tunnel))
+    }
+
+    /// Deals with the consequences of any change.
+    fn settle(&mut self) {
+        let in_voice = self.state().in_voice;
+        for visit in &mut self.visits {
+            visit.session.set_voice(in_voice);
+        }
+        if self.host.state().is_online() {
+            for visit in self.behind.iter_mut().chain(&mut self.visits) {
+                if visit.due.is_some_and(|due| due <= self.ticks) {
+                    self.last_tunnel += 1;
+                    visit.open(self.last_tunnel, &self.host_url, &mut self.host);
+                }
+            }
+        }
+        if let Some(visit) = &mut self.behind {
+            visit.flush(true, &mut self.host, &mut self.outputs);
+        }
+        for visit in &mut self.visits {
+            visit.flush(false, &mut self.host, &mut self.outputs);
+        }
+        let quiet = self.behind.is_some();
+        while let Some(output) = self.host.poll() {
+            // There, the host is only a way through.
+            if !(quiet && matches!(output, Output::Chat(_))) {
+                self.outputs.push_back(output);
+            }
+        }
+    }
+}
+
+impl Visit {
+    fn new(destination: Destination, session: Session) -> Self {
+        Self {
+            destination,
+            session,
+            tunnel: 0,
+            due: Some(0),
+            volume: 1.0,
+            places: HashMap::new(),
+        }
+    }
+
+    fn open(&mut self, tunnel: u32, gateway: &str, host: &mut Session) {
+        self.tunnel = tunnel;
+        self.due = None;
+        let url = self.destination.url.clone();
+        host.send(Body::GatewayOpen(pb::GatewayOpen { tunnel, url }));
+        // The gateway keeps this until it is connected.
+        self.session.opened_through(&self.destination.url, gateway);
+    }
+
+    fn tunnel_closed(
+        &mut self,
+        reason: &str,
+        host: &mut Session,
+        outputs: &mut VecDeque<Output>,
+    ) -> Option<Duration> {
+        self.places.clear();
+        let delay = self.session.closed(reason);
+        // While the links still go by this tunnel's number.
+        self.flush(false, host, outputs);
+        self.tunnel = 0;
+        delay
+    }
+
+    fn hang_up(&mut self, reason: &str, host: &mut Session, outputs: &mut VecDeque<Output>) {
+        let tunnel = self.tunnel;
+        self.tunnel_closed(reason, host, outputs);
+        if tunnel != 0 && host.state().is_online() {
+            let reason = String::new();
+            host.send(Body::GatewayClose(pb::GatewayClose { tunnel, reason }));
+        }
+    }
+
+    /// Hands on what the session wants done.
+    fn flush(&mut self, is_main: bool, host: &mut Session, outputs: &mut VecDeque<Output>) {
+        let tunnel = self.tunnel;
+        while let Some(output) = self.session.poll() {
+            let output = match output {
+                Output::Send(envelope) => {
+                    if tunnel != 0 && host.state().is_online() {
+                        let envelope = envelope.into();
+                        host.send(Body::GatewayData(pb::GatewayData { tunnel, envelope }));
+                    }
+                    continue;
+                }
+                Output::Open { link, call } => Output::Open {
+                    link: number(tunnel, link),
+                    call,
+                },
+                Output::Answer { link, sdp } => Output::Answer {
+                    link: number(tunnel, link),
+                    sdp,
+                },
+                Output::Close { link } => Output::Close {
+                    link: number(tunnel, link),
+                },
+                // What people say on visits is in their `Member::remark`.
+                Output::Chat(_) | Output::Object(_) if !is_main => continue,
+                Output::Chat(_) | Output::Object(_) => output,
+            };
+            outputs.push_back(output);
+        }
+    }
+}
+
+fn is(tunnel: u32, open: u32) -> bool {
+    tunnel != 0 && tunnel == open
+}
+
+/// Makes a session's own number for something unique among all sessions.
+fn number(tunnel: u32, within: u64) -> u64 {
+    u64::from(tunnel) << 32 | within
+}
+
+/// The number of a voice that came over `link` from a relay, which calls the
+/// speaker `name`. Without a relay, voices go by the number of their link.
+pub fn voice_number(link: u64, name: u32) -> u64 {
+    number((link >> 32) as u32, name.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use beamspeak_voice::proximity::Falloff;
+
+    use super::*;
+    use crate::session::Call;
+
+    const HOST: &str = "ws://host.example:1";
+
+    /// A host with a relay, and the servers behind it.
+    struct World {
+        client: Client,
+        outputs: Vec<Output>,
+        /// What was sent to each tunnel, and where that leads.
+        tunnels: BTreeMap<u32, (String, Vec<Body>)>,
+        host: Vec<Body>,
+    }
+
+    fn identity(seed: u8) -> Identity {
+        Identity::from_seed([seed; 32])
+    }
+
+    fn ready() -> Body {
+        Body::SessionReady(pb::SessionReady {
+            participant_id: "m".into(),
+            relayed_voices: 8,
+            ..Default::default()
+        })
+    }
+
+    fn destination(url: &str, channel: &str) -> Destination {
+        Destination {
+            url: url.into(),
+            channel: channel.into(),
+        }
+    }
+
+    impl World {
+        fn new(client: Client) -> Self {
+            Self {
+                client,
+                outputs: Vec::new(),
+                tunnels: BTreeMap::new(),
+                host: Vec::new(),
+            }
+        }
+
+        fn online(hearing: Option<Hearing>, behind: Option<String>) -> Self {
+            let mut world = Self::new(Client::new(identity(7), hearing, behind));
+            world.client.join("tower");
+            world.client.opened(HOST);
+            world.host_sends(ready());
+            world
+        }
+
+        fn host_sends(&mut self, body: Body) {
+            let message = Envelope::new(0, body).encode_to_vec();
+            self.client.received(&message);
+            self.collect();
+        }
+
+        fn from(&mut self, tunnel: u32, body: Body) {
+            let envelope = Envelope::new(0, body).encode_to_vec().into();
+            self.host_sends(Body::GatewayData(pb::GatewayData { tunnel, envelope }));
+        }
+
+        /// Someone arrives at the other end of a tunnel and talks.
+        fn arrives(&mut self, tunnel: u32, channel: &str, id: &str, seed: u8) {
+            for body in arrival(channel, id, seed) {
+                self.from(tunnel, body);
+            }
+        }
+
+        fn collect(&mut self) {
+            while let Some(output) = self.client.poll() {
+                let Output::Send(message) = output else {
+                    self.outputs.push(output);
+                    continue;
+                };
+                match Envelope::decode(message.as_slice()).unwrap().body.unwrap() {
+                    Body::GatewayOpen(open) => {
+                        self.tunnels.insert(open.tunnel, (open.url, vec![]));
+                    }
+                    Body::GatewayData(data) => {
+                        let body = Envelope::decode(data.envelope).unwrap().body.unwrap();
+                        self.tunnels.get_mut(&data.tunnel).unwrap().1.push(body);
+                    }
+                    Body::GatewayClose(close) => drop(self.tunnels.remove(&close.tunnel)),
+                    body => self.host.push(body),
+                }
+            }
+        }
+
+        fn visit(&mut self, wanted: &[(&str, &str, f32)]) {
+            let wanted = wanted.iter();
+            let wanted = wanted.map(|(url, channel, it)| (destination(url, channel), *it));
+            self.client.set_visits(&wanted.collect());
+            self.collect();
+        }
+
+        fn guests(&self) -> Vec<(String, String)> {
+            let guests = self.client.guests().into_iter();
+            let guests = guests.filter(|guest| guest.nearest);
+            guests.map(|it| (it.destination.url, it.id)).collect()
+        }
+    }
+
+    fn arrival(channel: &str, id: &str, seed: u8) -> [Body; 2] {
+        [
+            Body::PresenceEvent(pb::PresenceEvent {
+                scope: channel.into(),
+                participant_id: id.into(),
+                present: true,
+                public_key: identity(seed).public_key().to_vec().into(),
+            }),
+            Body::VoiceEvent(pb::VoiceEvent {
+                scope: channel.into(),
+                participant_id: id.into(),
+                stream_id: "voice".into(),
+                active: true,
+                voice_id: 5,
+                volume: None,
+            }),
+        ]
+    }
+
+    #[test]
+    fn visits_log_in_through_the_host_and_never_directly() {
+        let mut world = World::online(None, None);
+        world.client.set_voice(true);
+        world.visit(&[("wss://a.example", "lobby", 1.0)]);
+        assert_eq!(world.tunnels[&1].0, "wss://a.example");
+        let challenge = vec![3; 32];
+        let hello = pb::ServerHello {
+            challenge: challenge.clone().into(),
+            ..Default::default()
+        };
+        world.from(1, Body::ServerHello(hello));
+        let sent = &world.tunnels[&1].1;
+        let [Body::ClientHello(_), Body::AuthProof(proof)] = &sent[..] else {
+            panic!("{sent:?}");
+        };
+        assert_eq!(proof.address, "a.example:443");
+        // The other server can tell, whatever the host claims.
+        assert_eq!(proof.gateway, "host.example:1");
+        let expected = identity(7).sign("a.example:443", "host.example:1", &challenge);
+        assert_eq!(proof.signature.as_ref(), expected);
+
+        world.outputs.clear();
+        world.from(1, ready());
+        let [Output::Open { link, call }] = &world.outputs[..] else {
+            panic!("{:?}", world.outputs);
+        };
+        assert_eq!((link >> 32, call), (1, &Call::Relay { voices: 8 }));
+        assert_eq!(world.client.listeners().len(), 2);
+
+        let link = *link;
+        world.outputs.clear();
+        world.visit(&[]);
+        assert_eq!(world.outputs, [Output::Close { link }]);
+        assert!(world.tunnels.is_empty());
+    }
+
+    #[test]
+    fn everyone_is_heard_once_where_they_are_loudest() {
+        let falloff = Falloff {
+            near: 1.0,
+            far: 10.0,
+        };
+        let mut world = World::online(Some(falloff.into()), None);
+        world.client.set_pose(Pose::at([0.0; 3]));
+        world.visit(&[("ws://a.example", "x", 1.0), ("ws://b.example", "x", 1.0)]);
+        for tunnel in [1, 2] {
+            world.from(tunnel, ready());
+            world.arrives(tunnel, "x", "both", 1);
+            world.arrives(tunnel, "x", "mate", 2);
+            world.arrives(tunnel, "x", "me", 7);
+        }
+        world.arrives(2, "x", "only-b", 3);
+        // Also in the main channel, where they are already heard.
+        for body in arrival("tower", "mate", 2) {
+            world.host_sends(body);
+        }
+        let place = |world: &mut World, server: &str, id: &str, x: f32| {
+            let destination = destination(server, "x");
+            world.client.place_guest(&destination, id, [x, 0.0, 0.0]);
+        };
+        for id in ["both", "mate", "me"] {
+            place(&mut world, "ws://a.example", id, 5.0);
+            place(&mut world, "ws://b.example", id, 2.0);
+        }
+        let b = |id: &str| ("ws://b.example".to_string(), id.to_string());
+        assert_eq!(world.guests(), [b("both"), b("only-b")]);
+        let audible = |world: &World| {
+            let gains = world.client.gains().into_iter();
+            gains.filter(|(_, gains)| *gains != Gains::SILENT).count()
+        };
+        // Nobody has said where the last one stands.
+        assert_eq!(audible(&world), 1);
+        place(&mut world, "ws://b.example", "only-b", 3.0);
+        assert_eq!(audible(&world), 2);
+
+        place(&mut world, "ws://a.example", "both", 1.0);
+        assert_eq!(world.guests()[0].0, "ws://a.example");
+        assert_eq!(audible(&world), 2);
+    }
+
+    #[test]
+    fn visits_come_back_after_either_connection_is_lost() {
+        let mut world = World::online(None, None);
+        world.visit(&[("ws://a.example", "x", 1.0)]);
+        world.from(1, ready());
+        world.arrives(1, "x", "ann", 1);
+        assert_eq!(world.guests().len(), 1);
+        world.host_sends(Body::GatewayClose(pb::GatewayClose {
+            tunnel: 1,
+            reason: "lost".into(),
+        }));
+        assert_eq!(world.guests().len(), 0);
+        for _ in 0..10 {
+            world.client.tick();
+        }
+        world.collect();
+        assert!(world.tunnels.contains_key(&2));
+
+        assert!(world.client.closed("lost").is_some());
+        world.client.opened(HOST);
+        world.collect();
+        assert!(!world.tunnels.contains_key(&3));
+        world.host_sends(ready());
+        assert!(world.tunnels.contains_key(&3));
+        // Late news from earlier tunnels is ignored.
+        world.arrives(1, "x", "ann", 1);
+        assert_eq!(world.guests().len(), 0);
+    }
+
+    #[test]
+    fn the_main_channel_can_be_behind_the_host() {
+        let mut world = World::online(None, Some("wss://a.example".into()));
+        assert!(
+            world
+                .host
+                .iter()
+                .all(|it| !matches!(it, Body::Subscribe(_)))
+        );
+        assert_eq!(world.client.state().status, Status::Connecting);
+        world.from(1, ready());
+        assert!(world.client.state().is_online());
+        world.client.set_voice(true);
+        world.client.say("hi");
+        world.collect();
+        world.arrives(1, "tower", "ann", 1);
+        let said = |body: &Body| matches!(body, Body::TextPublish(_));
+        assert!(world.tunnels[&1].1.iter().any(said));
+        assert_eq!(
+            world.client.gains(),
+            [(voice_number(1 << 32, 5), Gains::FULL)]
+        );
+
+        world.host_sends(Body::Error(pb::Error::default()));
+        assert!(world.client.closed("lost").is_some());
+        assert!(!world.client.state().is_online());
+        world.client.opened(HOST);
+        world.host_sends(Body::Error(pb::Error {
+            code: "untrusted_key".into(),
+            message: "unknown key".into(),
+        }));
+        assert!(world.client.closed("closed").is_none());
+        let refused = Status::Refused("unknown key".into());
+        assert_eq!(world.client.state().status, refused);
+    }
+
+    #[test]
+    fn utterances_go_wherever_the_voice_does() {
+        let mut world = World::online(None, None);
+        world.visit(&[("ws://a.example", "x", 0.4), ("ws://b.example", "x", 0.0)]);
+        for tunnel in [1, 2] {
+            world.from(tunnel, ready());
+        }
+        world.client.utter("hello");
+        world.collect();
+        let count = |sent: &[Body]| {
+            let sent = sent.iter();
+            sent.filter(|it| matches!(it, Body::UtterancePublish(_)))
+                .count()
+        };
+        assert_eq!(count(&world.host), 1);
+        assert_eq!(count(&world.tunnels[&1].1), 1);
+        assert_eq!(count(&world.tunnels[&2].1), 0);
+    }
+
+    #[test]
+    fn captions_grow_until_done_or_overtaken() {
+        let mut world = World::online(None, None);
+        let sent = |world: &mut World, act: &dyn Fn(&mut Client)| {
+            let before = world.host.len();
+            act(&mut world.client);
+            world.collect();
+            let sent = world.host[before..].iter().filter_map(|body| match body {
+                Body::UtterancePublish(it) => Some((it.utterance_id, it.text.clone(), it.spoken)),
+                _ => None,
+            });
+            sent.collect::<Vec<_>>()
+        };
+        assert_eq!(sent(&mut world, &|it| it.caption("off", true)), []);
+        world.client.set_captions(true);
+        let good = sent(&mut world, &|it| {
+            it.caption("good", false);
+            it.caption("good morning", true);
+            it.caption("all", false);
+        });
+        let spoken = |id, text: &str| (id, text.to_string(), true);
+        assert_eq!(
+            good,
+            [
+                spoken(1, "good"),
+                spoken(1, "good morning"),
+                spoken(2, "all")
+            ]
+        );
+        let typed = sent(&mut world, &|it| {
+            it.utter("typed");
+            it.caption("all of you", true);
+            it.caption("next", false);
+        });
+        assert_eq!(typed, [(3, "typed".into(), false), spoken(4, "next")]);
+
+        world.client.caption_failed("no model");
+        assert_eq!(
+            world.client.state().caption_problem.as_deref(),
+            Some("no model")
+        );
+        world.client.caption("again", true);
+        assert_eq!(world.client.state().caption_problem, None);
+    }
+}

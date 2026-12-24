@@ -1,0 +1,248 @@
+//! The conversation in the current channel.
+
+use beamspeak_core::{Entry, MAX_TEXT_BYTES, Member, State, Status, is_web};
+use chrono::{DateTime, Local};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::input::Textarea;
+use gpui_kit::component::message_scroller::MessageScroller;
+use gpui_kit::component::text::{MarkdownExtensions, TextView};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconNamed, Sizable, h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnyElement, App, Context, FontWeight, ImageSource, Resource, StyleRefinement, div, px,
+};
+
+use crate::app::BeamSpeak;
+use crate::assets::Glyph;
+use crate::log::{Log, Row};
+use crate::people::avatar;
+use crate::theme::name_color;
+
+/// As high as the field beside it while that has one line.
+const SEND_SIZE: f32 = 36.75;
+
+impl BeamSpeak {
+    pub(crate) fn chat(&self, state: &State, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let heading = h_flex()
+            .h(px(60.))
+            .flex_none()
+            .px_5()
+            .gap_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(Icon::new(Glyph::Hash).text_color(theme.muted_foreground))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(state.channel.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .pl_2()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(state.head_count()),
+            );
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(heading)
+            .children(trouble(&state.status, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .children(self.messages(&state.channel, cx)),
+            )
+            .children(captions(state, cx))
+            .child(self.composer(state, cx))
+    }
+
+    fn messages(&self, channel: &str, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let log = self.logs.get(channel).filter(|log| !log.is_empty())?;
+        let channel = channel.to_string();
+        let row = cx.processor(move |this: &mut Self, index: usize, _, cx| {
+            let row = this.logs.get(&channel).and_then(|log| Log::get(log, index));
+            row.map_or_else(|| div().into_any_element(), |row| draw(row, cx))
+        });
+        let list = MessageScroller::new("messages", log.scroller.clone(), row)
+            .with_row_style(StyleRefinement::default().pb_0());
+        Some(list)
+    }
+
+    fn composer(&self, state: &State, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let text = self.message.read(cx).value();
+        let length = text.trim().len();
+        let too_long = length > MAX_TEXT_BYTES;
+        let hint = if too_long {
+            format!("Too long by {} bytes", length - MAX_TEXT_BYTES)
+        } else {
+            "Markdown works. Shift+Enter starts a new line.".into()
+        };
+        let color = if too_long {
+            theme.danger
+        } else {
+            theme.muted_foreground
+        };
+        v_flex()
+            .flex_none()
+            .px_5()
+            .pb_3()
+            .gap_1p5()
+            .child(
+                h_flex()
+                    .items_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Textarea::new(&self.message).aria_label("Message")),
+                    )
+                    .child(
+                        Button::new("send")
+                            .icon(Glyph::Send)
+                            .size(px(SEND_SIZE))
+                            .accessibility_label("Send")
+                            .tooltip("Send")
+                            .disabled(length == 0 || too_long || !state.is_online())
+                            .on_click(cx.listener(|this, _, window, cx| this.say(window, cx))),
+                    ),
+            )
+            .child(div().text_xs().text_color(color).child(hint))
+    }
+}
+
+/// What people say without it going into the chat.
+fn captions(state: &State, cx: &App) -> Option<impl IntoElement + use<>> {
+    let captions = state.captions();
+    let captions: Vec<_> = captions
+        .into_iter()
+        .map(|(name, remark)| {
+            h_flex()
+                .items_baseline()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(name_color(name))
+                        .child(name.to_string()),
+                )
+                .child(div().flex_1().min_w_0().child(remark.text.clone()))
+        })
+        .collect();
+    let any = !captions.is_empty();
+    any.then(|| {
+        v_flex()
+            .flex_none()
+            .mx_5()
+            .mb_2()
+            .px_3()
+            .py_1p5()
+            .gap_1()
+            .rounded(cx.theme().radius)
+            .bg(cx.theme().secondary)
+            .text_sm()
+            .children(captions)
+    })
+}
+
+/// Explains why nothing is happening, if that is so.
+fn trouble(status: &Status, cx: &App) -> Option<impl IntoElement + use<>> {
+    let text = status.trouble()?;
+    let color = cx.theme().warning;
+    let banner = h_flex()
+        .flex_none()
+        .px_5()
+        .py_2()
+        .gap_2()
+        .text_sm()
+        .bg(color.opacity(0.12))
+        .child(Icon::new(Glyph::Warning).small().text_color(color))
+        .child(div().flex_1().min_w_0().child(text));
+    Some(banner)
+}
+
+fn draw(row: &Row, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let line = h_flex().w_full().items_start().px_2().gap_3();
+    let (name, text, timestamp_ms) = match &row.entry {
+        Entry::Message {
+            name,
+            text,
+            timestamp_ms,
+        } => (name, text, *timestamp_ms),
+        Entry::Notice(text) => {
+            return line
+                .py_2()
+                .pl(px(54.))
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(text.clone())
+                .into_any_element();
+        }
+    };
+    let author = Member {
+        name: name.clone(),
+        ..Default::default()
+    };
+    let heading = row.heading.then(|| {
+        h_flex()
+            .items_baseline()
+            .gap_2()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(name_color(name))
+                    .child(name.clone()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(time(timestamp_ms)),
+            )
+    });
+    let side = div()
+        .flex_none()
+        .w(px(34.))
+        .when(row.heading, |side| side.child(avatar(&author, px(26.), cx)));
+    line.when(row.heading, |line| line.pt_4())
+        .py_1()
+        .child(side)
+        .child(v_flex().flex_1().min_w_0().children(heading).map(|body| {
+            if row.plain {
+                body.child(text.clone())
+            } else {
+                body.child(markdown(row.id, text))
+            }
+        }))
+        .into_any_element()
+}
+
+/// Shows what someone wrote. It can neither load anything, which would tell
+/// its author who is reading, nor lead anywhere but the web.
+fn markdown(id: u64, text: &str) -> TextView {
+    let placeholder = |_: &_| ImageSource::Resource(Resource::Embedded(Glyph::ImageOff.path()));
+    TextView::markdown(("message", id), text.to_string())
+        .markdown_extensions(MarkdownExtensions::default().raw_html(false))
+        .image_source(placeholder)
+        .on_link_click(|url, _, _, cx| {
+            if is_web(url) {
+                cx.open_url(url);
+            }
+        })
+}
+
+fn time(timestamp_ms: i64) -> String {
+    let time = DateTime::from_timestamp_millis(timestamp_ms).unwrap_or_default();
+    time.with_timezone(&Local).format("%H:%M").to_string()
+}

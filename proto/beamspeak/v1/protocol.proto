@@ -1,0 +1,285 @@
+syntax = "proto3";
+
+package beamspeak.v1;
+
+// One Envelope is carried in each binary WebSocket message.
+message Envelope {
+  // Zero for unsolicited events. Responses echo the request ID.
+  uint64 request_id = 1;
+  oneof body {
+    ClientHello client_hello = 10;
+    ServerHello server_hello = 11;
+    AuthProof auth_proof = 12;
+    SessionReady session_ready = 13;
+    Error error = 14;
+    Subscribe subscribe = 15;
+    Unsubscribe unsubscribe = 16;
+    Ack ack = 17;
+    TextPublish text_publish = 18;
+    TextEvent text_event = 19;
+    SpatialUpdate spatial_update = 20;
+    SpatialEvent spatial_event = 21;
+    VoicePublish voice_publish = 22;
+    VoiceStop voice_stop = 23;
+    VoiceEvent voice_event = 24;
+    RtcSignal rtc_signal = 25;
+    PresenceEvent presence_event = 26;
+    PassRenewal pass_renewal = 27;
+    GatewayOpen gateway_open = 28;
+    GatewayData gateway_data = 29;
+    GatewayClose gateway_close = 30;
+    ObjectPublish object_publish = 31;
+    ObjectEvent object_event = 32;
+    UtterancePublish utterance_publish = 33;
+    UtteranceEvent utterance_event = 34;
+  }
+}
+
+message ClientHello {
+  repeated uint32 supported_versions = 1;
+  repeated string capabilities = 2;
+  // Raw 32-byte Ed25519 public key; the participant's pseudonymous identity.
+  bytes public_key = 3;
+}
+
+message ServerHello {
+  uint32 version = 1;
+  repeated string capabilities = 2;
+  // Random and single-use: valid only for this connection attempt.
+  bytes challenge = 3;
+  reserved 4;
+  reserved "server_id";
+}
+
+message AuthProof {
+  // Ed25519 signature over:
+  //   "beamspeak-auth-v3" || 0x00
+  //   || u32be(len(address)) || address
+  //   || u32be(len(gateway)) || gateway
+  //   || u32be(len(challenge)) || challenge
+  //   || public_key
+  bytes signature = 1;
+  // Where the client connected to, as "host:port" in lower case, including
+  // default ports. Never take this from the server.
+  string address = 2;
+  // A SignedPass, for servers that ask for one.
+  bytes pass = 3;
+  // If this login goes through another server's gateway, where the client
+  // connected to that, as in address. That server can read and change
+  // everything but voice, so servers may turn such logins down.
+  string gateway = 4;
+}
+
+// Permission to use some servers, from a service that they trust.
+message Pass {
+  // The user who may use it.
+  bytes public_key = 1;
+  // Addresses as in AuthProof.
+  repeated string servers = 2;
+  // Unix time in milliseconds.
+  uint64 expires_ms = 3;
+}
+
+message SignedPass {
+  // An encoded Pass.
+  bytes pass = 1;
+  // The service's Ed25519 signature over "beamspeak-pass-v1" || 0x00 || pass.
+  bytes signature = 2;
+}
+
+// Replaces the pass from login before it expires.
+message PassRenewal {
+  // A SignedPass.
+  bytes pass = 1;
+}
+
+message SessionReady {
+  string participant_id = 1;
+  string session_id = 2;
+  // For direct voice only.
+  repeated IceServer ice_servers = 3;
+  // How many people the server's voice relay lets one hear at once. Zero if
+  // it has no relay, so that voice would have to go directly between
+  // participants and show them each other's IP addresses.
+  uint32 relayed_voices = 4;
+}
+
+message IceServer {
+  repeated string urls = 1;
+  string username = 2;
+  string credential = 3;
+}
+
+message Error {
+  string code = 1;
+  string message = 2;
+}
+
+message Ack {}
+
+message Subscribe {
+  string scope = 1;
+  repeated string kinds = 2;
+}
+
+message Unsubscribe {
+  string scope = 1;
+  repeated string kinds = 2;
+}
+
+message TextPublish {
+  string scope = 1;
+  string text = 2;
+}
+
+message TextEvent {
+  string scope = 1;
+  string event_id = 2;
+  string participant_id = 3;
+  int64 timestamp_ms = 4;
+  string text = 5;
+}
+
+message Vector3 {
+  float x = 1;
+  float y = 2;
+  float z = 3;
+}
+
+message Quaternion {
+  float x = 1;
+  float y = 2;
+  float z = 3;
+  float w = 4;
+}
+
+// Latest-wins: updates whose sequence does not increase are dropped.
+message SpatialUpdate {
+  string scope = 1;
+  Vector3 position = 2;
+  Quaternion orientation = 3;
+  uint64 sequence = 4;
+}
+
+message SpatialEvent {
+  string scope = 1;
+  string participant_id = 2;
+  Vector3 position = 3;
+  Quaternion orientation = 4;
+  uint64 sequence = 5;
+}
+
+// May be repeated with the same stream to change the volume.
+message VoicePublish {
+  string scope = 1;
+  string stream_id = 2;
+  // How loud others should play it, from 0 to 1. Full if absent.
+  optional float volume = 3;
+}
+
+message VoiceStop {
+  string stream_id = 1;
+}
+
+message VoiceEvent {
+  string scope = 1;
+  string participant_id = 2;
+  string stream_id = 3;
+  bool active = 4;
+  // Marks this participant's packets from the relay, as their only CSRC.
+  uint32 voice_id = 5;
+  // As in VoicePublish.
+  optional float volume = 6;
+}
+
+message RtcSignal {
+  oneof signal {
+    string offer_sdp = 1;
+    string answer_sdp = 2;
+    IceCandidate ice_candidate = 3;
+  }
+  // Set by the sender: the intended recipient participant, or empty for the
+  // server's voice relay.
+  string to_participant_id = 4;
+  // Stamped by the server; ignored on ingest. Empty for its voice relay.
+  string from_participant_id = 5;
+}
+
+message IceCandidate {
+  string candidate = 1;
+  optional string sdp_mid = 2;
+  optional uint32 sdp_mline_index = 3;
+  optional string username_fragment = 4;
+}
+
+// A participant entered or left a scope the recipient is in.
+message PresenceEvent {
+  string scope = 1;
+  string participant_id = 2;
+  bool present = 3;
+  // Verified Ed25519 key of the participant; stable across sessions.
+  bytes public_key = 4;
+}
+
+// Has this server connect to another one on the client's behalf, so that the
+// other server never sees the client's IP address. The server decides which
+// ones it connects to.
+message GatewayOpen {
+  // Chosen by the client. Never reused within a connection.
+  uint32 tunnel = 1;
+  // The other server, ws:// or wss://.
+  string url = 2;
+}
+
+// One Envelope to or from the other server. The gateway changes only the
+// address in the relay's answers, so that voice goes through it as well.
+message GatewayData {
+  uint32 tunnel = 1;
+  bytes envelope = 2;
+}
+
+// The tunnel is gone, or should be.
+message GatewayClose {
+  uint32 tunnel = 1;
+  string reason = 2;
+}
+
+// Something everyone in a scope shares, such as a map or the state of a lift.
+// The server decides which objects exist and who may change them, but does not
+// look inside. The latest change wins.
+message ObjectPublish {
+  string scope = 1;
+  string name = 2;
+  bytes value = 3;
+}
+
+// Sent for every object on entering a scope, and to everyone, including the
+// sender, after a change.
+message ObjectEvent {
+  string scope = 1;
+  string name = 2;
+  bytes value = 3;
+  // How long ago it changed, which lets clients agree on when that was.
+  uint64 age_ms = 4;
+  // Whether the recipient may change it.
+  bool writable = 5;
+}
+
+// Something said that nobody needs to keep: typed, or transcribed from speech
+// by the sender's client. Reaches those who would hear the sender's voice.
+message UtterancePublish {
+  string scope = 1;
+  // Chosen by the sender. Sending it again replaces the text, so that a
+  // transcript can grow while they talk.
+  uint64 utterance_id = 2;
+  string text = 3;
+  bool spoken = 4;
+}
+
+message UtteranceEvent {
+  string scope = 1;
+  string participant_id = 2;
+  uint64 utterance_id = 3;
+  string text = 4;
+  bool spoken = 5;
+}

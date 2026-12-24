@@ -1,0 +1,50 @@
+//! The BeamSpeak client for programs that run in a browser.
+//!
+//! [`Engine`] runs a [`beamspeak_core::Client`] on the browser's own
+//! WebSocket, WebRTC and audio, which bring their own Opus, jitter buffer and
+//! echo canceller. It looks like the engine of `beamspeak-native`.
+//!
+//! The page needs an element `#playback` for voices.
+
+#![cfg(target_arch = "wasm32")]
+
+mod engine;
+mod identity;
+mod link;
+mod microphone;
+mod socket;
+mod voice_meter;
+
+use wasm_bindgen::prelude::*;
+use web_sys::{Document, Window};
+
+pub use engine::{Config, Engine};
+pub use identity::load_identity;
+
+pub fn window() -> Window {
+    web_sys::window().expect("this runs in a page")
+}
+
+pub fn document() -> Document {
+    window().document().expect("this runs in a page")
+}
+
+/// Where a server is if it runs beside this page.
+pub fn default_server() -> String {
+    let location = window().location();
+    let host = location.hostname().unwrap_or_default();
+    if location.protocol().is_ok_and(|it| it == "https:") {
+        format!("wss://{host}")
+    } else {
+        format!("ws://{host}:8080")
+    }
+}
+
+/// The human-readable part of a JavaScript exception.
+fn describe(error: impl Into<JsValue>) -> String {
+    let error = error.into();
+    match error.dyn_ref::<js_sys::Error>() {
+        Some(error) => error.message().into(),
+        None => format!("{error:?}"),
+    }
+}

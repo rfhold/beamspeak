@@ -1,0 +1,26 @@
+[package]
+name = "beamspeak-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Recognizes speech without Hex, for captions. Needs CMake and a C++ compiler.
+speech-model = ["beamspeak-native/speech-model"]
+# Lets a script click and type in the window. Not for builds you give away.
+driver = ["gpui-kit/driver"]
+
+[dependencies]
+anyhow.workspace = true
+beamspeak-core.workspace = true
+beamspeak-native.workspace = true
+beamspeak-voice.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap.workspace = true
+futures-channel = "0.3"
+futures-util.workspace = true
+gpui-kit = { version = "1.1", default-features = false, features = ["component", "gpui-pre", "x11"] }
+tokio.workspace = true
+
+[dev-dependencies]
+gpui-kit = { version = "1.1", default-features = false, features = ["test-support"] }

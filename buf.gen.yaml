@@ -1,0 +1,13 @@
+version: v2
+plugins:
+  - local: protoc-gen-prost
+    out: crates/protocol/src/gen
+    opt:
+      - bytes=.
+      - file_descriptor_set
+  - local: protoc-gen-prost-crate
+    out: crates/protocol/src/gen
+    strategy: all
+    opt:
+      - include_file=mod.rs
+      - no_features

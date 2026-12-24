@@ -1,0 +1,202 @@
+# BeamSpeak design
+
+## Requirements
+
+- Pseudonymous users with client keys, and configurable server trust in them.
+- Low-latency voice, including proximity voice.
+- Rust throughout; native Linux clients and a browser client.
+- Desktop and browser look and work alike, with virtualized lists and Markdown.
+- A Bevy 3D client, native and in browsers, in which servers are floors of a
+  tower and channels are rooms. One hears the lobbies around the lift, and rooms
+  near their door.
+- Reaching servers through another one hides the user's IP address from them.
+- Everyone connected to the same home server sees the same tower.
+- Shared, exported voice helpers, including voice detection.
+- Buf for every protobuf generation step. Generated code is tracked, so a
+  checkout builds without Buf.
+- Not for now: federation, message history, end-to-end encryption.
+
+## Architecture
+
+```text
+desktop   spatial   web      spatial runs on either engine,
+     \    /     \    /       and takes its rules from tower
+     native   browser
+          \   /
+           core ---- voice       server
+              \                   /
+               ---- protocol ----
+```
+
+`core::Session` holds every rule a client follows and does no I/O. A driver
+tells it what happened (`received`, `link_connected`, `tick`, `set_voice`),
+then carries out the `Output`s it returns (`Send`, `Open`, `Answer`, `Close`,
+`Chat`). There are two drivers with the same
+interface: `native::Engine` and `browser::Engine`.
+
+`core::Client` combines the session on the home server with visits to others
+through it. It decides who is heard where, so that someone met in several places
+is heard once.
+
+`core::State` is the one description of what a user sees. Interfaces draw it
+and keep nothing of their own except what is being typed and past chat.
+
+What the interfaces should agree on is also in `core`: which messages share a
+heading, the order of people, the wording of problems, and which Markdown and
+links are allowed.
+
+The desktop window has no network or sound code: it sends `Command`s into one
+channel and draws the `Update`s that come out of another. `web::page` is
+likewise only the page; `web::app` drives it.
+
+In `native`, everything that happens goes through one inbox to one loop, so
+nothing about the session needs a lock. Only the mixer is shared, between
+WebRTC (packets in), the audio thread (sound out) and that loop (volume).
+
+On the server, each connection is one task that logs in and then handles
+requests in order. `Hub` holds the members of each scope.
+
+## Voice relay
+
+`crates/relay` passes voice on, so that participants never connect to each other
+or learn each other's IP address. The server uses it for channels. A game server
+can also use it as a library: it says who may join, where everyone is, and who
+is muted or blocked, and clients never report positions.
+
+- **Relayed unless both sides agree otherwise.** The server must be started with
+  `--direct-voice` and each user must allow it. So neither a malicious server nor
+  another user can make a client reveal its address.
+- **A server with a relay refuses signals between participants**, and clients
+  ignore them, so even modified clients learn nothing.
+- **People with a position and people without do not hear each other.** Otherwise
+  leaving out one's position would be a way to listen from anywhere.
+- **One connection per player with fixed voice slots.** Every 40 ms the relay
+  gives the slots to the nearest people talking in the same room. Nothing is
+  negotiated again as people move.
+- **Packets name their speaker** in the CSRC field, as the game's own number for
+  that player, so voice and name cannot get out of step.
+- **Voices are forwarded, not decoded or mixed.** Clients still do distance and
+  direction. The relay could listen in.
+- **Each time someone gets a slot, numbering continues without a gap**, or
+  clients would take what they missed for lost packets.
+- **Connections are recognized by ICE credentials, not address**, because ports
+  get reused.
+
+Next: moving between worlds. The game server will be Rust and can use the
+library directly, so no protocol for positions is needed.
+
+## The tower and its servers
+
+- **The home server is the authority.** It keeps the layout and the lift's last
+  ride as shared objects; clients work out from the ride's age where the lift
+  is, so it needs no updates while moving.
+- **The server does not know what a tower is.** It keeps objects without looking
+  inside, except for reading which servers it may connect to. Another game can
+  keep other objects.
+- **`crates/tower` has all rules and no graphics**: walls, seats, hearing, and
+  which channels to visit. `spatial::world` applies them; its other modules only
+  draw.
+- **A visit is an ordinary login on the other server**, in a tunnel. These need
+  no changes, and their users see just another participant, who is quieter while
+  further away.
+- **The home server's own channels are visited the same way**, so there is no
+  special case for them.
+- **Logins through a gateway name it**, so servers can refuse some. Those that
+  limit who may join refuse all by default, since a gateway can act as its users.
+- **Voice stays encrypted through the gateway**, which only forwards packets,
+  told apart by ICE credentials and then by address.
+- **Speech recognition belongs in clients.** Native ones run a
+  `native::Recognizer` on a thread of its own, which loses words rather than
+  delaying voice. Hex is the default; `speech-model` is a build feature because
+  it needs CMake. Each client transcribes only its own user.
+- **The 3D page is separate in browsers**, because it is 40 times the download
+  of the other, and screen readers cannot see into it.
+
+## Many servers, one set of users
+
+A central service vouches for users with signed passes (`crates/pass`), which
+servers check offline.
+
+- **Passes last minutes and are renewed while connected.** Not renewing one is
+  how to ban someone; servers disconnect users whose pass runs out.
+- **Passes name the user's key and the servers**, and the user still proves the
+  key, so neither a stolen pass nor a malicious server gets anyone in elsewhere.
+- **Logins are bound to the address the client dialed.** Servers compare it with
+  `--public-url`, or without one with the connection's own IP address. The HTTP
+  `Host` header is not used, because a malicious server could set it.
+- **An allowlisted key needs no pass.**
+
+## Decisions
+
+- **The desktop client is drawn by GPUI Kit, the browser client is HTML.** GPUI
+  can also draw in browsers, and did for a while, but as a canvas that screen
+  readers cannot see into, with a 6 MB download and a WebGL2 requirement. The
+  price is an interface written twice, so change `crates/desktop/src/theme.rs`
+  and `crates/web/static/style.css` together.
+- **The browser virtualizes the chat**, through `content-visibility`: every
+  message is in the page, so searching and selecting work, but those out of
+  view are not laid out or painted.
+- **Messages never become HTML source.** The browser client creates each
+  element itself, and a content security policy backs that up.
+- **Markdown nested over 20 levels is shown as plain text**, because drawing it
+  is recursive: one message could otherwise crash everyone in the channel.
+- **Direct voice is a mesh.** Each participant connects to every other, which
+  suits small channels.
+- **The smaller participant id offers**, so two sides never offer at once.
+  Descriptions are sent once ICE gathering ends, so there is no trickling.
+- **A failed link is replaced, not repaired**, under a new id. News about an
+  old link is recognized by its id and ignored.
+- **Positions travel through the server** at up to 20 Hz; the newest wins.
+- **The relay withholds voice that is out of range.** With direct voice the
+  sender does, which is no boundary against modified clients. Positions come from
+  clients, so a modified one can still claim to be elsewhere.
+- **Proximity is volume and stereo panning**, without height or front/back.
+- **Voice detection is by loudness**, so it cannot tell speech from noise.
+- **Slow clients are disconnected** rather than buffered without limit.
+- **WebRTC binds to real interfaces or to loopback, never both.** It may prefer
+  loopback, which browsers refuse.
+- **Opus is announced as `opus/48000/2`**, as browsers require, but is mono.
+
+## Verified
+
+On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
+
+| Behavior | Where |
+| --- | --- |
+| Client rules: calling, retrying, reconnecting | `crates/core/src/session.rs` |
+| Login attacks (replayed, forged, passed on), allowlist, passes, scopes, floods, stuck clients | `crates/server/tests/server.rs` |
+| Loss, reordering, jitter (simulated), mixing | `crates/voice` |
+| Voice, mute, mesh, proximity, server restart over real WebRTC | `crates/native/tests/engine.rs` |
+| Tower rules: walls, lift, seats, who hears whom, changing the layout | `crates/tower` |
+| Visits: one voice per person, quieter with distance | `crates/core/src/client.rs` |
+| Gateway: trust, limits, voice and text both ways | `crates/server/tests`, `crates/native/tests/engine.rs` |
+| The tower in Firefox: voice through the home server, lift, walking to a room, owners dragging servers | `tests/browser/tower.mjs` |
+| Captions: pauses, long speech, failures | `crates/native/src/captions.rs` |
+| Recorded speech to captions, through the desktop client | `scripts/test-captions.sh` |
+| The desktop window: buttons, keys, narrow sizes, hostile Markdown, 10,000 messages | `crates/desktop/tests/window.rs` |
+| Desktop client with sound devices (virtual) | `scripts/test-desktop-client.sh` |
+| Relay: walking, leaving, reconnecting, reused ports | `crates/relay/tests/relay.rs` |
+| Relay with Firefox: right voice under the right id | `scripts/test-relay.sh` |
+| No signals between participants, direct voice only if allowed | `crates/server/tests/server.rs`, `crates/core/src/session.rs` |
+| Guests contact only their home server, and others only see that | `scripts/test-privacy.sh` |
+| Native 3D client offscreen in a tower of four servers | `scripts/test-spatial-client.sh` |
+| Browser voice with native and with another browser; hostile Markdown, 10,000 messages, control names, phone size | `scripts/test-browser.sh` |
+
+## Open
+
+- Never tested: separate machines, NAT and TURN, Chromium and Safari, losing a
+  sound device during a call, real conversations.
+- The relay was measured only on one machine over loopback, with the simulated
+  players running on it too: 2,000 players, 8 voices each, 800,000 packets/s on
+  8 workers. Real networks, packet loss and long runs are untested.
+- The bundled clients have no way to get a pass, and no central service exists.
+- No measurements of latency or capacity of the mesh.
+- No security review.
+- Captions were tested with one 8 second recording, not with real microphones.
+- Disconnecting waits for a speech model that is still loading.
+- The relay limits voices by distance without knowing the tower's walls, so
+  people behind them can take up slots.
+- Visits to servers that require a pass fail, as the bundled clients have none.
+- Voice to other servers must be at the IP address the home server connects to.
+- Never tested: the 3D page on weak graphics hardware.
+- Never tested: touch screens, input methods, real screen readers.

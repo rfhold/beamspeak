@@ -1,0 +1,34 @@
+[package]
+name = "beamspeak-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Recognizes speech without Hex, for captions. Needs CMake and a C++ compiler.
+speech-model = ["dep:transcribe-cpp"]
+
+[dependencies]
+anyhow.workspace = true
+async-trait = "0.1"
+beamspeak-core.workspace = true
+beamspeak-voice = { workspace = true, features = ["opus"] }
+clap.workspace = true
+cpal = "0.18"
+futures-util.workspace = true
+if-addrs = "0.15"
+rtc = "0.21.5"
+rtrb = "0.4"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio.workspace = true
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
+transcribe-cpp = { version = "0.6", default-features = false, optional = true }
+ureq = { version = "3", default-features = false, features = ["json"] }
+webrtc = "0.21.5"
+
+[dev-dependencies]
+beamspeak-pass.workspace = true
+beamspeak-relay.workspace = true
+beamspeak-server.workspace = true
