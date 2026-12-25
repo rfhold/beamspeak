@@ -250,6 +250,8 @@ i.busy::after { content: none; }
 .managed li small { font-size: 0.75rem; color: var(--muted); }
 .managed li.present small { color: var(--system); }
 .managed li.ending small { color: var(--failed); }
+#new-invite { display: flex; align-items: center; gap: 0.5rem; }
+#invited { width: 4.5rem; }
 #invitation { width: 100%; display: grid; gap: 0.75rem; padding: 1rem; }
 #invitation .buttons button { flex: none; }
 

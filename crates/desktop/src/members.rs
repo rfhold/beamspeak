@@ -4,10 +4,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use beamspeak_core::{Member, OpenInvite, Person, State};
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::NumberInput;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, ClipboardItem, Context, Div, FontWeight, Hsla, div, px};
+use gpui_kit::{App, ClipboardItem, Context, Div, FontWeight, Hsla, TestSupportExt, div, px};
 
 use crate::app::{BeamSpeak, Removal, View};
 use crate::assets::Glyph;
@@ -73,21 +74,27 @@ impl BeamSpeak {
         )
     }
 
-    /// Makes a link to send to someone.
+    /// Makes a link to send to others.
     fn invitation(&self, state: &State, cx: &mut Context<Self>) -> Div {
-        let Some(link) = state.invite.clone() else {
-            return h_flex().child(
-                Button::new("invite")
-                    .primary()
-                    .icon(Glyph::Plus)
-                    .label("Invite someone")
-                    .disabled(!state.is_online())
-                    .on_click(cx.listener(|this, _, _, _| this.invite())),
-            );
+        let Some(invite) = &state.invite else {
+            let people = NumberInput::new(&self.invited).accessibility_label("People");
+            let label = div().text_color(cx.theme().muted_foreground);
+            return h_flex()
+                .gap_2()
+                .child(label.child("People"))
+                .child(div().id("invited").w(px(110.)).child(people).test_support())
+                .child(
+                    Button::new("invite")
+                        .primary()
+                        .icon(Glyph::Plus)
+                        .label("Create invite link")
+                        .disabled(!state.is_online())
+                        .on_click(cx.listener(|this, _, window, cx| this.invite(window, cx))),
+                );
         };
         let buttons = h_flex()
             .gap_2()
-            .child(copy("copy-invite", &link).primary())
+            .child(copy("copy-invite", &invite.link).primary())
             .child(
                 Button::new("dismiss-invite")
                     .label("Done")
@@ -100,9 +107,14 @@ impl BeamSpeak {
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child("Send this link to one person. It works once, within 7 days."),
+                    .child(invite.instructions()),
             )
-            .child(div().truncate().text_color(bright()).child(link))
+            .child(
+                div()
+                    .truncate()
+                    .text_color(bright())
+                    .child(invite.link.clone()),
+            )
             .child(buttons)
     }
 
@@ -128,7 +140,7 @@ impl BeamSpeak {
             for (index, invite) in roster.invites.iter().enumerate() {
                 invites = invites.child(open_invite(index, invite, cx));
             }
-            parts.push(heading("Unused invites", roster.invites.len()));
+            parts.push(heading("Open invites", roster.invites.len()));
             parts.push(invites);
         }
         parts

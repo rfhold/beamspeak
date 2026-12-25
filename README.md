@@ -70,9 +70,11 @@ the start of their key.
 `--members` makes a server that only its owners, and whoever they invite,
 can use. When it starts without an owner, it prints a link that makes one person
 the owner. In the desktop and browser clients, owners get a "Members" page, where
-they can invite people, cancel invites that nobody used yet, and remove anyone,
-connected or not. It needs `--store FILE`, a SQLite file that keeps them. An invite link lets in one person within 7
-days. It opens the browser client, or can be entered as the server's address in
+they can invite people, cancel invites, and remove anyone,
+connected or not. It needs `--store FILE`, a SQLite file that keeps them. An invite link lets in one
+person, or as many as you choose, up to 100, within 7 days. Whoever you remove
+cannot come back with a link made before. With a link for several people they
+could still make another account, so cancel it if you do not trust them. It opens the browser client, or can be entered as the server's address in
 any client.
 
 ## Accounts
@@ -466,7 +468,7 @@ servers and Caddy, and the names lead to all three.
   the same 8 digits as another.
 - An agent can read all that its person can in channels, and what it reads may
   try to talk it into something. Its messages show that it is an agent.
-- Whoever gets hold of an unused invite link can use it, and whoever sees the
+- Whoever gets hold of an invite link that still works can use it, and whoever sees the
   server's log before you can become the owner.
 - Whoever has the account service's `issuer.key` can be anyone on its servers.
 - Devices that were signed out, and accounts that were blocked, can stay for up

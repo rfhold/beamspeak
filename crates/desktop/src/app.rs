@@ -3,7 +3,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use beamspeak_core::{
-    Earlier, Entry, Limit, LinkPhase, MAX_TEXT_BYTES, Member, State, is_direct, parse_server,
+    Earlier, Entry, Limit, LinkPhase, MAX_INVITED, MAX_TEXT_BYTES, Member, State, is_direct,
+    parse_server,
 };
 use beamspeak_tower::{Layout, Site};
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -76,6 +77,8 @@ pub struct BeamSpeak {
     pub(crate) new_person: Entity<InputState>,
     /// Lets the user into the server in view.
     pub(crate) invite_link: Entity<InputState>,
+    /// For how many people the next invite is.
+    pub(crate) invited: Entity<InputState>,
     pub(crate) new_name: Entity<InputState>,
     pub(crate) new_server: Entity<InputState>,
     /// The new name of the server that is being renamed.
@@ -137,6 +140,13 @@ impl BeamSpeak {
         let (new_name, new_server) = (input("Name"), input("wss://host"));
         let other_name = input("Name");
         let new_person = input("Write to @name");
+        let invited = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("1")
+                .min(1.)
+                .max(MAX_INVITED.into())
+                .step(1.)
+        });
         let message = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
@@ -228,6 +238,7 @@ impl BeamSpeak {
             new_channel,
             new_person,
             invite_link,
+            invited,
             new_name,
             new_server,
             other_name,
@@ -670,8 +681,11 @@ impl BeamSpeak {
         }
     }
 
-    pub(crate) fn invite(&mut self) {
-        self.send(Command::Invite);
+    pub(crate) fn invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let people = self.invited.read(cx).value().trim().parse().unwrap_or(1);
+        self.send(Command::Invite(people.clamp(1, MAX_INVITED)));
+        self.invited
+            .update(cx, |input, cx| input.set_value("1", window, cx));
     }
 
     pub(crate) fn cancel_invite(&mut self, code: &str) {

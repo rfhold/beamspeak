@@ -218,14 +218,20 @@ message Profile {
   string alias = 1;
 }
 
-// Asks for a way to let one more user in.
-message InviteCreate {}
+// Asks for a way to let more users in.
+message InviteCreate {
+  // How many, up to 100. 0 is the same as 1.
+  uint32 people = 1;
+}
 
 message Invite {
-  // Admits the first user who logs in with it, until removed.
+  // Admits those who log in with it first, until removed. After that, it does
+  // not admit them again.
   string code = 1;
   // Unix time in milliseconds.
   uint64 expires_ms = 2;
+  // How many it still admits. 0 is the same as 1.
+  uint32 people = 3;
 }
 
 // Takes back what an Invite gave.
@@ -234,7 +240,7 @@ message MemberRemove {
   bytes user = 1;
 }
 
-// Makes an unused Invite worthless.
+// Makes an Invite worthless. Whoever it admitted stays.
 message InviteCancel {
   string code = 1;
 }

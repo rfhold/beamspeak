@@ -275,10 +275,13 @@ async function inviteTests(web) {
   await page.reload();
   await join(page);
   await page.click("#members");
+  await page.eval(`document.getElementById("invited").value = "2"`);
   await page.click("#invite");
   const link = await until("invite", () => page.eval(`document.getElementById("link").value`));
   // Without TLS there is no telling where the web client is.
   const code = link.slice(link.indexOf("#"));
+  const instructions = (words) => until(words, async () => (await page.text("instructions")).includes(words));
+  await instructions("up to 2 people");
   await page.eval("localStorage.clear()");
 
   const guest = await firefox.page(`${web}${code}`);
@@ -295,6 +298,7 @@ async function inviteTests(web) {
   await until("alias", async () => (await page.text("people")).includes("Ann"));
   const listed = (note) => async () => /Ann(.*)Remove/s.exec(await page.text("roster-lists"))?.[1].includes(note);
   await until("Ann among the members", listed("Here now"));
+  await instructions("one person");
   await guest.reload();
   await until("Ann still there when away", listed("Not here"));
 
@@ -305,11 +309,18 @@ async function inviteTests(web) {
   await until("form", () => guest.eval(`document.activeElement?.id === "server"`));
   await guest.selectAll();
   await guest.keys(link, "Enter");
+  await online(guest);
+  await until("no invite left", async () => !(await page.text("roster-lists")).includes("Open invites"));
+  await guest.eval("localStorage.clear()");
+  await guest.reload();
+  await until("form", () => guest.eval(`document.activeElement?.id === "server"`));
+  await guest.selectAll();
+  await guest.keys(link, "Enter");
   await until("refusal", async () =>
     guest.eval(`document.body.textContent.includes("already used")`));
   await guest.close();
   await page.close();
-  step("an invite lets one person in, under a name of their choice");
+  step("an invite lets in as many people as it is for, under names of their choice");
 }
 
 const owner = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });

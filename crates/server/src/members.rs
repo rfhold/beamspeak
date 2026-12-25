@@ -1,12 +1,12 @@
 //! Who was let in with an invite.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::{self, Display, Formatter};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Error, Result, anyhow, ensure};
-use beamspeak_protocol::clean_alias;
+use beamspeak_protocol::{MAX_INVITED, clean_alias};
 use beamspeak_store::{ABSENT, ATTEMPTS, Store};
 
 use crate::hex;
@@ -14,7 +14,7 @@ use crate::trust::parse_key;
 
 const KEY: &str = "members";
 const LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-/// Unused ones at the same time.
+/// Open ones at the same time.
 const MAX_INVITES: usize = 200;
 
 /// The members of a server, and invites for more.
@@ -35,12 +35,23 @@ struct List {
     invites: HashMap<String, Invite>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Invite {
     /// In seconds of Unix time.
     expires: u64,
     /// Whether it makes someone an owner.
     owner: bool,
+    /// How many people it still lets in.
+    people: u32,
+    /// Who was removed since it was made, and cannot come back with it.
+    barred: BTreeSet<[u8; 32]>,
+}
+
+/// An invite that others can still use.
+pub(crate) struct Open {
+    pub(crate) code: String,
+    pub(crate) expires: SystemTime,
+    pub(crate) people: u32,
 }
 
 impl Members {
@@ -73,15 +84,16 @@ impl Members {
         (list.members.clone(), list.owners.clone())
     }
 
-    /// Unused codes with when they expire. Leaves out those that make owners.
-    pub(crate) fn invites(&self, now: SystemTime) -> Vec<(String, SystemTime)> {
+    /// Leaves out those that make owners.
+    pub(crate) fn invites(&self, now: SystemTime) -> Vec<Open> {
         let list = self.list.lock().unwrap();
         let usable = |invite: &Invite| !invite.owner && invite.expires > seconds(now);
         let invites = list.invites.iter().filter(|(_, invite)| usable(invite));
         invites
-            .map(|(code, invite)| {
-                let expires = UNIX_EPOCH + Duration::from_secs(invite.expires);
-                (code.clone(), expires)
+            .map(|(code, invite)| Open {
+                code: code.clone(),
+                expires: UNIX_EPOCH + Duration::from_secs(invite.expires),
+                people: invite.people,
             })
             .collect()
     }
@@ -124,31 +136,47 @@ impl Members {
             Ok(())
         })
         .await?;
-        Ok(Some(self.add_invite(true, now).await?.0))
+        Ok(Some(self.add_invite(true, 1, now).await?.code))
     }
 
-    /// Returns a code and when it expires.
-    pub(crate) async fn invite(&self, now: SystemTime) -> Result<(String, SystemTime)> {
-        self.add_invite(false, now).await
+    /// Makes an invite for so many people.
+    pub(crate) async fn invite(&self, people: u32, now: SystemTime) -> Result<Open> {
+        ensure!(
+            (1..=MAX_INVITED).contains(&people),
+            "an invite is for 1 to {MAX_INVITED} people"
+        );
+        self.add_invite(false, people, now).await
     }
 
-    async fn add_invite(&self, owner: bool, now: SystemTime) -> Result<(String, SystemTime)> {
+    async fn add_invite(&self, owner: bool, people: u32, now: SystemTime) -> Result<Open> {
         let mut code = [0; 16];
         getrandom::fill(&mut code)?;
         let (code, expires) = (hex(&code), now + LIFETIME);
         self.change(now, |list| {
-            ensure!(list.invites.len() < MAX_INVITES, "too many unused invites");
-            let expires = seconds(expires);
-            list.invites.insert(code.clone(), Invite { expires, owner });
+            ensure!(list.invites.len() < MAX_INVITES, "too many open invites");
+            let invite = Invite {
+                expires: seconds(expires),
+                owner,
+                people,
+                barred: BTreeSet::new(),
+            };
+            list.invites.insert(code.clone(), invite);
             Ok(())
         })
         .await?;
-        Ok((code, expires))
+        Ok(Open {
+            code,
+            expires,
+            people,
+        })
     }
 
     pub(crate) async fn remove(&self, user: &[u8; 32], now: SystemTime) -> Result<()> {
         self.change(now, |list| {
             ensure!(list.members.remove(user).is_some(), "that is not a member");
+            for invite in list.invites.values_mut().filter(|it| !it.owner) {
+                invite.barred.insert(*user);
+            }
             Ok(())
         })
         .await
@@ -164,17 +192,29 @@ impl Members {
         .await
     }
 
-    /// Lets the user in if the code is good, which spends it.
+    /// Lets the user in if the code is good, which then lets in one less.
     pub(crate) async fn redeem(&self, code: &str, user: &[u8; 32], now: SystemTime) -> Result<()> {
         self.change(now, |list| {
-            let invite = list.invites.remove(code);
+            let invite = list.invites.get_mut(code);
             let invite = invite.context("this invite has expired or was already used")?;
-            let list = if invite.owner {
+            ensure!(
+                !invite.barred.contains(user),
+                "you were removed, so you need a new invite"
+            );
+            let users = if invite.owner {
                 &mut list.owners
             } else {
                 &mut list.members
             };
-            list.insert(*user, String::new());
+            // They may come twice at the same time.
+            if users.contains_key(user) {
+                return Ok(());
+            }
+            users.insert(*user, String::new());
+            invite.people -= 1;
+            if invite.people == 0 {
+                list.invites.remove(code);
+            }
             Ok(())
         })
         .await
@@ -233,18 +273,34 @@ impl List {
                 ["owner", user] => parse_key(user).map(|user| {
                     list.owners.insert(user, alias);
                 }),
-                [kind @ ("invite" | "owner-invite"), code, expires] => {
-                    expires.parse().ok().map(|expires| {
-                        let owner = kind == "owner-invite";
-                        list.invites.insert(code.into(), Invite { expires, owner });
-                    })
-                }
+                [
+                    kind @ ("invite" | "owner-invite"),
+                    code,
+                    expires,
+                    ref more @ ..,
+                ] => parse_invite(kind == "owner-invite", expires, more).map(|invite| {
+                    list.invites.insert(code.into(), invite);
+                }),
                 _ => None,
             };
             entry.with_context(|| format!("line {} is not usable", index + 1))?;
         }
         Ok(list)
     }
+}
+
+/// `more` is for how many people it is, if not for one, and who is barred.
+fn parse_invite(owner: bool, expires: &str, more: &[&str]) -> Option<Invite> {
+    let (people, barred) = more.split_first().unwrap_or((&"1", &[]));
+    Some(Invite {
+        expires: expires.parse().ok()?,
+        owner,
+        people: people.parse().ok().filter(|it| *it > 0)?,
+        barred: barred
+            .iter()
+            .map(|it| parse_key(it))
+            .collect::<Option<_>>()?,
+    })
 }
 
 impl Display for List {
@@ -264,7 +320,14 @@ impl Display for List {
             } else {
                 "invite"
             };
-            format!("{kind} {code} {}\n", invite.expires)
+            let mut line = format!("{kind} {code} {}", invite.expires);
+            if invite.people > 1 || !invite.barred.is_empty() {
+                line += &format!(" {}", invite.people);
+            }
+            for user in &invite.barred {
+                line += &format!(" {}", hex(user));
+            }
+            line + "\n"
         }));
         lines.sort();
         f.write_str(&lines.concat())
@@ -289,8 +352,8 @@ mod tests {
         let (ann, bob) = ([1; 32], [2; 32]);
 
         let members = open("").await.unwrap();
-        let (code, expires) = members.invite(now).await.unwrap();
-        let (late, _) = members.invite(now).await.unwrap();
+        let Open { code, expires, .. } = members.invite(1, now).await.unwrap();
+        let late = members.invite(1, now).await.unwrap().code;
         assert!(members.redeem("", &ann, now).await.is_err());
 
         let members = open("").await.unwrap();
@@ -303,17 +366,17 @@ mod tests {
         let members = open("").await.unwrap();
         assert!(members.contains(&ann) && !members.contains(&bob));
         assert_eq!(members.users().0, [(ann, "Ann B".into())].into());
-        let (code, _) = members.invite(now).await.unwrap();
-        assert!(members.invites(now).iter().any(|(open, _)| *open == code));
+        let code = members.invite(1, now).await.unwrap().code;
+        assert!(members.invites(now).iter().any(|it| it.code == code));
         members.cancel(&code, now).await.unwrap();
-        assert!(members.invites(now).iter().all(|(open, _)| *open != code));
+        assert!(members.invites(now).iter().all(|it| it.code != code));
         assert!(members.cancel(&code, now).await.is_err());
         assert!(members.redeem(&code, &bob, now).await.is_err());
         members.remove(&ann, now).await.unwrap();
         assert!(!members.contains(&ann));
 
         let old = members.invite_owner().await.unwrap().unwrap();
-        assert!(members.invites(now).iter().all(|(open, _)| *open != old));
+        assert!(members.invites(now).iter().all(|it| it.code != old));
         assert!(members.cancel(&old, now).await.is_err());
         let code = members.invite_owner().await.unwrap().unwrap();
         assert!(members.redeem(&old, &ann, now).await.is_err());
@@ -324,7 +387,7 @@ mod tests {
 
         // Someone else changed it.
         let other = open("").await.unwrap();
-        let (code, _) = other.invite(now).await.unwrap();
+        let code = other.invite(1, now).await.unwrap().code;
         members.redeem(&code, &bob, now).await.unwrap();
         assert!(members.contains(&ann) && members.contains(&bob));
 
@@ -333,6 +396,39 @@ mod tests {
         assert!(members.remove(&bob, now).await.is_err());
         assert!(members.contains(&bob));
         assert!(open("").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_invite_lets_in_as_many_as_it_is_for() {
+        let store = Store::memory().unwrap();
+        let open = || Members::open(store.clone(), "");
+        let now = SystemTime::now();
+        let (ann, bob, eve) = ([1; 32], [2; 32], [3; 32]);
+
+        let members = open().await.unwrap();
+        assert!(members.invite(0, now).await.is_err());
+        assert!(members.invite(MAX_INVITED + 1, now).await.is_err());
+        let code = members.invite(3, now).await.unwrap().code;
+        members.redeem(&code, &ann, now).await.unwrap();
+        members.redeem(&code, &ann, now).await.unwrap();
+        assert_eq!(members.invites(now)[0].people, 2, "Ann counts once");
+
+        // Whoever is removed does not come back with it.
+        members.remove(&ann, now).await.unwrap();
+        let members = open().await.unwrap();
+        assert!(members.redeem(&code, &ann, now).await.is_err());
+        assert_eq!(members.invites(now)[0].people, 2);
+
+        members.redeem(&code, &bob, now).await.unwrap();
+        let members = open().await.unwrap();
+        assert!(members.redeem(&code, &ann, now).await.is_err());
+        members.redeem(&code, &eve, now).await.unwrap();
+        assert!(members.invites(now).is_empty());
+        assert!(members.redeem(&code, &[4; 32], now).await.is_err());
+
+        let code = members.invite(1, now).await.unwrap().code;
+        members.redeem(&code, &ann, now).await.unwrap();
+        assert!(members.contains(&ann), "a new invite is a new chance");
     }
 
     #[tokio::test]

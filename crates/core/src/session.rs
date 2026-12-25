@@ -713,9 +713,10 @@ impl Session {
         self.invite = code;
     }
 
-    /// Asks the server for an invite, which then appears in the state.
-    pub fn create_invite(&mut self) {
-        self.manage(Body::InviteCreate(pb::InviteCreate {}));
+    /// Asks the server for an invite for so many people, which then appears in
+    /// the state.
+    pub fn create_invite(&mut self, people: u32) {
+        self.manage(Body::InviteCreate(pb::InviteCreate { people }));
     }
 
     /// Takes back someone's membership, for owners.
@@ -724,7 +725,7 @@ impl Session {
         self.manage(Body::MemberRemove(pb::MemberRemove { user }));
     }
 
-    /// Makes an unused invite worthless, for owners.
+    /// Makes an invite worthless, for owners.
     pub fn cancel_invite(&mut self, code: &str) {
         let code = code.into();
         self.manage(Body::InviteCancel(pb::InviteCancel { code }));
@@ -889,7 +890,7 @@ impl Session {
             }
             Body::MemberList(list) if self.watching => self.listed(list),
             Body::Invite(invite) => {
-                self.state.invite = Some(invite_link(&self.state.server, &invite.code));
+                self.state.invite = Some(self.open_invite(invite));
             }
             Body::Error(error) if self.ask.as_ref().is_some_and(|it| it.id == request_id) => {
                 self.history_failed(&error.message);
@@ -976,17 +977,24 @@ impl Session {
         });
         let mut people: Vec<_> = people.collect();
         people.sort_by_key(|it| (!it.is_owner, it.name.to_lowercase(), it.user));
-        let invites = list.invites.into_iter().map(|invite| OpenInvite {
-            link: invite_link(&self.state.server, &invite.code),
-            code: invite.code,
-            expires_ms: invite.expires_ms,
-        });
+        let invites = list.invites.into_iter().map(|it| self.open_invite(it));
         let mut invites: Vec<_> = invites.collect();
         invites.sort_by(|a, b| (b.expires_ms, &b.code).cmp(&(a.expires_ms, &a.code)));
         // Nobody should send a link that no longer works.
         let shown = self.state.invite.take();
-        self.state.invite = shown.filter(|link| invites.iter().any(|it| it.link == *link));
+        self.state.invite =
+            shown.and_then(|shown| invites.iter().find(|it| it.code == shown.code).cloned());
         self.state.roster = Some(Roster { people, invites });
+    }
+
+    fn open_invite(&self, invite: pb::Invite) -> OpenInvite {
+        OpenInvite {
+            link: invite_link(&self.state.server, &invite.code),
+            code: invite.code,
+            expires_ms: invite.expires_ms,
+            // Older servers do not say.
+            people: invite.people.max(1),
+        }
     }
 
     fn presence(&mut self, event: pb::PresenceEvent) {
@@ -1756,6 +1764,7 @@ mod tests {
             let invite = |code: &&str| pb::Invite {
                 code: code.to_string(),
                 expires_ms: 1,
+                people: 4,
             };
             Body::MemberList(pb::MemberList {
                 members: vec![
@@ -1772,6 +1781,7 @@ mod tests {
             Body::Invite(pb::Invite {
                 code,
                 expires_ms: 1,
+                people: 5,
             })
         };
         receive(&mut session, invite("a"));
@@ -1782,7 +1792,8 @@ mod tests {
         assert_eq!(names, [&me, "ann#02020202", "Ann#03030303", "Zoe"]);
         assert!(roster.people[0].is_me && roster.people[0].is_owner);
         assert_eq!(roster.invites.len(), 2);
-        assert!(session.state().invite.is_some());
+        let shown = session.state().invite.clone().unwrap();
+        assert_eq!(shown.people, 4, "someone used it meanwhile");
 
         // Once used or cancelled, a link is of no use.
         session.cancel_invite("a");

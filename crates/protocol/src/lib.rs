@@ -19,6 +19,8 @@ pub const VERSION: u32 = 4;
 /// The longest message a server accepts.
 pub const MAX_TEXT_BYTES: usize = 4096;
 pub const MAX_ALIAS_CHARS: usize = 32;
+/// The most people whom one invite can let in.
+pub const MAX_INVITED: u32 = 100;
 
 impl Envelope {
     pub fn new(request_id: u64, body: Body) -> Self {

@@ -74,17 +74,18 @@ fn main() -> gpui_kit::Result<()> {
         is_me: user == 0,
         present,
     };
-    let invite = |code: &str, expires_ms| OpenInvite {
+    let invite = |code: &str, expires_ms, people| OpenInvite {
         code: code.into(),
         link: format!("https://example.com/#invite={code}"),
         expires_ms,
+        people,
     };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     let week = now.as_millis() as u64 + 7 * 24 * 60 * 60 * 1000;
-    let invites = vec![invite("5b1c09d7e2", week), invite("a94f7e03bb", 1)];
+    let invites = vec![invite("5b1c09d7e2", week, 12), invite("a94f7e03bb", 1, 1)];
     let owner = State {
         can_invite: true,
-        invite: Some(invites[0].link.clone()),
+        invite: Some(invites[0].clone()),
         roster: Some(Roster {
             people: vec![
                 person(0, "Robin", true),
@@ -104,6 +105,14 @@ fn main() -> gpui_kit::Result<()> {
         ("private", 1080., Some(state.clone())),
         ("offline", 640., Some(offline)),
         ("members", 1080., Some(owner.clone())),
+        (
+            "inviting",
+            1080.,
+            Some(State {
+                invite: None,
+                ..owner.clone()
+            }),
+        ),
         ("elsewhere", 1080., Some(elsewhere)),
         ("servers", 1080., Some(owner)),
     ] {

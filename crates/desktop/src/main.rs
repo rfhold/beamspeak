@@ -189,7 +189,7 @@ impl Client {
             Command::CancelInvite(code) => {
                 self.update(move |session| session.cancel_invite(&code));
             }
-            Command::Invite => self.update(|session| session.create_invite()),
+            Command::Invite(people) => self.update(move |session| session.create_invite(people)),
             Command::DismissInvite => self.update(|session| session.dismiss_invite()),
             Command::SetCaptions(on) => {
                 // Also after connecting again.

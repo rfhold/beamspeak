@@ -885,7 +885,7 @@ async fn owners_invite_one_person_at_a_time() {
         ..Config::default()
     };
     let url = start(config().await).await;
-    let invite = || Body::InviteCreate(pb::InviteCreate {});
+    let invite = || Body::InviteCreate(pb::InviteCreate { people: 0 });
     let mut host = Client::login(&url, &owner).await;
     host.send(invite()).await;
     let code = host
@@ -976,6 +976,23 @@ async fn owners_invite_one_person_at_a_time() {
     assert!(members(&mut host).await.invites.is_empty());
     let refused = attempt(&url, &stranger, &code_2).await.err();
     assert_eq!(refused.unwrap(), "invalid_invite");
+
+    // One for two people.
+    let two = Body::InviteCreate(pb::InviteCreate { people: 2 });
+    host.request(two).await.unwrap();
+    let listed = members(&mut host).await.invites;
+    assert_eq!((listed.len(), listed[0].people), (1, 2));
+    let code_3 = listed[0].code.clone();
+    attempt(&url, &stranger, &code_3).await.ok().unwrap();
+    assert_eq!(members(&mut host).await.invites[0].people, 1);
+    host.request(remove(stranger.public_key())).await.unwrap();
+    let refused = attempt(&url, &stranger, &code_3).await.err();
+    assert_eq!(refused.unwrap(), "invalid_invite");
+    let another = Identity::generate().unwrap();
+    attempt(&url, &another, &code_3).await.ok().unwrap();
+    assert!(members(&mut host).await.invites.is_empty());
+    let many = Body::InviteCreate(pb::InviteCreate { people: 101 });
+    assert_eq!(host.request(many).await.unwrap_err(), "no_invite");
 
     // Members stay members after a restart, with or without the spent code.
     let url = start(config().await).await;
@@ -1927,7 +1944,8 @@ async fn an_agent_leaves_the_tower_when_its_person_is_removed() {
         client
     };
     let mut ann = enter(1, "Ann", String::new()).await;
-    ann.send(Body::InviteCreate(pb::InviteCreate {})).await;
+    ann.send(Body::InviteCreate(pb::InviteCreate { people: 1 }))
+        .await;
     let code = ann
         .until(|body| match body {
             Body::Invite(invite) => Some(invite.code),

@@ -24,6 +24,7 @@ use crate::Shared;
 use crate::gateway::Tunnel;
 use crate::history::{self, Keep};
 use crate::hub::{Hub, Member, Outbox, Queues, encode};
+use crate::members::Open;
 use crate::people::{People, Principal, is_private};
 use crate::talk::{Talker, check_text, or_unsaved};
 use crate::trust::Admitted;
@@ -372,7 +373,7 @@ impl Client {
                 }
                 self.expires = admitted.expires;
             }
-            Body::InviteCreate(_) => self.invite().await?,
+            Body::InviteCreate(pb::InviteCreate { people }) => self.invite(people).await?,
             Body::InviteCancel(pb::InviteCancel { code }) => self.cancel_invite(&code).await?,
             Body::MemberRemove(pb::MemberRemove { user }) => self.remove(&user).await?,
             Body::MembersRequest(_) => self.list_members()?,
@@ -619,8 +620,9 @@ impl Client {
         }
     }
 
-    async fn invite(&self) -> Result<(), Refusal> {
-        match self.members()?.invite(SystemTime::now()).await {
+    async fn invite(&self, people: u32) -> Result<(), Refusal> {
+        let made = self.members()?.invite(people.max(1), SystemTime::now());
+        match made.await {
             Ok(invite) => {
                 self.talker
                     .member
@@ -808,10 +810,14 @@ impl RateLimiter {
     }
 }
 
-fn describe((code, expires): (String, SystemTime)) -> pb::Invite {
-    let expires = expires.duration_since(UNIX_EPOCH).unwrap_or_default();
+fn describe(invite: Open) -> pb::Invite {
+    let expires = invite
+        .expires
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
     pb::Invite {
-        code,
+        code: invite.code,
         expires_ms: expires.as_millis() as u64,
+        people: invite.people,
     }
 }

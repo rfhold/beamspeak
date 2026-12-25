@@ -135,9 +135,13 @@
     <div class="scroller">
       <section aria-label="Invite">
         <p>Only the people listed here can enter this server.</p>
-        <button id="invite" class="primary"><i class="icon plus"></i>Invite someone</button>
+        <form id="new-invite">
+          <label for="invited">People</label>
+          <input id="invited" type="number" min="1" max="100" value="1" required>
+          <button id="invite" class="primary"><i class="icon plus"></i>Create invite link</button>
+        </form>
         <div id="invitation" class="plate" hidden>
-          <label for="link">Send this link to one person. It works once, within 7 days.</label>
+          <label id="instructions" for="link"></label>
           <input id="link" readonly>
           <div class="buttons">
             <button id="copy" class="primary">Copy link</button>

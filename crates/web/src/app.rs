@@ -111,7 +111,10 @@ impl Handle {
                 sign_in(engine);
             }
         });
-        on("invite", "click", |app| app.update(Client::create_invite));
+        on_submit("new-invite", |app| {
+            let people = page::take_invited();
+            app.update(|client| client.create_invite(people));
+        });
         on("dismiss", "click", |app| app.update(Client::dismiss_invite));
         on("copy", "click", |_| page::copy_invite());
         on("members", "click", |app| app.turn_to(View::Members));

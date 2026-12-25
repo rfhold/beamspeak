@@ -361,7 +361,15 @@ fn owners_manage_who_has_access() {
     tester.act(|window, cx| window.click("members", cx));
     assert_eq!(tester.command(), Some(Command::WatchMembers(true)));
     tester.act(|window, cx| window.click("invite", cx));
-    assert_eq!(tester.command(), Some(Command::Invite));
+    assert_eq!(tester.command(), Some(Command::Invite(1)));
+    tester.act(|window, cx| {
+        window.click("invited", cx);
+        window.input("2", cx);
+        window.click("invite", cx);
+    });
+    assert_eq!(tester.command(), Some(Command::Invite(21)));
+    tester.act(|window, cx| window.click("invite", cx));
+    assert_eq!(tester.command(), Some(Command::Invite(1)));
 
     let person = |user, is_owner| Person {
         user,
@@ -374,9 +382,10 @@ fn owners_manage_who_has_access() {
         code: "c0de".into(),
         link: "https://here/#invite=c0de".into(),
         expires_ms: 0,
+        people: 1,
     };
     let listed = State {
-        invite: Some(invite.link.clone()),
+        invite: Some(invite.clone()),
         roster: Some(Roster {
             people: vec![person([1; 32], true), person([2; 32], false)],
             invites: vec![invite],

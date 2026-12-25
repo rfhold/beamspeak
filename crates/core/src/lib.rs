@@ -16,7 +16,8 @@ mod state;
 
 pub use accounts::{Grant, PassProblem, accounts_in, greeting, sign_in_link};
 pub use beamspeak_protocol::{
-    IceServer, MAX_ALIAS_CHARS, MAX_TEXT_BYTES, clean_alias, find_mentions, open_mention,
+    IceServer, MAX_ALIAS_CHARS, MAX_INVITED, MAX_TEXT_BYTES, clean_alias, find_mentions,
+    open_mention,
 };
 pub use client::{Client, Destination, Guest, voice_number};
 pub use identity::{Identity, hex};

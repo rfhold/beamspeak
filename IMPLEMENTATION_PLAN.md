@@ -187,8 +187,9 @@ servers check offline.
 - **An allowlisted key needs no pass.**
 
 A server can also keep members of its own, whom its owners let in with invites
-that work once and expire. The list is a text file that the server rewrites; an
-invite counts as spent only once that is saved. The first owner comes from a
+that work for a set number of people and expire. Open ones remember who was
+removed since, or the client of a removed person would log in with one again. The list is a text file that the server rewrites; an
+invite counts as used only once that is saved. The first owner comes from a
 link in the log, as accounts do not exist before the service runs.
 
 ### Accounts
@@ -317,7 +318,7 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 | --- | --- |
 | Client rules: calling, retrying, reconnecting | `crates/core/src/session.rs` |
 | Login attacks (replayed, forged, passed on), allowlist, passes, scopes, floods, stuck clients | `crates/server/tests/server.rs` |
-| Invites work once and survive restarts, aliases reach others, a full server | `crates/server/tests/server.rs`, `crates/server/src/members.rs` |
+| Invites work for as many as they are for and survive restarts, aliases reach others, a full server | `crates/server/tests/server.rs`, `crates/server/src/members.rs` |
 | The store, alike on SQLite and three NATS servers | `scripts/test-nats.sh` |
 | No confirmed write is lost when the leading NATS server is killed | `scripts/test-failover.sh` |
 | Kept messages: pages, limits, catching up, who may change what | `crates/server/src/history.rs`, `crates/server/tests/server.rs`, `crates/core/src/session.rs`, `tests/browser/accounts.mjs`, `crates/desktop/tests/window.rs` |

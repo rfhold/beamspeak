@@ -37,8 +37,8 @@ pub struct State {
     pub has_directs: bool,
     /// Whether the user may invite others to this server.
     pub can_invite: bool,
-    /// A link that lets one person in, once asked for.
-    pub invite: Option<String>,
+    /// The one that the user just made, to send its link to others.
+    pub invite: Option<OpenInvite>,
     /// Everyone with access to the server, for owners who asked.
     pub roster: Option<Roster>,
     pub channel: String,
@@ -211,7 +211,7 @@ pub struct Member {
 pub struct Roster {
     /// The owners first, then by name.
     pub people: Vec<Person>,
-    /// Unused ones, the latest first.
+    /// The latest first.
     pub invites: Vec<OpenInvite>,
 }
 
@@ -228,10 +228,12 @@ pub struct Person {
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenInvite {
     pub code: String,
-    /// What to send to someone.
+    /// What to send to others.
     pub link: String,
     /// In Unix time.
     pub expires_ms: u64,
+    /// How many it still lets in.
+    pub people: u32,
 }
 
 impl Person {
@@ -255,10 +257,22 @@ impl OpenInvite {
         self.expires_ms < now_ms + 24 * HOUR
     }
 
+    /// What to do with the link.
+    pub fn instructions(&self) -> String {
+        match self.people {
+            1 => "Send this link to one person. It works once, within 7 days.".into(),
+            n => format!("Send this link to up to {n} people. It works within 7 days."),
+        }
+    }
+
     pub fn note(&self, now_ms: u64) -> String {
+        let expires = match self.people {
+            1 => "Expires".into(),
+            n => format!("For {n} more people, expires"),
+        };
         let plural = |n, unit| match n {
-            1 => format!("Expires in 1 {unit}"),
-            n => format!("Expires in {n} {unit}s"),
+            1 => format!("{expires} in 1 {unit}"),
+            n => format!("{expires} in {n} {unit}s"),
         };
         match self.expires_ms.saturating_sub(now_ms).div_ceil(HOUR) {
             hours @ 0..48 => plural(hours.max(1), "hour"),
@@ -617,11 +631,17 @@ mod tests {
             code: String::new(),
             link: String::new(),
             expires_ms: (hours * 3_600_000.) as u64,
+            people: 1,
         };
         let day = 24.;
         assert_eq!(invite(7. * day).note(1000), "Expires in 7 days");
         assert_eq!(invite(2.1 * day).note(0), "Expires in 2 days");
         assert_eq!(invite(30.).note(0), "Expires in 30 hours");
         assert_eq!(invite(0.2).note(0), "Expires in 1 hour");
+        let party = OpenInvite {
+            people: 5,
+            ..invite(48.)
+        };
+        assert_eq!(party.note(0), "For 5 more people, expires in 2 days");
     }
 }

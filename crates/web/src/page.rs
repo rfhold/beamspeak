@@ -588,7 +588,7 @@ impl Page {
         if roster.invites.is_empty() {
             return;
         }
-        let list = section("Unused invites", roster.invites.len());
+        let list = section("Open invites", roster.invites.len());
         let now = js_sys::Date::now() as u64;
         for invite in &roster.invites {
             // Enough to find it again in a message.
@@ -912,14 +912,16 @@ fn show_call(state: &State, voice: &State, phone: Option<&State>) {
     set(&button, "title", hint);
 }
 
-/// For owners: a link to send to someone.
+/// For owners: a link to send to others.
 fn show_invite(state: &State) {
     let allowed = state.can_invite && state.is_online();
     get::<HtmlButtonElement>("invite").set_disabled(!allowed);
-    get::<HtmlElement>("invite").set_hidden(state.invite.is_some());
+    get::<HtmlElement>("new-invite").set_hidden(state.invite.is_some());
     get::<HtmlElement>("invitation").set_hidden(state.invite.is_none());
     let link = get::<HtmlInputElement>("link");
-    let shown = state.invite.as_deref().unwrap_or_default();
+    let instructions = state.invite.as_ref().map(|it| it.instructions());
+    set_text(&get("instructions"), &instructions.unwrap_or_default());
+    let shown = state.invite.as_ref().map_or("", |it| &it.link);
     if link.value() != shown {
         link.set_value(shown);
         set_text(&get("copy"), "Copy link");
@@ -1238,6 +1240,13 @@ pub fn take(id: &str) -> String {
     let value = value(id);
     get::<HtmlInputElement>(id).set_value("");
     value
+}
+
+/// For how many people the next invite is. The one after is for one again.
+pub fn take_invited() -> u32 {
+    let people = value("invited").parse().unwrap_or(1);
+    get::<HtmlInputElement>("invited").set_value("1");
+    people
 }
 
 /// Offers these microphones, given as name and device id.

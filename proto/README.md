@@ -36,9 +36,10 @@ A pass can name an account, which then is the user, whatever their key.
 
 A server can keep its own list of members. Its owners send `InviteCreate` and
 get an `Invite`, whose code someone else puts into `AuthProof`. That adds them to
-the list, and the code is spent. `InviteCancel` also spends it, and it expires by itself. `MemberRemove` takes
-someone off the list, and `MembersRequest` asks for a `MemberList`, with everyone
-on it and all unused invites. Names there are the last aliases people used.
+the list. The code is spent once it has let in as many people as the owner asked
+for. `InviteCancel` also spends it, and it expires by itself. `MemberRemove` takes
+someone off the list and keeps them from using any earlier code again, and `MembersRequest` asks for a `MemberList`, with everyone
+on it and all invites that still work. Names there are the last aliases people used.
 
 `Profile` sets the alias that others see in `PresenceEvent`, which is sent again
 when it changes. Send it before `Subscribe` to be known by it from the start.

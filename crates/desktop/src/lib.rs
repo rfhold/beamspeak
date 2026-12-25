@@ -76,11 +76,11 @@ pub enum Command {
     WatchMembers(bool),
     /// Take back someone's membership.
     RemoveMember([u8; 32]),
-    /// Ask for a link that lets one person in.
-    Invite,
+    /// Ask for a link that lets so many people in.
+    Invite(u32),
     /// Stop showing that link.
     DismissInvite,
-    /// Make the unused invite with this code worthless.
+    /// Make the invite with this code worthless.
     CancelInvite(String),
 }
 

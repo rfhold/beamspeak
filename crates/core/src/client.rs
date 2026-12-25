@@ -649,8 +649,8 @@ impl Client {
     }
 
     /// See [`Session::create_invite`].
-    pub fn create_invite(&mut self) {
-        self.main_mut().create_invite();
+    pub fn create_invite(&mut self, people: u32) {
+        self.main_mut().create_invite(people);
         self.settle();
     }
 
