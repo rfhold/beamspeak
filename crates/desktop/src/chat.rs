@@ -17,8 +17,9 @@ use gpui_kit::{
 use crate::app::{BeamSpeak, Removal};
 use crate::assets::Glyph;
 use crate::log::{Log, Row};
+use crate::mention::Mentions;
 use crate::people::avatar;
-use crate::theme::{bright, name_color, system};
+use crate::theme::{bright, name_color, system, you};
 
 /// As high as the field beside it while that has one line.
 const SEND_SIZE: f32 = 36.75;
@@ -165,7 +166,7 @@ impl BeamSpeak {
                     .items_end()
                     .gap_2()
                     .child(
-                        div()
+                        self.with_suggestions(div(), cx)
                             .flex_1()
                             .min_w_0()
                             .child(Textarea::new(&self.message).aria_label("Message")),
@@ -275,12 +276,13 @@ impl BeamSpeak {
 fn draw(row: &Row, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let line = h_flex().w_full().items_start().px_2().gap_3();
-    let (name, text, timestamp_ms) = match &row.entry {
+    let (name, text, timestamp_ms, mentions) = match &row.entry {
         Entry::Message {
             name,
             text,
             timestamp_ms,
-        } => (name, text, *timestamp_ms),
+            mentions,
+        } => (name, text, *timestamp_ms, mentions),
         Entry::Notice(text) => {
             return line
                 .py_1()
@@ -321,13 +323,22 @@ fn draw(row: &Row, cx: &App) -> AnyElement {
     line.when(row.heading, |line| line.pt_3())
         .py_0p5()
         .child(side)
-        .child(v_flex().flex_1().min_w_0().children(heading).map(|body| {
-            if row.plain {
-                body.child(text.clone())
-            } else {
-                body.child(markdown(row.id, text))
-            }
-        }))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .children(heading)
+                .map(|body| match &row.markdown {
+                    None => body.child(text.clone()),
+                    Some(text) => body.child(markdown(row.id, text, mentions.clone())),
+                }),
+        )
+        .when(mentions.is_some(), |line| {
+            let bar = div().absolute().left_0().top_0().bottom_0();
+            line.relative()
+                .bg(you().opacity(0.07))
+                .child(bar.w(px(3.)).bg(you()))
+        })
         .into_any_element()
 }
 
@@ -348,11 +359,15 @@ fn slim() -> TextViewStyle {
 
 /// Shows what someone wrote. It can neither load anything, which would tell
 /// its author who is reading, nor lead anywhere but the web.
-fn markdown(id: u64, text: &str) -> TextView {
+fn markdown(id: u64, text: &str, own: Option<String>) -> TextView {
     let placeholder = |_: &_| ImageSource::Resource(Resource::Embedded(Glyph::ImageOff.path()));
     TextView::markdown(("message", id), text.to_string())
         .style(slim())
-        .markdown_extensions(MarkdownExtensions::default().raw_html(false))
+        .markdown_extensions(
+            MarkdownExtensions::default()
+                .raw_html(false)
+                .plugin(Mentions { own }),
+        )
         .image_source(placeholder)
         .on_link_click(|url, _, _, cx| {
             if is_web(url) {

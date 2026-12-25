@@ -1,10 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use beamspeak_voice::proximity::Pose;
 
 /// More would leave no room for the chat.
 const MAX_CAPTIONS: usize = 3;
+/// As many as fit above the keyboard of a phone.
+const MAX_SUGGESTIONS: usize = 6;
 
 /// Everything a user interface shows, apart from the chat history.
 #[derive(Debug, Clone, PartialEq)]
@@ -22,6 +24,13 @@ pub struct State {
     pub name: String,
     /// What the user wants to be called. May be empty.
     pub alias: String,
+    /// What others can mention the user by. Empty for none.
+    pub handle: String,
+    /// Other channels in which someone mentioned the user since they were there.
+    pub mentioned: BTreeSet<String>,
+    /// The handles of those who wrote what is shown of this channel. They may be
+    /// away.
+    pub writers: BTreeSet<String>,
     /// Whether the user may invite others to this server.
     pub can_invite: bool,
     /// A link that lets one person in, once asked for.
@@ -148,6 +157,8 @@ pub struct Member {
     /// As in [`State::name`].
     pub name: String,
     pub alias: String,
+    /// What to mention them by. Empty for none.
+    pub handle: String,
     /// Their account, or else their public key. Stays the same everywhere.
     pub user: [u8; 32],
     pub pose: Option<Pose>,
@@ -225,6 +236,14 @@ impl OpenInvite {
     }
 }
 
+/// Someone whom the user may want to mention.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suggestion {
+    pub handle: String,
+    /// As in [`State::name`].
+    pub name: String,
+}
+
 /// Something said, for as long as it takes to read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Remark {
@@ -285,6 +304,40 @@ impl State {
             remark: self.remark.clone(),
             link: self.relay,
             ..Default::default()
+        }
+    }
+
+    /// Whom the user may mean who has typed this much of a mention, best first.
+    pub fn suggest(&self, typed: &str) -> Vec<Suggestion> {
+        let here = self.members.values().map(|it| (&it.handle, &it.name));
+        let away = self.writers.iter().map(|handle| (handle, handle));
+        let typed = typed.to_lowercase();
+        let mut known = BTreeMap::new();
+        for (handle, name) in here.chain(away) {
+            let own = handle.eq_ignore_ascii_case(&self.handle);
+            if handle.is_empty() || own || known.contains_key(&handle.to_lowercase()) {
+                continue;
+            }
+            let begins = |text: &str| text.to_lowercase().starts_with(&typed);
+            let agent = handle.split_once('/').map_or("", |(_, agent)| agent);
+            let rank = match () {
+                () if begins(handle) => 0,
+                () if begins(agent) || begins(name) => 1,
+                () => continue,
+            };
+            let suggestion = Suggestion {
+                handle: handle.clone(),
+                name: name.clone(),
+            };
+            known.insert(handle.to_lowercase(), (rank, suggestion));
+        }
+        let mut found: Vec<_> = known.into_values().collect();
+        found.sort_by_key(|(rank, _)| *rank);
+        let found: Vec<_> = found.into_iter().map(|(_, it)| it).collect();
+        match &found[..] {
+            // Nothing is left to complete.
+            [only] if only.handle.to_lowercase() == typed => Vec::new(),
+            _ => found.into_iter().take(MAX_SUGGESTIONS).collect(),
         }
     }
 

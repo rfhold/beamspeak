@@ -16,6 +16,7 @@ use gpui_kit::{
 };
 
 use crate::log::Log;
+use crate::mention::Completion;
 use crate::people::{Row, rows};
 use crate::{Command, Start, Update};
 
@@ -79,6 +80,7 @@ pub struct BeamSpeak {
     /// Why the servers cannot be changed like that.
     pub(crate) servers_problem: Option<String>,
     pub(crate) message: Entity<TextareaState>,
+    pub(crate) completion: Completion,
     /// Whom or what to remove if the user confirms it.
     pub(crate) removing: Option<Removal>,
     pub(crate) people_scroll: UniformListScrollHandle,
@@ -175,6 +177,9 @@ impl BeamSpeak {
                 enter(this, event, window, cx)
             }),
             cx.subscribe_in(&message, window, move |this, _, event, window, cx| {
+                if let InputEvent::Change = event {
+                    this.completion = Completion::default();
+                }
                 say(this, event, window, cx)
             }),
         ];
@@ -218,6 +223,7 @@ impl BeamSpeak {
             renaming: None,
             servers_problem: None,
             message,
+            completion: Completion::default(),
             people_scroll: UniformListScrollHandle::new(),
             view: View::Chat,
             started: Instant::now(),
@@ -262,9 +268,10 @@ impl BeamSpeak {
                 }
                 self.log((state.server.clone(), state.channel.clone()), cx);
                 self.unread.remove(&state.server);
-                let channels = self.channels_of(&state.server);
-                if !channels.contains(&state.channel) {
-                    self.list_channel(&state.server, &state.channel);
+                for channel in state.mentioned.iter().chain([&state.channel]) {
+                    if !self.channels_of(&state.server).contains(channel) {
+                        self.list_channel(&state.server, channel);
+                    }
                 }
                 self.people = rows(&state).into();
                 self.state = Some(*state);

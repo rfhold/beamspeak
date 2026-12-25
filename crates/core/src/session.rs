@@ -16,6 +16,8 @@ use crate::state::{
 pub const TICK: Duration = Duration::from_millis(50);
 /// How often the list of members can change, at most.
 const ROSTER_TICKS: u64 = 10;
+/// Enough to complete the mention of anyone who takes part.
+const MAX_WRITERS: usize = 200;
 /// In ticks: 20 seconds to connect, and 2 before trying again.
 const LINK_TIMEOUT: u64 = 400;
 const LINK_RETRY: u64 = 40;
@@ -107,6 +109,8 @@ pub enum Entry {
         name: String,
         text: String,
         timestamp_ms: i64,
+        /// The user's handle, if someone else mentions them here.
+        mentions: Option<String>,
     },
     Notice(String),
 }
@@ -158,6 +162,22 @@ impl Names {
             "" => identity::name(key),
             alias => alias.to_string(),
         }
+    }
+}
+
+fn is_agent(handle: &str) -> bool {
+    handle.contains('/')
+}
+
+/// Agents go by their handle, for which the server vouches.
+fn shown_alias(alias: &str, handle: &str) -> String {
+    match is_agent(handle) {
+        // Longer than an alias may be.
+        true => {
+            let plain = |c: &char| c.is_ascii_graphic();
+            handle.chars().filter(plain).take(100).collect()
+        }
+        false => clean_alias(alias),
     }
 }
 
@@ -247,6 +267,9 @@ impl Session {
             id: String::new(),
             name: identity::name(&identity.public_key()),
             alias: String::new(),
+            handle: String::new(),
+            mentioned: BTreeSet::new(),
+            writers: BTreeSet::new(),
             can_invite: false,
             invite: None,
             roster: None,
@@ -722,6 +745,7 @@ impl Session {
             Body::SessionReady(ready) => {
                 self.state.status = Status::Online;
                 self.state.id = ready.participant_id;
+                self.state.handle = ready.handle;
                 self.state.can_invite = ready.can_invite;
                 if let Ok(user) = ready.user.as_ref().try_into() {
                     self.user = user;
@@ -761,6 +785,14 @@ impl Session {
             Body::VoiceEvent(event) if event.scope == *channel => self.voice(event),
             Body::SpatialEvent(event) if event.scope == *channel => self.moved(event),
             Body::TextEvent(event) if event.scope == *channel => self.text(event),
+            // A copy of what mentions the user. Clients do not show private
+            // conversations yet.
+            Body::TextEvent(event) => {
+                let origin = event.origin;
+                if !origin.is_empty() && origin != *channel && !origin.starts_with("direct/") {
+                    self.state.mentioned.insert(origin);
+                }
+            }
             Body::KeepEvent(event) if event.scope == *channel => self.keeps(&event),
             Body::History(history) if history.scope == *channel => self.history(history),
             Body::UtteranceEvent(event) if event.scope == *channel => self.uttered(event),
@@ -811,7 +843,8 @@ impl Session {
         self.stale = true;
         if event.present {
             let member = self.state.members.entry(event.participant_id).or_default();
-            member.alias = clean_alias(&event.alias);
+            member.alias = shown_alias(&event.alias, &event.handle);
+            member.handle = event.handle;
             member.user = event.user.as_ref().try_into().unwrap_or_default();
         } else {
             self.close(&event.participant_id);
@@ -895,11 +928,18 @@ impl Session {
     }
 
     fn show_text(&mut self, event: &pb::TextEvent, earlier: bool) {
+        let own = &self.state.handle;
+        let calls = |handle: &&str| handle.eq_ignore_ascii_case(own);
+        let mentions = event.handle != *own && pb::mentions(&event.text).iter().any(calls);
         let entry = Entry::Message {
             name: self.author(event),
             text: printable(&event.text),
             timestamp_ms: event.timestamp_ms,
+            mentions: mentions.then(|| own.clone()),
         };
+        if !event.handle.is_empty() && self.state.writers.len() < MAX_WRITERS {
+            self.state.writers.insert(event.handle.clone());
+        }
         self.add(entry, earlier);
     }
 
@@ -907,18 +947,27 @@ impl Session {
     fn author(&self, event: &pb::TextEvent) -> String {
         let members = &self.state.members;
         if event.number == 0 {
-            let member = members.get(&event.participant_id);
-            return member.map_or(&self.state.name, |it| &it.name).clone();
+            if event.participant_id == self.state.id {
+                return self.state.name.clone();
+            }
+            if let Some(member) = members.get(&event.participant_id) {
+                return member.name.clone();
+            }
         }
         let user: [u8; 32] = event.user.as_ref().try_into().unwrap_or_default();
-        if user == self.user {
+        // Agents have the account of their person.
+        let agent = is_agent(&event.handle).then_some(&event.handle);
+        if user == self.user && agent.is_none() {
             return self.state.name.clone();
         }
-        if let Some(member) = members.values().find(|member| member.user == user) {
+        let is_author = |member: &&Member| {
+            member.user == user && is_agent(&member.handle).then_some(&member.handle) == agent
+        };
+        if let Some(member) = members.values().find(is_author) {
             return member.name.clone();
         }
         // Nobody may be taken for someone who is here.
-        let alias = clean_alias(&event.alias);
+        let alias = shown_alias(&event.alias, &event.handle);
         let here = members.values().map(|it| (it.alias.as_str(), &it.user));
         let everyone = here.chain([(&*self.state.alias, &self.user), (&*alias, &user)]);
         Names::new(everyone).show(&alias, &user)
@@ -1114,6 +1163,8 @@ impl Session {
 
     fn enter_channel(&mut self) {
         self.leave_past();
+        self.state.writers.clear();
+        self.state.mentioned.remove(&self.state.channel);
         if self.state.channel.is_empty() {
             return;
         }
@@ -1962,6 +2013,7 @@ mod tests {
             name: name.into(),
             text: String::new(),
             timestamp_ms: minutes * 60_000,
+            mentions: None,
         };
         let first = said("ann", 0);
         assert!(said("ann", 4).continues(&first));
@@ -1989,10 +2041,61 @@ mod tests {
                 name: "bbbbbbbb".into(),
                 text: "a [2J\nb".into(),
                 timestamp_ms: 0,
+                mentions: None,
             },
             earlier: false,
         };
         assert_eq!(drain(&mut session), [Output::Chat(expected)]);
+    }
+
+    #[test]
+    fn mentions_stand_out_and_agents_are_not_their_person() {
+        let mut session = session(None);
+        let ready = pb::SessionReady {
+            participant_id: ME.into(),
+            user: vec![1; 32].into(),
+            handle: "Ann".into(),
+            ..Default::default()
+        };
+        receive(&mut session, Body::SessionReady(ready));
+        enters(&mut session, "z");
+        drain(&mut session);
+        let mut says = |scope: &str, origin: &str, handle: &str, number, text: &str| {
+            let event = pb::TextEvent {
+                scope: scope.into(),
+                origin: origin.into(),
+                user: vec![1; 32].into(),
+                handle: handle.into(),
+                text: text.into(),
+                number,
+                ..Default::default()
+            };
+            receive(&mut session, Body::TextEvent(event));
+            let shown = drain(&mut session).into_iter().find_map(|it| match it {
+                Output::Chat(chat) => Some(chat.entry),
+                _ => None,
+            });
+            let state = session.state().clone();
+            let entry = shown.map(|entry| match entry {
+                Entry::Message { name, mentions, .. } => (name, mentions),
+                Entry::Notice(text) => (text, None),
+            });
+            (entry, state)
+        };
+        let ann = Some("Ann".to_string());
+        for number in [0, 1] {
+            let (entry, _) = says("lobby", "", "Ann/bot", number, "hi @ann");
+            assert_eq!(entry, Some(("Ann/bot".into(), ann.clone())));
+        }
+        let (entry, state) = says("lobby", "", "Ann", 2, "I am @ann, not @ann/bot");
+        assert_eq!(entry, Some((state.name, None)));
+
+        let (_, state) = says("inbox/x", "lobby", "Bob", 0, "@ann");
+        assert!(state.mentioned.is_empty());
+        let (entry, state) = says("inbox/x", "music", "Bob", 0, "@ann");
+        assert!(entry.is_none() && state.mentioned.contains("music"));
+        session.join("music");
+        assert!(session.state().mentioned.is_empty());
     }
 
     /// Kept messages with these numbers, which are also their texts.

@@ -1,6 +1,7 @@
 //! What every client allows in messages.
 
-use pulldown_cmark::{Event, Options, Parser};
+use beamspeak_protocol::find_mentions;
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, TextMergeWithOffset};
 
 /// How far Markdown may be nested. Drawing it is recursive, so without a limit
 /// one message could exhaust the stack.
@@ -25,6 +26,38 @@ pub fn markdown(text: &str) -> Option<Parser<'_>> {
     (!deep).then(|| Parser::new_ext(text, options))
 }
 
+/// What links begin with that [`link_mentions`] makes.
+pub const MENTION: &str = "mention:";
+
+/// Makes links of the mentions in a message, for software that reads the
+/// Markdown by itself. Those in code and in other links stay as they are.
+pub fn link_mentions(text: &str) -> String {
+    let Some(events) = markdown(text) else {
+        return text.into();
+    };
+    let mut linked = String::new();
+    let mut done = 0;
+    let mut verbatim = 0;
+    for (event, range) in TextMergeWithOffset::new(events.into_offset_iter()) {
+        match event {
+            Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. }) => verbatim += 1,
+            Event::End(TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image) => verbatim -= 1,
+            // It differs where something is escaped.
+            Event::Text(words) if verbatim == 0 && text[range.clone()] == *words => {
+                for mention in find_mentions(&words) {
+                    let (start, end) = (range.start + mention.start, range.start + mention.end);
+                    let name = &text[start..end];
+                    linked += &text[done..start];
+                    linked += &format!("[{name}]({MENTION}{})", &name[1..]);
+                    done = end;
+                }
+            }
+            _ => {}
+        }
+    }
+    linked + &text[done..]
+}
+
 /// Whether a link leads to the web. Others may run code or open local files.
 pub fn is_web(url: &str) -> bool {
     let scheme = url.split_once("://").map(|(scheme, _)| scheme);
@@ -46,6 +79,14 @@ mod tests {
             let text = [&open.repeat(50), "x", &close.repeat(50)].concat();
             assert!(markdown(&text).is_none(), "{text}");
         }
+    }
+
+    #[test]
+    fn mentions_become_links_but_not_in_code() {
+        let text = "**@ann**, `@ann`\n\n- [@ann](https://a.example) @a_b/c-d!\n\n```\n@ann\n```";
+        let linked = "**[@ann](mention:ann)**, `@ann`\n\n\
+                      - [@ann](https://a.example) [@a_b/c-d](mention:a_b/c-d)!\n\n```\n@ann\n```";
+        assert_eq!(link_mentions(text), linked);
     }
 
     #[test]

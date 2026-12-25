@@ -7,6 +7,7 @@
 mod app;
 mod dom;
 mod markdown;
+mod mention;
 mod menu;
 mod page;
 

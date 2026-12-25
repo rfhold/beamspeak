@@ -11,6 +11,7 @@ use gpui_kit::{App, Context, Div, ElementId, FontWeight, Stateful, TestSupportEx
 use crate::app::{BeamSpeak, View};
 use crate::assets::Glyph;
 use crate::dots::activity;
+use crate::mention::mark;
 use crate::people::avatar;
 use crate::theme::{bright, lit, you};
 
@@ -101,7 +102,9 @@ impl BeamSpeak {
         let channels = channels.iter().enumerate().map(|(index, name)| {
             let current = *name == state.channel && self.view == View::Chat;
             let target = name.clone();
+            let called = state.mentioned.contains(name);
             place(("channel", index), Glyph::Hash, name, current, cx)
+                .when(called, |row| row.child(div().flex_1()).child(mark()))
                 .on_click(cx.listener(move |this, _, _, cx| this.join(&target, cx)))
                 .test_support()
         });

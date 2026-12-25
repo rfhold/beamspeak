@@ -1,13 +1,14 @@
 //! Turns messages into elements, one by one. No markup from anyone else is
 //! ever parsed as HTML.
 
-use beamspeak_core::{is_web, markdown};
+use beamspeak_core::{find_mentions, is_web, markdown};
 use pulldown_cmark::{CodeBlockKind, Event, Tag, TagEnd, TextMergeStream};
 use web_sys::Element;
 
 use crate::dom::{create, set};
 
-pub fn draw(text: &str) -> Element {
+/// `own` is the user's handle if this mentions them.
+pub fn draw(text: &str, own: Option<&str>) -> Element {
     let body = create("div", "body");
     let Some(events) = markdown(text) else {
         body.set_class_name("body plain");
@@ -15,6 +16,7 @@ pub fn draw(text: &str) -> Element {
         return body;
     };
     let mut writer = Writer {
+        own,
         open: vec![body.clone()],
         cell: "td",
         verbatim: false,
@@ -25,7 +27,8 @@ pub fn draw(text: &str) -> Element {
     body
 }
 
-struct Writer {
+struct Writer<'a> {
+    own: Option<&'a str>,
     /// The elements around the next one, the innermost last.
     open: Vec<Element>,
     /// What cells of the current table row are.
@@ -34,7 +37,7 @@ struct Writer {
     verbatim: bool,
 }
 
-impl Writer {
+impl Writer<'_> {
     fn write(&mut self, event: Event) {
         match event {
             Event::Start(tag) => self.start(tag),
@@ -133,13 +136,30 @@ impl Writer {
     /// Makes links of bare web addresses.
     fn linked_text(&self, mut text: &str) {
         while let Some((before, address, after)) = find_address(text) {
-            self.text(before);
+            self.words(before);
             let link = link(address);
             link.set_text_content(Some(address));
             self.add(&link);
             text = after;
         }
-        self.text(text);
+        self.words(text);
+    }
+
+    /// Makes mentions stand out, above all those of the user.
+    fn words(&self, text: &str) {
+        let mut done = 0;
+        for range in find_mentions(text) {
+            self.text(&text[done..range.start]);
+            let name = &text[range.clone()];
+            let is_own = self
+                .own
+                .is_some_and(|own| name[1..].eq_ignore_ascii_case(own));
+            let mention = create("span", if is_own { "mention you" } else { "mention" });
+            mention.set_text_content(Some(name));
+            self.add(&mention);
+            done = range.end;
+        }
+        self.text(&text[done..]);
     }
 }
 

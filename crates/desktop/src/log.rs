@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use beamspeak_core::{Entry, markdown};
+use beamspeak_core::{Entry, link_mentions, markdown};
 use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Entity, ListAlignment};
@@ -21,8 +21,8 @@ pub struct Row {
     pub entry: Entry,
     /// Whether to name the author, rather than leave that to the row above.
     pub heading: bool,
-    /// Whether to show the text as it was written, not as Markdown.
-    pub plain: bool,
+    /// What to draw, unless the text is to be shown as it was written.
+    pub markdown: Option<String>,
 }
 
 impl Log {
@@ -81,7 +81,12 @@ impl Log {
         Row {
             id: self.added,
             heading,
-            plain: matches!(&entry, Entry::Message { text, .. } if markdown(text).is_none()),
+            markdown: match &entry {
+                Entry::Message { text, .. } if markdown(text).is_some() => {
+                    Some(link_mentions(text))
+                }
+                _ => None,
+            },
             entry,
         }
     }

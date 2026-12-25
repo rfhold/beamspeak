@@ -410,6 +410,39 @@ try {
   await trouble(page, "I am an agent");
   step("an agent signs in on the web with a passkey, and speaks");
 
+  const agentSays = async (channel, text) => {
+    const { body } = await ask(tokens.access_token, "tools/call", { name: "send_message", arguments: { channel, text } });
+    assert.equal(body.result.isError, false);
+  };
+  await agentSays("lobby", "look here, @Ann");
+  await holds("the mention", page, `document.querySelector(".row.called .mention.you")?.textContent === "@Ann"`);
+  await agentSays("side", "and here, @Ann");
+  const mark = `document.querySelector('#channels [data-channel="side"]').parentElement.querySelector(".mark") !== null`;
+  await holds("the mark", page, mark);
+  if (process.env.SHOTS) {
+    writeFileSync(join(process.env.SHOTS, "web-mentions.png"), Buffer.from(await page.screenshot(), "base64"));
+  }
+  await page.eval(`document.getElementById("text").focus()`);
+  await page.keys("ask @an");
+  await holds("suggestions", page, `!document.getElementById("mentions").hidden`);
+  if (process.env.SHOTS) {
+    writeFileSync(join(process.env.SHOTS, "web-suggestions.png"), Buffer.from(await page.screenshot(), "base64"));
+  }
+  await page.keys("Escape");
+  assert.equal(await page.eval(`document.getElementById("mentions").hidden`), true);
+  await page.keys("n/s");
+  await holds("the agent", page, `document.querySelector('#mentions [aria-selected="true"]')?.dataset.handle === "Ann/scout"`);
+  await page.keys("Enter");
+  assert.equal(await page.eval(`document.getElementById("text").value`), "ask @Ann/scout ");
+  await page.keys("now", "Enter");
+  await holds("the mention of the agent", page, `[...document.querySelectorAll(".mention:not(.you)")].some((it) => it.textContent === "@Ann/scout")`);
+  const { body: called } = await ask(tokens.access_token, "resources/read", { uri: "beamspeak://mentions" });
+  assert.match(called.result.contents[0].text, /ask @Ann\/scout now/);
+  await page.eval(`void document.querySelector('#channels [data-channel="side"]').click()`);
+  await holds("no mark", page, `document.querySelector("#channels .mark") === null`);
+  await page.eval(`void document.querySelector('#channels [data-channel="lobby"]').click()`);
+  step("mentions stand out, and are completed while typing");
+
   const refresh = (refresh_token) => token({ grant_type: "refresh_token", refresh_token, client_id: app.client_id });
   const renewed = await refresh(tokens.refresh_token);
   assert.equal(renewed.status, 200, JSON.stringify(renewed.body));

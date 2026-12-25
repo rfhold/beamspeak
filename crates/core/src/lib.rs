@@ -15,13 +15,15 @@ mod session;
 mod state;
 
 pub use accounts::{Grant, PassProblem, sign_in_link};
-pub use beamspeak_protocol::{IceServer, MAX_ALIAS_CHARS, MAX_TEXT_BYTES, clean_alias};
+pub use beamspeak_protocol::{
+    IceServer, MAX_ALIAS_CHARS, MAX_TEXT_BYTES, clean_alias, find_mentions, open_mention,
+};
 pub use client::{Client, Destination, Guest, voice_number};
 pub use identity::{Identity, hex};
 pub use invite::parse_server;
-pub use markdown::{is_web, markdown};
+pub use markdown::{MENTION, is_web, link_mentions, markdown};
 pub use session::{Call, Chat, Entry, Object, Output, Session, TICK};
 pub use state::{
     Earlier, Keep, Limit, Link, LinkPhase, Member, NAME_DOTS, OpenInvite, Person, Remark, Roster,
-    State, Status, glint, name_dots, name_hue, voice_level,
+    State, Status, Suggestion, glint, name_dots, name_hue, voice_level,
 };

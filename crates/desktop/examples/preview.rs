@@ -15,7 +15,7 @@ use gpui_kit::{AnyWindowHandle, HeadlessAppContext, px, size};
 const HOME: &str = "ws://127.0.0.1:8080";
 const THERE: &str = "ws://b";
 
-const CHAT: [(&str, &str); 6] = [
+const CHAT: [(&str, &str); 8] = [
     (
         "3fa1c2d4",
         "Morning! Does the **new build** work for everyone?",
@@ -40,6 +40,8 @@ const CHAT: [(&str, &str); 6] = [
         "7bd05e11",
         "![tracker](https://example.com/pixel.png) <img src=x onerror=alert(1)> ~~old~~",
     ),
+    ("c91e07ab", "Can @robin/helper take a look, or @Zoe?"),
+    ("c91e07ab", "And **@robin**, `@robin` is you."),
 ];
 
 fn main() -> gpui_kit::Result<()> {
@@ -97,6 +99,7 @@ fn main() -> gpui_kit::Result<()> {
         ("voice", 1080., Some(state.clone())),
         ("quiet", 1080., Some(quiet)),
         ("limits", 1080., Some(state.clone())),
+        ("mentions", 1080., Some(state.clone())),
         ("offline", 640., Some(offline)),
         ("members", 1080., Some(owner.clone())),
         ("elsewhere", 1080., Some(elsewhere)),
@@ -128,6 +131,9 @@ fn state() -> State {
         server: HOME.into(),
         status: Status::Online,
         channel: "lobby".into(),
+        handle: "Robin".into(),
+        mentioned: ["music".to_string()].into(),
+        writers: ["Zoe", "Robin/helper", "Zack"].map(String::from).into(),
         in_voice: true,
         speaking: true,
         audio: "microphone live".into(),
@@ -183,6 +189,7 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
                 name: name.into(),
                 text: text.into(),
                 timestamp_ms: 1_800_000_000_000 + index * 60_000,
+                mentions: text.contains("**@robin").then(|| "Robin".into()),
             };
             let channel = "lobby".into();
             let server = server.clone();
@@ -203,6 +210,13 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
     if path.ends_with("limits.png") {
         cx.run_until_parked();
         cx.update_window(window, |_, window, cx| window.click("keep", cx))?;
+    }
+    if path.ends_with("mentions.png") {
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("ask @z", cx)
+        })?;
     }
     if managing {
         let page = if path.ends_with("servers.png") {

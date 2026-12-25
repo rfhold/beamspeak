@@ -105,7 +105,8 @@
     </div>
     <div id="captions" role="log" aria-label="Captions"></div>
     <form id="composer">
-      <textarea id="text" rows="1" aria-label="Message" aria-describedby="hint"></textarea>
+      <ul id="mentions" role="listbox" aria-label="People to mention" hidden></ul>
+      <textarea id="text" rows="1" aria-label="Message" aria-describedby="hint" aria-autocomplete="list" aria-controls="mentions"></textarea>
       <button id="send" title="Send" aria-label="Send" disabled><i class="icon send"></i></button>
       <p id="hint"></p>
     </form>

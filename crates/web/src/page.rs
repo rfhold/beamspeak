@@ -15,7 +15,7 @@ use web_sys::{
 };
 
 use crate::dom::{create, document, get, listen, set, set_text};
-use crate::{markdown, menu};
+use crate::{markdown, mention, menu};
 
 const MAX_ROWS: u32 = 10_000;
 
@@ -251,9 +251,14 @@ impl Page {
             show_keep(state.keep);
         }
         self.voice = Some(voice.clone());
-        let is_here =
-            |old: State| (old.server, old.channel) == (state.server.clone(), state.channel.clone());
-        if !old.is_some_and(is_here) {
+        for channel in &state.mentioned {
+            self.list_channel(channel);
+        }
+        let is_same = |old: State| {
+            (&old.server, &old.channel, &old.mentioned)
+                == (&state.server, &state.channel, &state.mentioned)
+        };
+        if !old.is_some_and(is_same) {
             // It may be one that the server's owner removed from the list.
             self.list_channel(&state.channel);
             self.show_place(state);
@@ -311,10 +316,20 @@ impl Page {
             }
             append(&button, &create("i", "icon hash"));
             append(&button, &labelled("span", "", channel));
+            if state.mentioned.contains(channel) {
+                let mark = create("i", "mark");
+                set(&mark, "title", "Someone mentioned you");
+                append(&button, &mark);
+                append(
+                    &button,
+                    &labelled("span", "unseen", ", someone mentioned you"),
+                );
+            }
             let item = create("li", "");
             append(&item, &button);
             append(&list, &item);
         }
+        mention::hide();
         set_text(&get("title"), name);
         get::<HtmlTextAreaElement>("text").set_placeholder(&format!("Message #{name}"));
         let shown = (server.clone(), name.clone());
@@ -594,6 +609,12 @@ impl Page {
         sure.then_some(limit)
     }
 
+    pub fn offer_mentions(&self) {
+        if let Some(state) = &self.state {
+            mention::offer(state);
+        }
+    }
+
     /// Shows whether the message being written can be sent.
     pub fn check_message(&self) -> bool {
         let length = get::<HtmlTextAreaElement>("text").value().trim().len();
@@ -741,12 +762,13 @@ fn show_keep(keep: Option<Keep>) {
 }
 
 fn row(entry: &Entry, heading: bool) -> Element {
-    let (name, text, timestamp_ms) = match entry {
+    let (name, text, timestamp_ms, mentions) = match entry {
         Entry::Message {
             name,
             text,
             timestamp_ms,
-        } => (name, text, *timestamp_ms),
+            mentions,
+        } => (name, text, *timestamp_ms, mentions.as_deref()),
         Entry::Notice(text) => {
             let row = create("div", "row");
             append(&row, &labelled("p", "notice", text));
@@ -763,7 +785,10 @@ fn row(entry: &Entry, heading: bool) -> Element {
         append(&author, &labelled("time", "", &time(timestamp_ms)));
         append(&row, &author);
     }
-    append(&row, &markdown::draw(text));
+    if mentions.is_some() {
+        let _ = row.class_list().add_1("called");
+    }
+    append(&row, &markdown::draw(text, mentions));
     row
 }
 
@@ -865,6 +890,11 @@ fn named(name: &str) -> Member {
     }
 }
 
+/// The dots that go with someone's name.
+pub fn person_dots(name: &str) -> Element {
+    avatar(&named(name))
+}
+
 fn avatar(member: &Member) -> Element {
     let class = if member.speaking {
         "avatar speaking"
@@ -922,13 +952,13 @@ fn label_button(button: &Element, class: &str, icon: &str, label: &str) {
     append(button, &labelled("span", "", label));
 }
 
-fn labelled(tag: &str, class: &str, text: &str) -> Element {
+pub fn labelled(tag: &str, class: &str, text: &str) -> Element {
     let element = create(tag, class);
     element.set_text_content(Some(text));
     element
 }
 
-fn append(parent: &Element, child: &Element) {
+pub fn append(parent: &Element, child: &Element) {
     parent.append_child(child).expect("valid child");
 }
 

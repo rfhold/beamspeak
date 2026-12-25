@@ -9,6 +9,7 @@ mod chat;
 mod dots;
 mod log;
 mod members;
+mod mention;
 mod people;
 mod servers;
 mod sidebar;

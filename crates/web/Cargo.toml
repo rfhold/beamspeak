@@ -21,6 +21,7 @@ version = "0.3"
 features = [
     "Clipboard",
     "CssStyleDeclaration",
+    "DomTokenList",
     "Document",
     "Element",
     "Event",

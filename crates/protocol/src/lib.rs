@@ -3,6 +3,7 @@
 //! Everything under `src/gen` is generated from `proto/` by `buf generate`.
 
 use std::net::Ipv6Addr;
+use std::ops::Range;
 
 mod generated {
     include!("gen/mod.rs");
@@ -89,24 +90,34 @@ pub fn is_name(text: &str) -> bool {
 /// The handles that a text mentions, without the `@` in front: `NAME` for a
 /// person, `NAME/AGENT` for an agent of theirs.
 pub fn mentions(text: &str) -> Vec<&str> {
-    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    let mut found = Vec::new();
+    for range in find_mentions(text) {
+        let handle = &text[range][1..];
+        if !found.contains(&handle) {
+            found.push(handle);
+        }
+    }
+    found
+}
+
+/// Where a text mentions someone, each with the `@` in front.
+pub fn find_mentions(text: &str) -> Vec<Range<usize>> {
     // Up to the end of the name that starts at `from`.
     let name = |from: usize| {
         let rest = &text[from..];
-        let word = &rest[..rest.find(|c| !part(c)).unwrap_or(rest.len())];
+        let word = &rest[..rest.find(|c| !in_name(c)).unwrap_or(rest.len())];
         let word = word.trim_end_matches(['-', '_']);
         is_name(word).then_some(from + word.len())
     };
     let mut found = Vec::new();
     let mut from = 0;
     while let Some(at) = text[from..].find('@') {
-        let start = from + at + 1;
-        from = start;
-        // Not in the middle of an email address.
-        if text[..start - 1].ends_with(|c: char| c.is_alphanumeric() || c == '@') {
+        let start = from + at;
+        from = start + 1;
+        if !can_mention_after(&text[..start]) {
             continue;
         }
-        let Some(mut end) = name(start) else {
+        let Some(mut end) = name(from) else {
             continue;
         };
         if text[end..].starts_with('/')
@@ -115,11 +126,27 @@ pub fn mentions(text: &str) -> Vec<&str> {
             end = agent;
         }
         from = end;
-        if !found.contains(&&text[start..end]) {
-            found.push(&text[start..end]);
-        }
+        found.push(start..end);
     }
     found
+}
+
+/// What is there so far of a mention that ends with this text, without the `@`.
+pub fn open_mention(text: &str) -> Option<&str> {
+    let (before, typed) = text.rsplit_once('@')?;
+    let fits = typed.chars().all(|c| in_name(c) || c == '/');
+    (fits && can_mention_after(before)).then_some(typed)
+}
+
+fn in_name(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
+}
+
+/// Whether an `@` after this is neither in an email address nor in a link.
+fn can_mention_after(before: &str) -> bool {
+    let word = before.rsplit(char::is_whitespace).next();
+    !before.ends_with(|c: char| c.is_alphanumeric() || c == '@')
+        && !word.is_some_and(|word| word.contains("://"))
 }
 
 /// The part of a server's URL that logins are bound to: `host:port`.
@@ -226,9 +253,25 @@ mod tests {
             ("(@ann) @ann", vec!["ann"]),
             ("mail me@example.com", vec![]),
             ("@ @a @@ann é@ann", vec![]),
+            ("https://a.example/@ann (@bob)", vec!["bob"]),
             ("@ann-- and @ann@", vec!["ann"]),
         ] {
             assert_eq!(mentions(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn mentions_can_be_completed() {
+        for (text, typed) in [
+            ("@", Some("")),
+            ("hi @an", Some("an")),
+            ("(@ann/cl", Some("ann/cl")),
+            ("hi @ann ", None),
+            ("me@exa", None),
+            ("https://a.example/@an", None),
+            ("hi", None),
+        ] {
+            assert_eq!(open_mention(text), typed, "{text}");
         }
     }
 }

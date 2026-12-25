@@ -111,7 +111,9 @@ nearby in the 3D client are never kept.
 
 On servers with accounts and a store, `@NAME` in a message leaves a copy with
 that person, and people can write to each other in private, up to ten at once.
-Both are kept for 30 days unless those whom it concerns choose otherwise.
+Both are kept for 30 days unless those whom it concerns choose otherwise. The web
+and desktop clients suggest names after an `@`, highlight messages that mention
+you, and mark other channels where someone did.
 
 Whoever runs the server can read what it keeps, private or not.
 

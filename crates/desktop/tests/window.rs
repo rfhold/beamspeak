@@ -105,6 +105,7 @@ fn chat(text: &str) -> Chat {
             name: "3fa1c2d4".into(),
             text: text.into(),
             timestamp_ms: 0,
+            mentions: None,
         },
         earlier: false,
     }
@@ -152,6 +153,38 @@ fn leaving_for_3d() {
     assert_eq!(tester.command(), Some(Command::VisitIn3d));
     tester.act(|window, cx| window.click("connect", cx));
     assert!(matches!(tester.command(), Some(Command::Connect { .. })));
+}
+
+#[test]
+fn mentions_are_completed_with_keys_or_the_mouse() {
+    let mut tester = Tester::online();
+    let writers = ["Bob", "Ann/bot", "Bobby"].map(String::from).into();
+    let state = State {
+        handle: "Ann".into(),
+        writers,
+        mentioned: ["later".to_string()].into(),
+        ..state()
+    };
+    tester.update(at(&state));
+    tester.act(|window, cx| window.input("hi @bo", cx));
+    // Bob, Bobby, and then the bot.
+    tester.act(|window, cx| window.press("down", cx));
+    tester.act(|window, cx| window.press("enter", cx));
+    assert_eq!(tester.command(), None);
+    tester.act(|window, cx| window.input("and @bot", cx));
+    tester.act(|window, cx| window.click(("suggestion", 0usize), cx));
+    tester.act(|window, cx| window.press("enter", cx));
+    let sent = Command::Say("hi @Bobby and @Ann/bot".into());
+    assert_eq!(tester.command(), Some(sent));
+
+    tester.act(|window, cx| window.input("@bo", cx));
+    tester.act(|window, cx| window.press("escape", cx));
+    tester.act(|window, cx| window.press("enter", cx));
+    assert_eq!(tester.command(), Some(Command::Say("@bo".into())));
+
+    // The channel is listed because of the mention.
+    tester.act(|window, cx| window.click(("channel", 2usize), cx));
+    assert_eq!(tester.command(), Some(Command::Join("later".into())));
 }
 
 #[test]

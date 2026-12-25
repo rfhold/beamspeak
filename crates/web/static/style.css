@@ -212,6 +212,8 @@ i.busy::after { content: none; }
 /* Bare until it is used; the caret shows that it has focus. */
 #new-channel input { padding: 0 6px; background: none; border: 0; outline: 0; }
 
+#channels .mark { flex: none; margin-left: auto; padding: 0 0.4rem; border-radius: 6px; background: var(--you); color: #000; font: 500 0.75rem/1.25rem Noto Sans, system-ui, sans-serif; }
+#channels .mark::before { content: "@"; }
 #managing { flex: none; padding: 0.5rem; border-top: 1px solid var(--border); }
 #managing button { width: 100%; height: 34px; gap: 0.6rem; justify-content: start; padding: 0 0.5rem 0 0.75rem; font-size: 1rem; color: var(--muted); background: none; border: 0; }
 #managing button:hover { color: var(--bright); background: var(--hover); }
@@ -320,6 +322,10 @@ i.busy::after { content: none; }
 .body li > ul, .body li > ol { margin-top: 0.1rem; }
 .body blockquote { padding-left: 0.7rem; border-left: 2px dotted var(--faint); color: var(--muted); }
 .body hr { width: 100%; border: 0; border-top: 2px dotted var(--faint); }
+/* Those of the user are as bright as what they can do. */
+.mention { padding: 0.05rem 0.3rem; font-weight: 500; color: var(--bright); background: var(--border); border-radius: 6px; box-decoration-break: clone; }
+.mention.you { color: #000; background: var(--you); }
+.row.called { margin-left: -1.25rem; padding-left: 1.25rem; background: rgb(from var(--you) r g b / 0.07); box-shadow: inset 3px 0 var(--you); }
 .body code { padding: 0.1rem 0.25rem; font: 0.85em Noto Sans Mono, ui-monospace, monospace; background: var(--hover); border-radius: 4px; }
 .body pre {
   position: relative; padding: 0.4rem 0.75rem; overflow-x: auto; overflow-wrap: normal; tab-size: 4;
@@ -348,7 +354,14 @@ i.busy::after { content: none; }
 #captions p:last-child { margin-bottom: 0.5rem; padding-bottom: 6px; border-radius: 0 0 10px 10px; }
 #captions p:only-child { border-radius: 10px; }
 #captions strong { color: hsl(var(--hue, 0) 50% 75%); }
-#composer { flex: none; display: grid; grid-template-columns: 1fr auto; align-items: end; gap: 6px 0.5rem; padding: 3px 1.25rem 0.75rem; }
+#composer { position: relative; flex: none; display: grid; grid-template-columns: 1fr auto; align-items: end; gap: 6px 0.5rem; padding: 3px 1.25rem 0.75rem; }
+#mentions { position: absolute; z-index: 10; bottom: calc(100% + 1px); left: 1.25rem; width: min(22rem, 100% - 2.5rem); padding: 4px; background: var(--plate); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 8px 24px #000; font-size: 0.875rem; }
+#mentions li { display: flex; align-items: center; gap: 0.6rem; padding: 0.25rem 0.5rem; border-radius: 8px; cursor: pointer; }
+#mentions li:hover { background: var(--hover); }
+#mentions li[aria-selected="true"] { background: var(--border); }
+#mentions .avatar { width: 26px; height: 26px; border: 0; border-radius: 8px; }
+#mentions :is(strong, small) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#mentions small { flex: none; max-width: 40%; margin-left: auto; font-size: 0.75rem; color: var(--muted); }
 /* Grows to eight lines, then scrolls. */
 #text { display: block; field-sizing: content; max-height: calc(10rem + 18px); padding: 8px 10px; resize: none; }
 #send { width: calc(1.25rem + 18px); height: calc(1.25rem + 18px); padding: 0; }

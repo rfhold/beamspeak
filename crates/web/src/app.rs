@@ -13,8 +13,8 @@ use wasm_bindgen::JsCast;
 use web_sys::{Element, Event, HtmlInputElement, KeyboardEvent};
 
 use crate::dom::{get, listen, set_text};
-use crate::menu;
 use crate::page::{self, Page, View};
+use crate::{mention, menu};
 
 const DEFAULT_CHANNEL: &str = "lobby";
 
@@ -120,7 +120,23 @@ impl Handle {
             }
         });
         on("text", "input", |app| {
-            app.0.borrow().page.check_message();
+            let app = app.0.borrow();
+            app.page.check_message();
+            app.page.offer_mentions();
+        });
+        // The caret may be elsewhere now.
+        on("text", "click", |_| mention::hide());
+        on("text", "blur", |_| mention::hide());
+        let app = self.clone();
+        listen("mentions", "mousedown", move |event: Event| {
+            // The message keeps the focus.
+            event.prevent_default();
+            let target = event.target().map(|it| it.unchecked_into::<Element>());
+            let option = target.and_then(|it| it.closest("li").ok()?);
+            if option.is_some() {
+                mention::complete(option.as_ref());
+                app.0.borrow().page.check_message();
+            }
         });
         on("latest", "click", |app| {
             app.0.borrow().page.scroll_to_latest();
@@ -171,8 +187,25 @@ impl Handle {
         });
         let app = self.clone();
         listen("text", "keydown", move |event: KeyboardEvent| {
-            // While composing, Enter accepts what an input method suggests.
-            if event.key() == "Enter" && !event.shift_key() && !event.is_composing() {
+            // While composing, keys are for the input method.
+            if event.is_composing() {
+                return;
+            }
+            let key = event.key();
+            if mention::is_open() {
+                match &*key {
+                    "ArrowDown" | "ArrowUp" => mention::turn(key == "ArrowDown"),
+                    "Enter" | "Tab" if !event.shift_key() => {
+                        mention::complete(None);
+                        app.0.borrow().page.check_message();
+                    }
+                    "Escape" => mention::hide(),
+                    "ArrowLeft" | "ArrowRight" | "Home" | "End" => return mention::hide(),
+                    _ => return,
+                }
+                return event.prevent_default();
+            }
+            if key == "Enter" && !event.shift_key() {
                 event.prevent_default();
                 app.say();
             }
