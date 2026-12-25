@@ -226,28 +226,39 @@ impl Hub {
         }
     }
 
-    /// Changes an object if `id` may do that and `approve` has no objection.
-    pub fn change_object(
+    /// Whether `id` may change this object.
+    pub fn may_change(
         &mut self,
-        update: pb::ObjectPublish,
+        update: &pb::ObjectPublish,
         id: &str,
         is_owner: impl Fn(&[u8; 32]) -> bool,
-        approve: impl Fn(&str, &[u8]) -> Result<(), Refusal>,
     ) -> Result<(), Refusal> {
         let objects = self.objects.get(&update.scope);
         let known = objects.and_then(|it| it.get(&update.name));
         if !known.is_some_and(|it| it.everywhere) {
             self.member(&update.scope, id)?;
         }
-        let objects = self.objects.get_mut(&update.scope);
-        let Some(object) = objects.and_then(|it| it.get_mut(&update.name)) else {
+        let objects = self.objects.get(&update.scope);
+        let Some(object) = objects.and_then(|it| it.get(&update.name)) else {
             return refuse("unknown_object", "there is no such thing here");
         };
         let may_change = |client: &Client| !object.owners_only || is_owner(&client.user);
         if !self.clients.get(id).is_some_and(may_change) {
             return refuse("not_allowed", "only the server's owners may change that");
         }
-        approve(&update.name, &update.value)?;
+        Ok(())
+    }
+
+    /// Changes an object and tells everyone whom it concerns.
+    pub fn change_object(
+        &mut self,
+        update: pb::ObjectPublish,
+        is_owner: impl Fn(&[u8; 32]) -> bool,
+    ) {
+        let objects = self.objects.get_mut(&update.scope);
+        let Some(object) = objects.and_then(|it| it.get_mut(&update.name)) else {
+            return;
+        };
         object.value = update.value.into();
         object.changed = Instant::now();
         let event = |is_owner| encode(0, object.event(&update.scope, &update.name, is_owner));
@@ -264,7 +275,6 @@ impl Hub {
                 client.outbox.push(frame.clone());
             }
         }
-        Ok(())
     }
 
     /// Passes on an utterance to those who would hear it: everyone if nobody

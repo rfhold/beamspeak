@@ -1,44 +1,21 @@
 use std::path::Path;
-use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use anyhow::{Context, Result, bail, ensure};
+use beamspeak_store::{ABSENT, ATTEMPTS, Store as Values};
+use serde::{Deserialize, Serialize};
 use webauthn_rs::prelude::{Passkey, Uuid};
 
+use crate::import;
+
 /// The ones linked first make room for more.
-const MAX_DEVICES: i64 = 50;
+const MAX_DEVICES: usize = 50;
 
-const SCHEMA: &str = "
-    PRAGMA journal_mode = WAL;
-    PRAGMA foreign_keys = ON;
-    CREATE TABLE IF NOT EXISTS accounts (
-        id BLOB PRIMARY KEY,
-        name TEXT NOT NULL,
-        blocked INTEGER NOT NULL DEFAULT 0
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS passkeys (
-        id BLOB PRIMARY KEY,
-        account BLOB NOT NULL REFERENCES accounts,
-        passkey TEXT NOT NULL,
-        added INTEGER NOT NULL
-    ) STRICT;
-    CREATE INDEX IF NOT EXISTS passkeys_by_account ON passkeys (account);
-    CREATE TABLE IF NOT EXISTS devices (
-        key BLOB PRIMARY KEY,
-        account BLOB NOT NULL REFERENCES accounts,
-        name TEXT NOT NULL,
-        added INTEGER NOT NULL
-    ) STRICT;
-    CREATE INDEX IF NOT EXISTS devices_by_account ON devices (account);
-    CREATE TABLE IF NOT EXISTS recoveries (
-        code TEXT PRIMARY KEY,
-        account BLOB NOT NULL REFERENCES accounts,
-        expires INTEGER NOT NULL
-    ) STRICT;";
-
-/// Keeps everything in one SQLite file. Several programs may use it at once.
-pub struct Store(Mutex<Connection>);
+/// Everything about an account is one value, so that it changes all at once.
+/// Other values lead there from its passkeys, devices and recovery codes. They
+/// count only if the account agrees.
+#[derive(Clone)]
+pub struct Store(Values);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Account {
@@ -47,15 +24,34 @@ pub struct Account {
     pub blocked: bool,
 }
 
+/// In the order in which they were added, as are the lists in it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Record {
+    pub name: String,
+    pub blocked: bool,
+    pub passkeys: Vec<StoredPasskey>,
+    pub devices: Vec<Device>,
+    pub recovery: Option<Recovery>,
+}
+
+/// Times are Unix time in seconds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredPasskey {
     pub passkey: Passkey,
     pub added: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Device {
     pub key: [u8; 32],
     pub name: String,
     pub added: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Recovery {
+    pub code: String,
+    pub expires: i64,
 }
 
 /// How passkeys refer to an account. They have no room for all of it.
@@ -75,196 +71,387 @@ pub fn parse_hex(text: &str) -> Option<Vec<u8>> {
     (0..text.len()).step_by(2).map(byte).collect()
 }
 
+fn parse_id(text: &str) -> Option<[u8; 32]> {
+    parse_hex(text)?.try_into().ok()
+}
+
 fn seconds(time: SystemTime) -> i64 {
     time.duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
 }
 
-fn read_account(row: &Row) -> rusqlite::Result<Account> {
-    Ok(Account {
-        id: row.get(0)?,
-        name: row.get(1)?,
-        blocked: row.get(2)?,
-    })
+fn account_key(id: &[u8; 32]) -> String {
+    format!("account.{}", hex(id))
+}
+
+fn passkey_key(id: &[u8]) -> String {
+    format!("passkey.{}", hex(id))
+}
+
+fn device_key(key: &[u8]) -> String {
+    format!("device.{}", hex(key))
+}
+
+impl Record {
+    fn account(&self, id: [u8; 32]) -> Account {
+        Account {
+            id,
+            name: self.name.clone(),
+            blocked: self.blocked,
+        }
+    }
+
+    /// The values that should lead to it.
+    fn leads(&self) -> Vec<String> {
+        let passkeys = self.passkeys.iter().map(|it| passkey_key(it.id()));
+        let devices = self.devices.iter().map(|it| device_key(&it.key));
+        passkeys.chain(devices).collect()
+    }
+}
+
+impl StoredPasskey {
+    fn new(passkey: &Passkey) -> Self {
+        Self {
+            passkey: passkey.clone(),
+            added: seconds(SystemTime::now()),
+        }
+    }
+
+    fn id(&self) -> &[u8] {
+        self.passkey.cred_id().as_ref()
+    }
 }
 
 impl Store {
-    pub fn open(path: &Path) -> Result<Self> {
-        let connection = Connection::open(path)?;
-        connection.busy_timeout(Duration::from_secs(5))?;
-        connection.execute_batch(SCHEMA)?;
-        Ok(Self(Mutex::new(connection)))
+    /// At a place as in [`beamspeak_store::Store::open`]. Takes over the
+    /// accounts in the database at `old`, if there is one, the first time.
+    pub async fn open(place: &str, old: &Path) -> Result<Self> {
+        let store = Self(Values::open(place).await?);
+        let done = "imported.accounts";
+        if old.exists() && store.0.get(done).await?.is_none() {
+            let accounts = import::read(old).with_context(|| old.display().to_string())?;
+            for (id, record) in &accounts {
+                for lead in record.leads() {
+                    store.0.put(&lead, hex(id).as_bytes(), ABSENT, None).await?;
+                }
+                let value = serde_json::to_vec(record)?;
+                store.0.put(&account_key(id), &value, ABSENT, None).await?;
+            }
+            store.0.set(done, b"").await?;
+            println!("took over {} accounts", accounts.len());
+        }
+        Ok(store)
     }
 
-    fn find(&self, condition: &str, value: impl rusqlite::ToSql) -> Result<Option<Account>> {
-        let query = format!("SELECT id, name, blocked FROM accounts WHERE {condition}");
-        let connection = self.0.lock().unwrap();
-        let found = connection.query_row(&query, [value], read_account);
-        Ok(found.optional()?)
+    async fn load(&self, id: &[u8; 32]) -> Result<Option<(Record, u64)>> {
+        let entry = self.0.get(&account_key(id)).await?;
+        let read = |entry: beamspeak_store::Entry| {
+            anyhow::Ok((serde_json::from_slice(&entry.value)?, entry.revision))
+        };
+        entry.map(read).transpose()
     }
 
-    pub fn account(&self, id: &[u8; 32]) -> Result<Option<Account>> {
-        self.find("id = ?1", id)
+    /// The account to which this other value leads.
+    async fn follow(&self, key: &str) -> Result<Option<([u8; 32], Record)>> {
+        let Some(entry) = self.0.get(key).await? else {
+            return Ok(None);
+        };
+        let id = std::str::from_utf8(&entry.value).ok().and_then(parse_id);
+        let id = id.with_context(|| format!("{key} leads nowhere"))?;
+        Ok(self.load(&id).await?.map(|(record, _)| (id, record)))
     }
 
-    /// Everyone, by name.
-    pub fn accounts(&self) -> Result<Vec<Account>> {
-        let connection = self.0.lock().unwrap();
-        let query = "SELECT id, name, blocked FROM accounts ORDER BY name, id";
-        let mut query = connection.prepare(query)?;
-        let accounts = query.query_map([], read_account)?;
-        Ok(accounts.collect::<rusqlite::Result<_>>()?)
+    /// Changes an account unless `change` returns `None`, and returns what that
+    /// does.
+    async fn change<T>(
+        &self,
+        id: &[u8; 32],
+        change: impl Fn(&mut Record) -> Option<T>,
+    ) -> Result<Option<T>> {
+        for _ in 0..ATTEMPTS {
+            let Some((mut record, revision)) = self.load(id).await? else {
+                return Ok(None);
+            };
+            let Some(result) = change(&mut record) else {
+                return Ok(None);
+            };
+            let value = serde_json::to_vec(&record)?;
+            let key = account_key(id);
+            let saved = self.0.put(&key, &value, revision, None).await?;
+            if saved.is_some() {
+                return Ok(Some(result));
+            }
+        }
+        bail!("an account keeps changing")
     }
 
-    pub fn add_account(&self, id: &[u8; 32], name: &str, passkey: &Passkey) -> Result<()> {
-        let mut connection = self.0.lock().unwrap();
-        let both = connection.transaction()?;
-        both.execute(
-            "INSERT INTO accounts (id, name) VALUES (?1, ?2)",
-            params![id, name],
-        )?;
-        insert_passkey(&both, id, passkey)?;
-        Ok(both.commit()?)
-    }
-
-    pub fn block(&self, id: &[u8; 32], blocked: bool) -> Result<()> {
-        let connection = self.0.lock().unwrap();
-        connection.execute(
-            "UPDATE accounts SET blocked = ?2 WHERE id = ?1",
-            params![id, blocked],
-        )?;
+    /// Removes a value that leads to this account.
+    async fn unlead(&self, key: &str, account: &[u8; 32]) -> Result<()> {
+        if let Some(entry) = self.0.get(key).await?
+            && entry.value == hex(account).as_bytes()
+        {
+            self.0.delete(key, entry.revision).await?;
+        }
         Ok(())
     }
 
-    pub fn passkeys(&self, account: &[u8; 32]) -> Result<Vec<StoredPasskey>> {
-        let connection = self.0.lock().unwrap();
-        let query = "SELECT passkey, added FROM passkeys WHERE account = ?1 ORDER BY added";
-        let mut query = connection.prepare(query)?;
-        let rows = query.query_map([account], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        rows.map(|row| {
-            let (passkey, added): (String, i64) = row?;
-            let passkey = serde_json::from_str(&passkey)?;
-            Ok(StoredPasskey { passkey, added })
+    pub async fn account(&self, id: &[u8; 32]) -> Result<Option<Account>> {
+        let found = self.load(id).await?;
+        Ok(found.map(|(record, _)| record.account(*id)))
+    }
+
+    /// Everyone, by name.
+    pub async fn accounts(&self) -> Result<Vec<Account>> {
+        let mut accounts = Vec::new();
+        for key in self.0.keys("account").await? {
+            let id = key.strip_prefix("account.").and_then(parse_id);
+            let id = id.with_context(|| format!("{key} is no account"))?;
+            accounts.extend(self.account(&id).await?);
+        }
+        accounts.sort_by(|a, b| (&a.name, a.id).cmp(&(&b.name, b.id)));
+        Ok(accounts)
+    }
+
+    pub async fn add_account(&self, id: &[u8; 32], name: &str, passkey: &Passkey) -> Result<()> {
+        let record = Record {
+            name: name.into(),
+            passkeys: vec![StoredPasskey::new(passkey)],
+            ..Default::default()
+        };
+        self.lead_from_passkey(id, passkey).await?;
+        let value = serde_json::to_vec(&record)?;
+        let added = self.0.put(&account_key(id), &value, ABSENT, None).await?;
+        ensure!(added.is_some(), "there is such an account");
+        Ok(())
+    }
+
+    /// Never takes a passkey from another account.
+    async fn lead_from_passkey(&self, account: &[u8; 32], passkey: &Passkey) -> Result<()> {
+        let key = passkey_key(passkey.cred_id().as_ref());
+        let account = hex(account);
+        let led = self.0.put(&key, account.as_bytes(), ABSENT, None).await?;
+        ensure!(led.is_some(), "there is such a passkey");
+        Ok(())
+    }
+
+    pub async fn block(&self, id: &[u8; 32], blocked: bool) -> Result<()> {
+        self.change(id, |record| {
+            record.blocked = blocked;
+            Some(())
         })
-        .collect()
+        .await?;
+        Ok(())
+    }
+
+    pub async fn passkeys(&self, account: &[u8; 32]) -> Result<Vec<StoredPasskey>> {
+        let found = self.load(account).await?;
+        Ok(found.map(|(it, _)| it.passkeys).unwrap_or_default())
     }
 
     /// A passkey and its account.
-    pub fn passkey(&self, id: &[u8]) -> Result<Option<([u8; 32], Passkey)>> {
-        let connection = self.0.lock().unwrap();
-        let query = "SELECT account, passkey FROM passkeys WHERE id = ?1";
-        let read = |row: &Row| Ok((row.get(0)?, row.get::<_, String>(1)?));
-        let found = connection.query_row(query, [id], read).optional()?;
-        let parse = |(account, passkey): ([u8; 32], String)| {
-            anyhow::Ok((account, serde_json::from_str(&passkey)?))
+    pub async fn passkey(&self, id: &[u8]) -> Result<Option<([u8; 32], Passkey)>> {
+        let Some((account, record)) = self.follow(&passkey_key(id)).await? else {
+            return Ok(None);
         };
-        found.map(parse).transpose()
+        let passkey = record.passkeys.into_iter().find(|it| it.id() == id);
+        Ok(passkey.map(|it| (account, it.passkey)))
     }
 
-    pub fn add_passkey(&self, account: &[u8; 32], passkey: &Passkey) -> Result<()> {
-        insert_passkey(&self.0.lock().unwrap(), account, passkey)
+    pub async fn add_passkey(&self, account: &[u8; 32], passkey: &Passkey) -> Result<()> {
+        self.lead_from_passkey(account, passkey).await?;
+        let added = self.change(account, |record| {
+            record.passkeys.push(StoredPasskey::new(passkey));
+            Some(())
+        });
+        added.await?.context("there is no such account")
     }
 
-    pub fn update_passkey(&self, passkey: &Passkey) -> Result<()> {
-        let text = serde_json::to_string(passkey)?;
-        let id: &[u8] = passkey.cred_id().as_ref();
-        let connection = self.0.lock().unwrap();
-        connection.execute(
-            "UPDATE passkeys SET passkey = ?2 WHERE id = ?1",
-            params![id, text],
-        )?;
+    pub async fn update_passkey(&self, account: &[u8; 32], passkey: &Passkey) -> Result<()> {
+        self.change(account, |record| {
+            let mut passkeys = record.passkeys.iter_mut();
+            let old = passkeys.find(|it| it.passkey.cred_id() == passkey.cred_id())?;
+            old.passkey = passkey.clone();
+            Some(())
+        })
+        .await?;
         Ok(())
     }
 
     /// Fails to remove the last one, and those of others.
-    pub fn remove_passkey(&self, account: &[u8; 32], id: &[u8]) -> Result<bool> {
-        let connection = self.0.lock().unwrap();
-        let removed = connection.execute(
-            "DELETE FROM passkeys WHERE account = ?1 AND id = ?2
-             AND (SELECT count(*) FROM passkeys WHERE account = ?1) > 1",
-            params![account, id],
-        )?;
-        Ok(removed == 1)
+    pub async fn remove_passkey(&self, account: &[u8; 32], id: &[u8]) -> Result<bool> {
+        let removed = self.change(account, |record| {
+            let index = record.passkeys.iter().position(|it| it.id() == id)?;
+            (record.passkeys.len() > 1).then(|| drop(record.passkeys.remove(index)))
+        });
+        let removed = removed.await?.is_some();
+        if removed {
+            self.unlead(&passkey_key(id), account).await?;
+        }
+        Ok(removed)
     }
 
-    pub fn devices(&self, account: &[u8; 32]) -> Result<Vec<Device>> {
-        let connection = self.0.lock().unwrap();
-        let query = "SELECT key, name, added FROM devices WHERE account = ?1 ORDER BY added";
-        let mut query = connection.prepare(query)?;
-        let devices = query.query_map([account], |row| {
-            Ok(Device {
-                key: row.get(0)?,
-                name: row.get(1)?,
-                added: row.get(2)?,
-            })
-        })?;
-        Ok(devices.collect::<rusqlite::Result<_>>()?)
+    pub async fn devices(&self, account: &[u8; 32]) -> Result<Vec<Device>> {
+        let found = self.load(account).await?;
+        Ok(found.map(|(it, _)| it.devices).unwrap_or_default())
     }
 
     /// The account that a device is linked to.
-    pub fn device_account(&self, key: &[u8; 32]) -> Result<Option<Account>> {
-        self.find("id = (SELECT account FROM devices WHERE key = ?1)", key)
+    pub async fn device_account(&self, key: &[u8; 32]) -> Result<Option<Account>> {
+        let found = self.follow(&device_key(key)).await?;
+        let found = found.filter(|(_, record)| record.devices.iter().any(|it| it.key == *key));
+        Ok(found.map(|(id, record)| record.account(id)))
     }
 
     /// Links a device, taking it from any other account.
-    pub fn link_device(&self, account: &[u8; 32], key: &[u8; 32], name: &str) -> Result<()> {
-        let now = seconds(SystemTime::now());
-        let mut connection = self.0.lock().unwrap();
-        let both = connection.transaction()?;
-        both.execute(
-            "INSERT OR REPLACE INTO devices (key, account, name, added) VALUES (?1, ?2, ?3, ?4)",
-            params![key, account, name, now],
-        )?;
-        both.execute(
-            "DELETE FROM devices WHERE account = ?1 AND key NOT IN
-             (SELECT key FROM devices WHERE account = ?1 ORDER BY added DESC, rowid DESC LIMIT ?2)",
-            params![account, MAX_DEVICES],
-        )?;
-        Ok(both.commit()?)
+    pub async fn link_device(&self, account: &[u8; 32], key: &[u8; 32], name: &str) -> Result<()> {
+        let device = Device {
+            key: *key,
+            name: name.into(),
+            added: seconds(SystemTime::now()),
+        };
+        let previous = self.device_account(key).await?;
+        let dropped = self.change(account, |record| {
+            record.devices.retain(|it| it.key != *key);
+            record.devices.push(device.clone());
+            let extra = record.devices.len().saturating_sub(MAX_DEVICES);
+            Some(record.devices.drain(..extra).collect::<Vec<_>>())
+        });
+        let dropped = dropped.await?.context("there is no such account")?;
+        let lead = device_key(key);
+        self.0.set(&lead, hex(account).as_bytes()).await?;
+        for device in dropped {
+            self.unlead(&device_key(&device.key), account).await?;
+        }
+        if let Some(previous) = previous.filter(|it| it.id != *account) {
+            self.remove_device(&previous.id, key).await?;
+        }
+        Ok(())
     }
 
-    pub fn remove_device(&self, account: &[u8; 32], key: &[u8]) -> Result<()> {
-        let connection = self.0.lock().unwrap();
-        connection.execute(
-            "DELETE FROM devices WHERE account = ?1 AND key = ?2",
-            params![account, key],
-        )?;
-        Ok(())
+    pub async fn remove_device(&self, account: &[u8; 32], key: &[u8]) -> Result<()> {
+        self.change(account, |record| {
+            record.devices.retain(|it| it.key != key);
+            Some(())
+        })
+        .await?;
+        self.unlead(&device_key(key), account).await
     }
 
     /// Makes a code that lets someone add a passkey to this account. Earlier
     /// ones stop working.
-    pub fn add_recovery(&self, account: &[u8; 32], expires: SystemTime) -> Result<String> {
+    pub async fn add_recovery(&self, account: &[u8; 32], expires: SystemTime) -> Result<String> {
         let code = hex(&crate::random()?);
-        let connection = self.0.lock().unwrap();
-        connection.execute("DELETE FROM recoveries WHERE account = ?1", [account])?;
-        connection.execute(
-            "INSERT INTO recoveries (code, account, expires) VALUES (?1, ?2, ?3)",
-            params![code, account, seconds(expires)],
-        )?;
+        let recovery = Recovery {
+            code: code.clone(),
+            expires: seconds(expires),
+        };
+        let left = expires.duration_since(SystemTime::now());
+        let left = left.unwrap_or_default() + Duration::from_secs(1);
+        let (key, id) = (recovery_key(&code)?, hex(account));
+        self.0.put(&key, id.as_bytes(), ABSENT, Some(left)).await?;
+        let added = self.change(account, |record| {
+            record.recovery = Some(recovery.clone());
+            Some(())
+        });
+        added.await?.context("there is no such account")?;
         Ok(code)
     }
 
-    pub fn recovery(&self, code: &str, now: SystemTime) -> Result<Option<Account>> {
-        let now = seconds(now);
-        let condition =
-            format!("id = (SELECT account FROM recoveries WHERE code = ?1 AND expires > {now})");
-        self.find(&condition, code)
+    pub async fn recovery(&self, code: &str, now: SystemTime) -> Result<Option<Account>> {
+        let Ok(key) = recovery_key(code) else {
+            return Ok(None);
+        };
+        let good = |it: &Recovery| it.code == code && it.expires > seconds(now);
+        let found = self.follow(&key).await?;
+        let found = found.filter(|(_, record)| record.recovery.as_ref().is_some_and(good));
+        Ok(found.map(|(id, record)| record.account(id)))
     }
 
-    pub fn spend_recovery(&self, code: &str) -> Result<bool> {
-        let connection = self.0.lock().unwrap();
-        Ok(connection.execute("DELETE FROM recoveries WHERE code = ?1", [code])? == 1)
+    /// Returns whether it was still good. Only one can succeed.
+    pub async fn spend_recovery(&self, account: &[u8; 32], code: &str) -> Result<bool> {
+        let spent = self.change(account, |record| {
+            record.recovery.take().filter(|it| it.code == code)
+        });
+        Ok(spent.await?.is_some())
     }
 }
 
-fn insert_passkey(connection: &Connection, account: &[u8; 32], passkey: &Passkey) -> Result<()> {
-    let id: &[u8] = passkey.cred_id().as_ref();
-    let text = serde_json::to_string(passkey)?;
-    connection.execute(
-        "INSERT INTO passkeys (id, account, passkey, added) VALUES (?1, ?2, ?3, ?4)",
-        params![id, account, text, seconds(SystemTime::now())],
-    )?;
-    Ok(())
+/// Codes come from links, so they may be anything.
+fn recovery_key(code: &str) -> Result<String> {
+    ensure!(parse_id(code).is_some(), "that is not a code");
+    Ok(format!("recovery.{code}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn store() -> (Store, [u8; 32], [u8; 32]) {
+        let store = Store(Values::memory().unwrap());
+        for (id, name) in [([1; 32], "Ann"), ([2; 32], "Bob")] {
+            let record = Record {
+                name: name.into(),
+                ..Default::default()
+            };
+            let value = serde_json::to_vec(&record).unwrap();
+            store.0.set(&account_key(&id), &value).await.unwrap();
+        }
+        (store, [1; 32], [2; 32])
+    }
+
+    #[tokio::test]
+    async fn a_device_belongs_to_one_account() {
+        let (store, ann, bob) = store().await;
+        let device = [9; 32];
+        store.link_device(&ann, &device, "Phone").await.unwrap();
+        store.link_device(&bob, &device, "Phone").await.unwrap();
+        let account = store.device_account(&device).await.unwrap().unwrap();
+        assert_eq!(account.name, "Bob");
+        assert!(store.devices(&ann).await.unwrap().is_empty());
+        // Too late, as it is not theirs any more.
+        store.remove_device(&ann, &device).await.unwrap();
+        assert!(store.device_account(&device).await.unwrap().is_some());
+        store.remove_device(&bob, &device).await.unwrap();
+        assert_eq!(store.device_account(&device).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn the_oldest_device_makes_room() {
+        let (store, ann, _) = store().await;
+        for i in 0..=MAX_DEVICES as u8 {
+            store.link_device(&ann, &[i; 32], "Phone").await.unwrap();
+        }
+        assert_eq!(store.devices(&ann).await.unwrap().len(), MAX_DEVICES);
+        assert_eq!(store.device_account(&[0; 32]).await.unwrap(), None);
+        assert!(store.device_account(&[1; 32]).await.unwrap().is_some());
+        assert_eq!(store.0.keys("device").await.unwrap().len(), MAX_DEVICES);
+    }
+
+    #[tokio::test]
+    async fn recovery_codes_work_once_and_only_the_latest() {
+        let (store, ann, _) = store().await;
+        let now = SystemTime::now();
+        let end = now + Duration::from_secs(60);
+        let old = store.add_recovery(&ann, end).await.unwrap();
+        let code = store.add_recovery(&ann, end).await.unwrap();
+        assert_eq!(store.recovery(&old, now).await.unwrap(), None);
+        assert_eq!(store.recovery("a.b *", now).await.unwrap(), None);
+        assert_eq!(store.recovery(&code, end).await.unwrap(), None);
+        let account = store.recovery(&code, now).await.unwrap().unwrap();
+        assert_eq!(account.id, ann);
+        assert!(!store.spend_recovery(&ann, &old).await.unwrap());
+        assert!(store.spend_recovery(&ann, &code).await.unwrap());
+        assert!(!store.spend_recovery(&ann, &code).await.unwrap());
+        assert_eq!(store.recovery(&code, now).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn accounts_are_listed_and_blocked() {
+        let (store, ann, bob) = store().await;
+        store.block(&bob, true).await.unwrap();
+        let accounts = store.accounts().await.unwrap();
+        let accounts: Vec<_> = accounts.iter().map(|it| (it.id, it.blocked)).collect();
+        assert_eq!(accounts, [(ann, false), (bob, true)]);
+    }
 }

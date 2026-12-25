@@ -21,7 +21,7 @@ trap cleanup EXIT
 url() { echo "ws://127.0.0.1:$((port + $1))"; }
 sed "s/:8080/:$port/; s/:8090/:$((port + 10))/; s/:8091/:$((port + 11))/; s/:8092/:$((port + 12))/" \
     crates/tower/examples/tower.json >"$work/tower.json"
-target/debug/beamspeak-server "127.0.0.1:$port" --tower "$work/tower.json" 2>"$work/home.log" &
+target/debug/beamspeak-server "127.0.0.1:$port" --tower="$work/tower.json" 2>"$work/home.log" &
 for neighbor in 10 11 12; do
     target/debug/beamspeak-server "127.0.0.1:$((port + neighbor))" 2>/dev/null &
 done

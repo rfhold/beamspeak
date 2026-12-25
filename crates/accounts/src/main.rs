@@ -16,6 +16,12 @@ struct Cli {
     #[arg(long, default_value = ".")]
     data: PathBuf,
 
+    /// Keep them here instead: in another SQLite file, or on NATS, as
+    /// `nats://HOST:PORT,HOST:PORT/BUCKET`. Those in the directory are taken
+    /// over once.
+    #[arg(long, value_name = "PLACE")]
+    store: Option<String>,
+
     /// The key that signs passes, which is created if missing. Whoever has it
     /// can be anyone. [default: issuer.key beside the accounts]
     #[arg(long, value_name = "FILE")]
@@ -81,8 +87,15 @@ async fn main() -> Result<()> {
         let path = path.unwrap_or_else(|| cli.data.join("issuer.key"));
         load_issuer(&path).with_context(|| path.display().to_string())
     };
-    let path = cli.data.join("accounts.db");
-    let store = || Store::open(&path).with_context(|| path.display().to_string());
+    let place = match &cli.store {
+        Some(place) => place.clone(),
+        None => {
+            let path = cli.data.join("accounts.sqlite");
+            path.to_str().context("the directory's name")?.into()
+        }
+    };
+    let old = cli.data.join("accounts.db");
+    let store = || Store::open(&place, &old);
     match cli.command {
         Command::PublicKey => println!("{}", hex(issuer()?.public_key().as_bytes())),
         Command::Serve(args) => {
@@ -92,7 +105,7 @@ async fn main() -> Result<()> {
                 servers: args.servers,
                 issuer: issuer()?,
             };
-            let app = app(config, store()?)?;
+            let app = app(config, store().await?)?;
             let listener = tokio::net::TcpListener::bind(args.addr).await?;
             println!("accounts: http://{}", listener.local_addr()?);
             tokio::select! {
@@ -101,7 +114,7 @@ async fn main() -> Result<()> {
             }
         }
         Command::List => {
-            for Account { id, name, blocked } in store()?.accounts()? {
+            for Account { id, name, blocked } in store().await?.accounts().await? {
                 println!(
                     "{} {name}{}",
                     hex(&id),
@@ -110,24 +123,27 @@ async fn main() -> Result<()> {
             }
         }
         Command::Recover { account, url } => {
-            let store = store()?;
-            let account = find(&store, &account)?;
-            let code = store.add_recovery(&account.id, SystemTime::now() + DAY)?;
+            let store = store().await?;
+            let account = find(&store, &account).await?;
+            let code = store
+                .add_recovery(&account.id, SystemTime::now() + DAY)
+                .await?;
             println!("For {}, once, within a day:", account.name);
             println!("{}/#recover={code}", url.trim_end_matches('/'));
         }
-        Command::Block { account } => block(&store()?, &account, true)?,
-        Command::Unblock { account } => block(&store()?, &account, false)?,
+        Command::Block { account } => block(&store().await?, &account, true).await?,
+        Command::Unblock { account } => block(&store().await?, &account, false).await?,
     }
     Ok(())
 }
 
-fn block(store: &Store, account: &str, blocked: bool) -> Result<()> {
-    store.block(&find(store, account)?.id, blocked)
+async fn block(store: &Store, account: &str, blocked: bool) -> Result<()> {
+    let account = find(store, account).await?;
+    store.block(&account.id, blocked).await
 }
 
-fn find(store: &Store, text: &str) -> Result<Account> {
-    let mut found = store.accounts()?;
+async fn find(store: &Store, text: &str) -> Result<Account> {
+    let mut found = store.accounts().await?;
     found.retain(|it| it.name == text || text.len() >= 8 && hex(&it.id).starts_with(text));
     match <[Account; 1]>::try_from(found) {
         Ok([account]) => Ok(account),

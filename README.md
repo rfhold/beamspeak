@@ -41,7 +41,7 @@ The tower needs a home server that knows the layout. This one has four servers
 in it, of which the other three can be started the same way on their ports:
 
 ```sh
-cargo run -p beamspeak-server -- --tower crates/tower/examples/tower.json --web-dir target/web
+cargo run -p beamspeak-server -- --tower=crates/tower/examples/tower.json --web-dir target/web
 cargo run -p beamspeak-server -- 127.0.0.1:8090
 cargo run --release -p beamspeak-spatial
 ```
@@ -65,11 +65,11 @@ on every server. Whoever leaves it empty goes by the name of their account, if
 the server uses accounts. Where two people in a channel share a name, both are shown with
 the start of their key.
 
-`--members FILE` makes a server that only its owners, and whoever they invite,
+`--members` makes a server that only its owners, and whoever they invite,
 can use. When it starts without an owner, it prints a link that makes one person
 the owner. In the desktop and browser clients, owners get a "Members" page, where
 they can invite people, cancel invites that nobody used yet, and remove anyone,
-connected or not. An invite link lets in one person within 7
+connected or not. It needs `--store FILE`, a SQLite file that keeps them. An invite link lets in one person within 7
 days. It opens the browser client, or can be entered as the server's address in
 any client.
 
@@ -98,10 +98,11 @@ what passkeys belong to: changing it makes all of them useless.
 
 ## Several servers
 
-With `--tower FILE`, a server offers others to everyone who connects to it. The
+With `--tower`, a server offers others to everyone who connects to it. The
 text clients list them down the left side, and the 3D client shows them as a
 tower. The first server you connect to is home, and it reaches the others for
-you, so only home ever sees your IP address. The file is created if missing.
+you, so only home ever sees your IP address. `--store FILE` keeps the list, and
+`--tower=FILE` begins with the one in a JSON file.
 
 Owners get a "Servers" page at home, where they add, rename, reorder and remove
 servers. Everyone sees the change at once.
@@ -116,7 +117,7 @@ Say that a friend runs `wss://friend.example`, and `wss://home.example` should
 list it:
 
 ```sh
-beamspeak-server --members members --public-url wss://friend.example \
+beamspeak-server --store friend.sqlite --members --public-url wss://friend.example \
   --trust-gateway wss://home.example
 ```
 
@@ -163,11 +164,12 @@ and below. They fade as you walk down a corridor, while rooms get louder near
 their doors. Being heard works the same way. People who use a server with the
 other clients stand around the table in the lobby or room of their channel.
 
-The tower file lists floors from the ground up, each with a server on the
+The file for `--tower=FILE` lists floors from the ground up, each with a server on the
 `left`, on the `right`, or both. Owners can rearrange it. With `--members` that is
 whoever used the first link; otherwise start the home server with `--owner KEY`,
 as printed by `beamspeak-desktop --show-key`.
-Everybody sees the change at once, and the file is updated.
+Everybody sees the change at once. The server keeps it in its `--store`, and
+leaves the file as it was.
 
 Everyone who wants to meet in a tower connects to the same home server. It
 reaches the other servers on their behalf, so those never see their IP

@@ -9,6 +9,7 @@ use beamspeak_pass::Issuer;
 use beamspeak_protocol as pb;
 use beamspeak_protocol::{Body, Envelope, Message, Signal};
 use beamspeak_server::{Config, Members, Server, Trust};
+use beamspeak_store::Store;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
@@ -619,6 +620,7 @@ async fn owners_change_where_a_gateway_leads() {
         scope: "tower".into(),
         name: "layout".into(),
         value: vec![],
+        lasts: true,
         owners_only: true,
         everywhere: true,
     };
@@ -659,12 +661,56 @@ async fn owners_change_where_a_gateway_leads() {
 }
 
 #[tokio::test]
+async fn objects_that_last_survive_a_restart() {
+    let store = Store::memory().unwrap();
+    let object = |name: &str, lasts| beamspeak_server::Object {
+        scope: "world".into(),
+        name: name.into(),
+        value: b"first".to_vec(),
+        lasts,
+        owners_only: false,
+        everywhere: true,
+    };
+    let config = || Config {
+        objects: vec![object("map", true), object("lift", false)],
+        store: Some(store.clone()),
+        ..Default::default()
+    };
+    let publish = |name: &str| {
+        Body::ObjectPublish(pb::ObjectPublish {
+            scope: "world".into(),
+            name: name.into(),
+            value: b"second".to_vec().into(),
+        })
+    };
+    let mut client = Client::login(&start(config()).await, &Identity::generate().unwrap()).await;
+    client.request(publish("map")).await.unwrap();
+    client.request(publish("lift")).await.unwrap();
+
+    let mut client = Client::login(&start(config()).await, &Identity::generate().unwrap()).await;
+    for _ in 0..2 {
+        let event = client.until(|body| match body {
+            Body::ObjectEvent(event) => Some(event),
+            _ => None,
+        });
+        let event = event.await;
+        let kept = if event.name == "map" {
+            "second"
+        } else {
+            "first"
+        };
+        assert_eq!(event.value, kept.as_bytes(), "{}", event.name);
+    }
+}
+
+#[tokio::test]
 async fn shared_objects_reach_everyone_and_respect_owners() {
     let owner = Identity::generate().unwrap();
     let object = |name: &str, owners_only| beamspeak_server::Object {
         scope: "world".into(),
         name: name.into(),
         value: b"first".to_vec(),
+        lasts: false,
         owners_only,
         everywhere: owners_only,
     };
@@ -815,14 +861,14 @@ async fn aliases_reach_newcomers_and_those_already_here() {
 
 #[tokio::test]
 async fn owners_invite_one_person_at_a_time() {
-    let path = std::env::temp_dir().join(format!("beamspeak-invites-{}", std::process::id()));
+    let store = Store::memory().unwrap();
     let owner = Identity::generate().unwrap();
-    let config = || Config {
-        members: Some(Members::open(&path).unwrap().into()),
+    let config = async || Config {
+        members: Some(Arc::new(Members::open(store.clone(), "").await.unwrap())),
         owners: [owner.public_key()].into(),
         ..Config::default()
     };
-    let url = start(config()).await;
+    let url = start(config().await).await;
     let invite = || Body::InviteCreate(pb::InviteCreate {});
     let mut host = Client::login(&url, &owner).await;
     host.send(invite()).await;
@@ -916,14 +962,13 @@ async fn owners_invite_one_person_at_a_time() {
     assert_eq!(refused.unwrap(), "invalid_invite");
 
     // Members stay members after a restart, with or without the spent code.
-    let url = start(config()).await;
+    let url = start(config().await).await;
     let mut client = attempt(&url, &guest, &code).await.ok().unwrap();
     let mut host = Client::login(&url, &owner).await;
     host.request(remove(guest.public_key())).await.unwrap();
     client.assert_thrown_out("removed").await;
     let refused = attempt(&url, &guest, "").await.err();
     assert_eq!(refused.unwrap(), "invite_required");
-    std::fs::remove_file(&path).unwrap();
 }
 
 #[tokio::test]

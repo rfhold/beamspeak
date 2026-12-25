@@ -3,10 +3,11 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { launch, sleep, until } from "./firefox.mjs";
+import { stored } from "./stored.mjs";
 
 const HOME = 18796;
 const FAR = 18806;
@@ -34,6 +35,7 @@ const hears = (target, what, hz = FAKE_MIC_HZ) => {
 
 const work = mkdtempSync(join(tmpdir(), "beamspeak-"));
 const file = join(work, "tower.json");
+const store = join(work, "store.sqlite");
 writeFileSync(file, JSON.stringify({
   floors: [
     { left: { name: "Home", url: url(HOME), rooms: ["general"] } },
@@ -49,7 +51,7 @@ let firefox, page;
 try {
   const far = run("target/debug/beamspeak-server", [`127.0.0.1:${FAR}`]);
   const home = run("target/debug/beamspeak-server", [
-    `127.0.0.1:${HOME}`, "--tower", file, "--owner", hex(user.x),
+    `127.0.0.1:${HOME}`, "--store", store, `--tower=${file}`, "--owner", hex(user.x),
     "--web-dir", "target/web", "--web-addr", `127.0.0.1:${WEB}`,
   ]);
   await until("servers", () => home.log.includes("web client") && far.log.includes("server"));
@@ -111,7 +113,7 @@ try {
   await page.keys("t");
   await page.drag([940, 125], [140, 125]);
   await page.keys("t");
-  const floors = () => JSON.parse(readFileSync(file, "utf8")).floors;
+  const floors = () => JSON.parse(stored(store, "object.tower.layout")).floors;
   await until("new order", () => floors()[1].left?.name === "Far", 10);
   assert.equal(floors()[1].right, undefined);
   assert.equal(floors()[0].left.name, "Home");
@@ -157,7 +159,7 @@ try {
   run("target/debug/beamspeak-server", [`127.0.0.1:${CLUB}`]);
   run("target/debug/beamspeak-server", [`127.0.0.1:${VAULT}`, "--allowlist", strangers]);
   const loft = run("target/debug/beamspeak-server", [
-    `127.0.0.1:${LOFT}`, "--tower", plan, "--web-dir", "target/web", "--web-addr", `127.0.0.1:${LOFT_WEB}`,
+    `127.0.0.1:${LOFT}`, `--tower=${plan}`, "--web-dir", "target/web", "--web-addr", `127.0.0.1:${LOFT_WEB}`,
   ]);
   await until("servers", () => loft.log.includes("web client"));
   const member = probe(url(CLUB), "--hz", "0");

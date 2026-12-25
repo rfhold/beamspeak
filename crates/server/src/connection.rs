@@ -222,7 +222,8 @@ async fn login(
     let key = public_key.to_bytes();
     let (user, expires) = shared
         .config
-        .admit(&key, &proof.address, &proof.pass, &proof.invite)?;
+        .admit(&key, &proof.address, &proof.pass, &proof.invite)
+        .await?;
 
     let id = Uuid::new_v4().to_string();
     let ready = pb::SessionReady {
@@ -313,7 +314,7 @@ impl Client {
             let quiet = matches!(body, Body::SpatialUpdate(_) | Body::GatewayData(_));
             // The other server has its own limits.
             let result = if matches!(body, Body::GatewayData(_)) || limiter.allow() {
-                self.handle(body)
+                self.handle(body).await
             } else {
                 refuse("rate_limited", "slow down")
             };
@@ -326,7 +327,7 @@ impl Client {
         }
     }
 
-    fn handle(&mut self, body: Body) -> Result<(), Refusal> {
+    async fn handle(&mut self, body: Body) -> Result<(), Refusal> {
         match body {
             Body::GatewayOpen(pb::GatewayOpen { tunnel, url }) => self.open_tunnel(tunnel, &url),
             Body::GatewayData(data) => self.send_through(data),
@@ -335,23 +336,29 @@ impl Client {
             }
             Body::PassRenewal(pb::PassRenewal { pass }) => {
                 let config = &self.shared.config;
-                let (user, expires) = config.admit(&self.key, &self.address, &pass, "")?;
+                let (user, expires) = config.admit(&self.key, &self.address, &pass, "").await?;
                 if user != self.member.user {
                     return refuse("other_user", "that pass belongs to another account");
                 }
                 self.expires = expires;
             }
-            Body::InviteCreate(_) => self.invite()?,
-            Body::InviteCancel(pb::InviteCancel { code }) => self.cancel_invite(&code)?,
-            Body::MemberRemove(pb::MemberRemove { user }) => self.remove(&user)?,
+            Body::InviteCreate(_) => self.invite().await?,
+            Body::InviteCancel(pb::InviteCancel { code }) => self.cancel_invite(&code).await?,
+            Body::MemberRemove(pb::MemberRemove { user }) => self.remove(&user).await?,
             Body::MembersRequest(_) => self.list_members()?,
             Body::Profile(profile) => {
                 self.publish(Body::Profile(profile))?;
                 if let Some(members) = &self.shared.config.members {
                     // Only the list of members lacks it if this fails.
                     let Member { user, alias, .. } = &self.member;
-                    let _ = members.set_alias(user, alias, SystemTime::now());
+                    let _ = members.set_alias(user, alias, SystemTime::now()).await;
                 }
+            }
+            Body::ObjectPublish(update) => {
+                if update.value.len() > MAX_OBJECT_BYTES {
+                    return refuse("invalid_object", "that is too large");
+                }
+                self.shared.change_object(update, &self.member.id).await?;
             }
             Body::RtcSignal(signal) if self.shared.relay.is_some() => {
                 self.connect_voice(&signal)?;
@@ -364,7 +371,6 @@ impl Client {
     /// Handles what concerns others in the same scopes.
     fn publish(&mut self, body: Body) -> Result<(), Refusal> {
         let shared = Arc::clone(&self.shared);
-        let is_owner = |user: &[u8; 32]| shared.config.is_owner(user);
         let mut hub = shared.hub.lock().unwrap();
         let id = &self.member.id;
         match body {
@@ -376,7 +382,8 @@ impl Client {
                 if self.scopes.len() == MAX_SCOPES {
                     return refuse("too_many_scopes", "leave another scope first");
                 }
-                hub.join(&scope, self.member.clone(), is_owner(&self.member.user));
+                let is_owner = shared.config.is_owner(&self.member.user);
+                hub.join(&scope, self.member.clone(), is_owner);
                 self.scopes.insert(scope);
                 Ok(())
             }
@@ -448,14 +455,6 @@ impl Client {
                 check_text(&update.text)?;
                 hub.utter(update, id, shared.config.range())
             }
-            Body::ObjectPublish(update) => {
-                if update.value.len() > MAX_OBJECT_BYTES {
-                    return refuse("invalid_object", "that is too large");
-                }
-                hub.change_object(update, id, is_owner, |name, value| {
-                    shared.approve(name, value)
-                })
-            }
             Body::RtcSignal(signal) => hub.pass_on(&self.scopes, id, signal),
             _ => refuse("unexpected", "clients do not send that"),
         }
@@ -476,7 +475,7 @@ impl Client {
     }
 
     /// Their connections end by themselves, at the next check.
-    fn remove(&self, user: &[u8]) -> Result<(), Refusal> {
+    async fn remove(&self, user: &[u8]) -> Result<(), Refusal> {
         let members = self.members()?;
         let Ok(user) = <[u8; 32]>::try_from(user) else {
             return refuse("invalid_user", "that is not a user");
@@ -484,14 +483,14 @@ impl Client {
         if self.shared.config.is_owner(&user) {
             return refuse("not_allowed", "owners cannot be removed");
         }
-        match members.remove(&user, SystemTime::now()) {
+        match members.remove(&user, SystemTime::now()).await {
             Ok(()) => Ok(()),
             Err(err) => refuse("not_removed", err.to_string()),
         }
     }
 
-    fn invite(&self) -> Result<(), Refusal> {
-        match self.members()?.invite(SystemTime::now()) {
+    async fn invite(&self) -> Result<(), Refusal> {
+        match self.members()?.invite(SystemTime::now()).await {
             Ok(invite) => {
                 self.member.outbox.send(0, Body::Invite(describe(invite)));
                 Ok(())
@@ -500,8 +499,8 @@ impl Client {
         }
     }
 
-    fn cancel_invite(&self, code: &str) -> Result<(), Refusal> {
-        match self.members()?.cancel(code, SystemTime::now()) {
+    async fn cancel_invite(&self, code: &str) -> Result<(), Refusal> {
+        match self.members()?.cancel(code, SystemTime::now()).await {
             Ok(()) => Ok(()),
             Err(err) => refuse("not_cancelled", err.to_string()),
         }

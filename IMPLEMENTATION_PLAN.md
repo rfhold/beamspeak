@@ -57,6 +57,24 @@ WebRTC (packets in), the audio thread (sound out) and that loop (volume).
 On the server, each connection is one task that logs in and then handles
 requests in order. `Hub` holds the members of each scope.
 
+## What is kept
+
+`crates/store` keeps values by key, for the server and the account service. It
+is a SQLite file, or a bucket in NATS JetStream for several machines.
+
+- **Every change names the revision it replaces**, so two writers cannot undo
+  each other's work. Whoever loses reads again and retries.
+- **What belongs together is one value**: the list of members, the layout, an
+  account with its passkeys and devices. So no change can be half done.
+  Passkeys, devices and recovery codes have keys of their own that only lead to
+  the account.
+- **A change is saved before anyone is told about it.**
+- **Reads go to the leader of the NATS stream**, as its other copies can be
+  behind.
+- **The files of earlier versions are only read**, once, into a new store.
+- **A lease says who is active.** Its holder stops a few seconds before anyone
+  else can get it. Nothing uses it yet.
+
 ## Voice relay
 
 `crates/relay` passes voice on, so that participants never connect to each other
@@ -220,6 +238,8 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 | Client rules: calling, retrying, reconnecting | `crates/core/src/session.rs` |
 | Login attacks (replayed, forged, passed on), allowlist, passes, scopes, floods, stuck clients | `crates/server/tests/server.rs` |
 | Invites work once and survive restarts, aliases reach others, a full server | `crates/server/tests/server.rs`, `crates/server/src/members.rs` |
+| The store, alike on SQLite and three NATS servers | `scripts/test-nats.sh` |
+| No confirmed write is lost when the leading NATS server is killed | `scripts/test-failover.sh` |
 | An invite link and an alias in Firefox | `scripts/test-browser.sh` |
 | Accounts in Firefox with a pretend security key: web and native sign-in, several devices, signing out, recovery, removal, blocking | `tests/browser/accounts.mjs` |
 | Loss, reordering, jitter (simulated), mixing | `crates/voice` |
@@ -249,6 +269,8 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
   players running on it too: 2,000 players, 8 voices each, 800,000 packets/s on
   8 workers. Real networks, packet loss and long runs are untested.
 - Passkeys were tested only with a pretend security key in Firefox.
+- NATS was tested with three processes on one computer, so neither power loss
+  nor real networks.
 - The account service does not limit how often someone may ask.
 - No measurements of latency or capacity of the mesh.
 - No security review.

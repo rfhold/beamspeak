@@ -19,9 +19,10 @@ use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::Result;
-use beamspeak_protocol::IceServer;
+use anyhow::{Context, Result};
+use beamspeak_protocol::{IceServer, ObjectPublish};
 use beamspeak_relay::{Entrance, Relay};
+use beamspeak_store::{ABSENT, Store};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
@@ -57,10 +58,12 @@ pub struct Config {
     pub trusted_gateways: Option<Vec<String>>,
     /// Things that everyone in a scope shares.
     pub objects: Vec<Object>,
+    /// Where to keep those that last.
+    pub store: Option<Store>,
     /// Users who may change every object.
     pub owners: HashSet<[u8; 32]>,
-    /// Asked before an object gets a new value, given its name and that. An
-    /// error prevents it. Otherwise this may return new
+    /// Asked before an object gets a new value, given its name and that, and
+    /// about those from the store. An error prevents it. Otherwise this may return new
     /// [`gateway::Config::neighbors`].
     pub on_change: Option<OnChange>,
 }
@@ -73,11 +76,30 @@ pub type OnChange = Arc<dyn Fn(&str, &[u8]) -> Result<Option<Vec<String>>> + Sen
 pub struct Object {
     pub scope: String,
     pub name: String,
+    /// To begin with, unless the store has a later one.
     pub value: Vec<u8>,
+    /// Whether to keep it in [`Config::store`].
+    pub lasts: bool,
     /// Whether only the owners may change it.
     pub owners_only: bool,
     /// Whether everyone connected sees it, in the scope or not.
     pub everywhere: bool,
+}
+
+impl Object {
+    fn key(&self) -> String {
+        format!("object.{}.{}", self.scope, self.name)
+    }
+
+    async fn load(&self, store: Option<&Store>) -> Result<Vec<u8>> {
+        let Some(store) = store.filter(|_| self.lasts) else {
+            return Ok(self.value.clone());
+        };
+        let key = self.key();
+        store.put(&key, &self.value, ABSENT, None).await?;
+        let entry = store.get(&key).await?;
+        Ok(entry.map_or_else(|| self.value.clone(), |it| it.value))
+    }
 }
 
 impl Config {
@@ -92,7 +114,7 @@ impl Config {
 
     /// Who holds this key, if they may use this server. And until when, if that
     /// is limited. This may use up their invite.
-    fn admit(
+    async fn admit(
         &self,
         key: &[u8; 32],
         address: &str,
@@ -104,7 +126,7 @@ impl Config {
             let Some(members) = self.members.as_ref().filter(|_| !invite.is_empty()) else {
                 return refuse("invite_required", "you need an invite to this server");
             };
-            if let Err(err) = members.redeem(invite, &user, SystemTime::now()) {
+            if let Err(err) = members.redeem(invite, &user, SystemTime::now()).await {
                 return refuse("invalid_invite", err.to_string());
             }
         }
@@ -142,22 +164,39 @@ struct Shared {
     /// How many people the relay lets one hear at once.
     voices: u32,
     last_voice_id: AtomicU32,
+    /// Held while saving an object, so that everyone learns of changes in the
+    /// same order.
+    saving: tokio::sync::Mutex<()>,
 }
 
 impl Shared {
-    fn approve(&self, name: &str, value: &[u8]) -> Result<(), Refusal> {
-        let Some(on_change) = &self.config.on_change else {
-            return Ok(());
-        };
-        match on_change(name, value) {
-            Ok(neighbors) => {
-                if let (Some(neighbors), Some(gateway)) = (neighbors, &self.gateway) {
-                    gateway.set_neighbors(neighbors);
-                }
-                Ok(())
-            }
-            Err(err) => refuse("invalid_object", format!("{err:#}")),
+    /// Changes an object for everyone, if `id` may do that.
+    async fn change_object(&self, update: ObjectPublish, id: &str) -> Result<(), Refusal> {
+        let is_owner = |user: &[u8; 32]| self.config.is_owner(user);
+        self.hub.lock().unwrap().may_change(&update, id, is_owner)?;
+        let mut neighbors = None;
+        if let Some(on_change) = &self.config.on_change {
+            neighbors = match on_change(&update.name, &update.value) {
+                Ok(neighbors) => neighbors,
+                Err(err) => return refuse("invalid_object", format!("{err:#}")),
+            };
         }
+        let mut objects = self.config.objects.iter();
+        let object = objects.find(|it| (&it.scope, &it.name) == (&update.scope, &update.name));
+        let object = object.filter(|it| it.lasts);
+        let mut _in_order = None;
+        if let (Some(object), Some(store)) = (object, &self.config.store) {
+            _in_order = Some(self.saving.lock().await);
+            if let Err(err) = store.set(&object.key(), &update.value).await {
+                eprintln!("cannot save {}: {err:#}", object.name);
+                return refuse("not_saved", "the server cannot save that");
+            }
+        }
+        if let (Some(neighbors), Some(gateway)) = (neighbors, &self.gateway) {
+            gateway.set_neighbors(neighbors);
+        }
+        self.hub.lock().unwrap().change_object(update, is_owner);
+        Ok(())
     }
 }
 
@@ -167,9 +206,16 @@ impl Server {
         let listener = TcpListener::bind(addr).await?;
         let voices = config.relay.as_ref().map_or(0, |relay| relay.rules.slots);
         let mut hub = Hub::default();
+        let mut neighbors = None;
         for object in &config.objects {
+            let value = object.load(config.store.as_ref()).await?;
+            if let Some(on_change) = &config.on_change {
+                let found = on_change(&object.name, &value);
+                let found = found.with_context(|| format!("the stored {}", object.name))?;
+                neighbors = found.or(neighbors);
+            }
             let shared = hub::Object {
-                value: object.value.clone(),
+                value,
                 changed: Instant::now(),
                 owners_only: object.owners_only,
                 everywhere: object.everywhere,
@@ -180,11 +226,15 @@ impl Server {
             Some(config) => Some(Gateway::start(config).await?),
             None => None,
         };
+        if let (Some(neighbors), Some(gateway)) = (neighbors, &gateway) {
+            gateway.set_neighbors(neighbors);
+        }
         let shared = Shared {
             gateway,
             relay: config.relay.clone().map(Relay::start).transpose()?,
             voices: voices as u32,
             last_voice_id: AtomicU32::new(0),
+            saving: Default::default(),
             config,
             hub: Mutex::new(hub),
         };

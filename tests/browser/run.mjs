@@ -406,7 +406,7 @@ try {
   await directTests(await firefox.page(`http://127.0.0.1:${WEB}/`));
   await server.stop();
 
-  server = await serve("--owner", hex(owner.x), "--members", joinPath(folder, "members"));
+  server = await serve("--owner", hex(owner.x), "--store", joinPath(folder, "store.sqlite"), "--members");
   await inviteTests(`http://127.0.0.1:${WEB}/`);
   await server.stop();
   server = await serve();

@@ -14,6 +14,7 @@ beamspeak-core = { path = "crates/core" }
 beamspeak-voice = { path = "crates/voice" }
 beamspeak-relay = { path = "crates/relay" }
 beamspeak-server = { path = "crates/server" }
+beamspeak-store = { path = "crates/store" }
 beamspeak-tower = { path = "crates/tower" }
 beamspeak-browser = { path = "crates/browser" }
 beamspeak-native = { path = "crates/native" }

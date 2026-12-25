@@ -108,7 +108,10 @@ const machine = new hcloud.Server("beamspeak", {
   publicNets: [{ ipv4Enabled: true, ipv4: ip.id.apply(Number), ipv6Enabled: false }],
   firewallIds: [firewall.id.apply(Number)],
   shutdownBeforeDeletion: true,
-}, { additionalSecretOutputs: ["userData"], deleteBeforeReplace: true, ignoreChanges: ["sshKeys"] });
+}, { additionalSecretOutputs: ["userData"], deleteBeforeReplace: true, ignoreChanges: ["sshKeys"],
+  // Replacing it would lose what is stored there.
+  protect: true,
+});
 
 // Voice goes straight to this address, so Cloudflare must not be in between.
 const records = [...servers.map(it => it.name), "id"].map(name => new cloudflare.DnsRecord(name, {
@@ -118,7 +121,8 @@ const records = [...servers.map(it => it.name), "id"].map(name => new cloudflare
 const serverFlags = (server: Server) => [
   `127.0.0.1:${server.port}`, `--public-url=${url(server.name)}`,
   `--accounts=https://${accountsHost}`, `--trust-gateway=${url("private")}`,
-  // Only people with an invite may enter.
+  `--store=/var/lib/beamspeak/${server.name}/store.sqlite`,
+  // Only people with an invite may enter. Both files matter only until there is a store.
   `--members=/var/lib/beamspeak/${server.name}/members`,
   `--tower=/var/lib/beamspeak/${server.name}/tower.json`, ...server.flags,
 ];

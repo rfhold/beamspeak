@@ -1,28 +1,28 @@
-//! Who was let in with an invite, kept in a file.
+//! Who was let in with an invite.
 
 use std::collections::HashMap;
-use std::fs;
-use std::io::{ErrorKind, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::fmt::{self, Display, Formatter};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Error, Result, anyhow, ensure};
 use beamspeak_protocol::clean_alias;
+use beamspeak_store::{ABSENT, ATTEMPTS, Store};
 
 use crate::hex;
 use crate::trust::parse_key;
 
+const KEY: &str = "members";
 const LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Unused ones at the same time.
 const MAX_INVITES: usize = 200;
 
 /// The members of a server, and invites for more.
-#[derive(Debug)]
 pub struct Members {
-    path: PathBuf,
+    store: Store,
+    /// As in the store.
     list: Mutex<List>,
+    changing: tokio::sync::Mutex<()>,
 }
 
 /// With the alias each used last. Empty if there was none.
@@ -44,19 +44,17 @@ struct Invite {
 }
 
 impl Members {
-    /// The file is created if missing. Edit it only while the server is not
-    /// running.
-    pub fn open(path: &Path) -> Result<Self> {
-        let list = match fs::read_to_string(path) {
-            Ok(text) => List::parse(&text)?,
-            Err(err) if err.kind() == ErrorKind::NotFound => List::default(),
-            Err(err) => return Err(err.into()),
-        };
+    /// Begins with those in `text` if the store has none: a line for each, with
+    /// `member` or `owner`, their key or account id, and `#` with their name.
+    pub async fn open(store: Store, text: &str) -> Result<Self> {
+        let first = List::parse(text)?.to_string();
         // Better to fail now than at the first invite.
-        list.save(path)?;
+        store.put(KEY, first.as_bytes(), ABSENT, None).await?;
+        let (list, _) = load(&store).await?;
         Ok(Self {
-            path: path.into(),
+            store,
             list: Mutex::new(list),
+            changing: Default::default(),
         })
     }
 
@@ -89,7 +87,12 @@ impl Members {
     }
 
     /// Remembers what a member is called, for when they are not there.
-    pub(crate) fn set_alias(&self, user: &[u8; 32], alias: &str, now: SystemTime) -> Result<()> {
+    pub(crate) async fn set_alias(
+        &self,
+        user: &[u8; 32],
+        alias: &str,
+        now: SystemTime,
+    ) -> Result<()> {
         let known = |list: &List| {
             let users = [&list.members, &list.owners];
             users.iter().find_map(|users| users.get(user).cloned())
@@ -106,11 +109,12 @@ impl Members {
             }
             Ok(())
         })
+        .await
     }
 
     /// A code that makes someone the first owner, if there is none yet. Any
     /// earlier one stops working.
-    pub fn invite_owner(&self) -> Result<Option<String>> {
+    pub async fn invite_owner(&self) -> Result<Option<String>> {
         if !self.list.lock().unwrap().owners.is_empty() {
             return Ok(None);
         }
@@ -118,16 +122,17 @@ impl Members {
         self.change(now, |list| {
             list.invites.retain(|_, invite| !invite.owner);
             Ok(())
-        })?;
-        Ok(Some(self.add_invite(true, now)?.0))
+        })
+        .await?;
+        Ok(Some(self.add_invite(true, now).await?.0))
     }
 
     /// Returns a code and when it expires.
-    pub(crate) fn invite(&self, now: SystemTime) -> Result<(String, SystemTime)> {
-        self.add_invite(false, now)
+    pub(crate) async fn invite(&self, now: SystemTime) -> Result<(String, SystemTime)> {
+        self.add_invite(false, now).await
     }
 
-    fn add_invite(&self, owner: bool, now: SystemTime) -> Result<(String, SystemTime)> {
+    async fn add_invite(&self, owner: bool, now: SystemTime) -> Result<(String, SystemTime)> {
         let mut code = [0; 16];
         getrandom::fill(&mut code)?;
         let (code, expires) = (hex(&code), now + LIFETIME);
@@ -136,28 +141,31 @@ impl Members {
             let expires = seconds(expires);
             list.invites.insert(code.clone(), Invite { expires, owner });
             Ok(())
-        })?;
+        })
+        .await?;
         Ok((code, expires))
     }
 
-    pub(crate) fn remove(&self, user: &[u8; 32], now: SystemTime) -> Result<()> {
+    pub(crate) async fn remove(&self, user: &[u8; 32], now: SystemTime) -> Result<()> {
         self.change(now, |list| {
             ensure!(list.members.remove(user).is_some(), "that is not a member");
             Ok(())
         })
+        .await
     }
 
-    pub(crate) fn cancel(&self, code: &str, now: SystemTime) -> Result<()> {
+    pub(crate) async fn cancel(&self, code: &str, now: SystemTime) -> Result<()> {
         self.change(now, |list| {
             let invite = list.invites.remove(code);
             let is_open = invite.is_some_and(|invite| !invite.owner);
             ensure!(is_open, "that invite was already used or has expired");
             Ok(())
         })
+        .await
     }
 
     /// Lets the user in if the code is good, which spends it.
-    pub(crate) fn redeem(&self, code: &str, user: &[u8; 32], now: SystemTime) -> Result<()> {
+    pub(crate) async fn redeem(&self, code: &str, user: &[u8; 32], now: SystemTime) -> Result<()> {
         self.change(now, |list| {
             let invite = list.invites.remove(code);
             let invite = invite.context("this invite has expired or was already used")?;
@@ -169,23 +177,45 @@ impl Members {
             list.insert(*user, String::new());
             Ok(())
         })
+        .await
     }
 
     /// Changes the list only if that can also be saved.
-    fn change(&self, now: SystemTime, change: impl FnOnce(&mut List) -> Result<()>) -> Result<()> {
-        let mut list = self.list.lock().unwrap();
-        let mut changed = list.clone();
-        changed
-            .invites
-            .retain(|_, invite| invite.expires > seconds(now));
-        change(&mut changed)?;
-        if let Err(err) = changed.save(&self.path) {
-            eprintln!("cannot save {}: {err:#}", self.path.display());
-            bail!("the server cannot save its list of members");
+    async fn change(
+        &self,
+        now: SystemTime,
+        change: impl Fn(&mut List) -> Result<()>,
+    ) -> Result<()> {
+        let _one_by_one = self.changing.lock().await;
+        for _ in 0..ATTEMPTS {
+            let (mut list, revision) = load(&self.store).await.map_err(broken)?;
+            list.invites
+                .retain(|_, invite| invite.expires > seconds(now));
+            change(&mut list)?;
+            let text = list.to_string();
+            let saved = self.store.put(KEY, text.as_bytes(), revision, None);
+            if saved.await.map_err(broken)?.is_some() {
+                *self.list.lock().unwrap() = list;
+                return Ok(());
+            }
         }
-        *list = changed;
-        Ok(())
+        Err(broken(anyhow!("it keeps changing")))
     }
+}
+
+/// With the revision.
+async fn load(store: &Store) -> Result<(List, u64)> {
+    let Some(entry) = store.get(KEY).await? else {
+        return Ok((List::default(), ABSENT));
+    };
+    let list = List::parse(std::str::from_utf8(&entry.value)?)?;
+    Ok((list, entry.revision))
+}
+
+/// What users see instead.
+fn broken(err: Error) -> Error {
+    eprintln!("cannot save the list of members: {err:#}");
+    anyhow!("the server cannot save its list of members")
 }
 
 impl List {
@@ -215,8 +245,10 @@ impl List {
         }
         Ok(list)
     }
+}
 
-    fn save(&self, path: &Path) -> Result<()> {
+impl Display for List {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         let users = |kind, users: &Users| -> Vec<String> {
             let line = |(user, alias): (&[u8; 32], &String)| match alias.as_str() {
                 "" => format!("{kind} {}\n", hex(user)),
@@ -235,15 +267,7 @@ impl List {
             format!("{kind} {code} {}\n", invite.expires)
         }));
         lines.sort();
-        // Never leaves half a file behind.
-        let draft = path.with_extension("draft");
-        let mut options = fs::OpenOptions::new();
-        // Whoever reads the codes could use them.
-        options.write(true).create(true).truncate(true).mode(0o600);
-        let mut file = options.open(&draft)?;
-        file.write_all(lines.concat().as_bytes())?;
-        file.sync_all()?;
-        Ok(fs::rename(&draft, path)?)
+        f.write_str(&lines.concat())
     }
 }
 
@@ -257,52 +281,70 @@ fn seconds(time: SystemTime) -> u64 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn invites_work_once_until_they_expire_and_survive_restarts() {
-        let directory =
-            std::env::temp_dir().join(format!("beamspeak-members-{}", std::process::id()));
-        fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("members");
+    #[tokio::test]
+    async fn invites_work_once_until_they_expire_and_survive_restarts() {
+        let store = Store::memory().unwrap();
+        let open = |text: &'static str| Members::open(store.clone(), text);
         let now = SystemTime::now();
         let (ann, bob) = ([1; 32], [2; 32]);
 
-        let members = Members::open(&path).unwrap();
-        let (code, expires) = members.invite(now).unwrap();
-        let (late, _) = members.invite(now).unwrap();
-        assert!(members.redeem("", &ann, now).is_err());
+        let members = open("").await.unwrap();
+        let (code, expires) = members.invite(now).await.unwrap();
+        let (late, _) = members.invite(now).await.unwrap();
+        assert!(members.redeem("", &ann, now).await.is_err());
 
-        let members = Members::open(&path).unwrap();
-        members.redeem(&code, &ann, now).unwrap();
-        assert!(members.redeem(&code, &bob, now).is_err());
-        assert!(members.redeem(&late, &bob, expires).is_err());
-        members.set_alias(&ann, "Ann B", now).unwrap();
-        members.set_alias(&bob, "Bob", now).unwrap();
+        let members = open("").await.unwrap();
+        members.redeem(&code, &ann, now).await.unwrap();
+        assert!(members.redeem(&code, &bob, now).await.is_err());
+        assert!(members.redeem(&late, &bob, expires).await.is_err());
+        members.set_alias(&ann, "Ann B", now).await.unwrap();
+        members.set_alias(&bob, "Bob", now).await.unwrap();
 
-        let members = Members::open(&path).unwrap();
+        let members = open("").await.unwrap();
         assert!(members.contains(&ann) && !members.contains(&bob));
         assert_eq!(members.users().0, [(ann, "Ann B".into())].into());
-        let (code, _) = members.invite(now).unwrap();
+        let (code, _) = members.invite(now).await.unwrap();
         assert!(members.invites(now).iter().any(|(open, _)| *open == code));
-        members.cancel(&code, now).unwrap();
+        members.cancel(&code, now).await.unwrap();
         assert!(members.invites(now).iter().all(|(open, _)| *open != code));
-        assert!(members.cancel(&code, now).is_err());
-        assert!(members.redeem(&code, &bob, now).is_err());
-        members.remove(&ann, now).unwrap();
+        assert!(members.cancel(&code, now).await.is_err());
+        assert!(members.redeem(&code, &bob, now).await.is_err());
+        members.remove(&ann, now).await.unwrap();
         assert!(!members.contains(&ann));
 
-        let old = members.invite_owner().unwrap().unwrap();
+        let old = members.invite_owner().await.unwrap().unwrap();
         assert!(members.invites(now).iter().all(|(open, _)| *open != old));
-        assert!(members.cancel(&old, now).is_err());
-        let code = members.invite_owner().unwrap().unwrap();
-        assert!(members.redeem(&old, &ann, now).is_err());
-        members.redeem(&code, &ann, now).unwrap();
-        let members = Members::open(&path).unwrap();
+        assert!(members.cancel(&old, now).await.is_err());
+        let code = members.invite_owner().await.unwrap().unwrap();
+        assert!(members.redeem(&old, &ann, now).await.is_err());
+        members.redeem(&code, &ann, now).await.unwrap();
+        let members = open("").await.unwrap();
         assert!(members.is_owner(&ann) && members.contains(&ann));
-        assert_eq!(members.invite_owner().unwrap(), None);
+        assert_eq!(members.invite_owner().await.unwrap(), None);
+
+        // Someone else changed it.
+        let other = open("").await.unwrap();
+        let (code, _) = other.invite(now).await.unwrap();
+        members.redeem(&code, &bob, now).await.unwrap();
+        assert!(members.contains(&ann) && members.contains(&bob));
 
         // What cannot be saved does not count.
-        fs::remove_dir_all(&directory).unwrap();
-        assert!(members.invite(now).is_err());
-        assert!(List::parse("member nothex").is_err());
+        store.set(KEY, b"nonsense").await.unwrap();
+        assert!(members.remove(&bob, now).await.is_err());
+        assert!(members.contains(&bob));
+        assert!(open("").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_list_is_taken_over_once() {
+        let store = Store::memory().unwrap();
+        let line = format!("member {} # Ann\n", hex(&[1; 32]));
+        let members = Members::open(store.clone(), &line).await.unwrap();
+        assert_eq!(members.users().0, [([1; 32], "Ann".into())].into());
+        let now = SystemTime::now();
+        members.remove(&[1; 32], now).await.unwrap();
+        let members = Members::open(store.clone(), &line).await.unwrap();
+        assert!(!members.contains(&[1; 32]));
+        assert!(Members::open(store, "member nothex").await.is_err());
     }
 }

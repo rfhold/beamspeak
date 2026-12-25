@@ -5,6 +5,7 @@
 //! which servers accept without asking this service.
 
 mod expiring;
+mod import;
 mod store;
 
 use std::sync::{Arc, Mutex};
@@ -196,11 +197,13 @@ fn random() -> Result<[u8; 32]> {
 
 impl Service {
     /// The account of whoever holds this session.
-    fn account(&self, session: &str) -> Result<Account, Failure> {
+    async fn account(&self, session: &str) -> Result<Account, Failure> {
         let account = self.sessions.lock().unwrap().get(session);
-        let account = account.and_then(|id| self.store.account(&id).transpose());
-        let gone = || Failure(StatusCode::UNAUTHORIZED, "sign in again".into());
-        Ok(account.ok_or_else(gone)??)
+        let account = match account {
+            Some(id) => self.store.account(&id).await?,
+            None => None,
+        };
+        account.ok_or_else(|| Failure(StatusCode::UNAUTHORIZED, "sign in again".into()))
     }
 
     fn open_session(&self, account: [u8; 32]) -> Answer {
@@ -229,9 +232,9 @@ struct Register {
 
 async fn register(State(service): Shared, Json(request): Json<Register>) -> Answer {
     let known = match (&request.session, &request.recovery) {
-        (Some(session), _) => Some(service.account(session)?),
+        (Some(session), _) => Some(service.account(session).await?),
         (None, Some(code)) => {
-            let account = service.store.recovery(code, SystemTime::now())?;
+            let account = service.store.recovery(code, SystemTime::now()).await?;
             Some(account.ok_or_else(|| bad("this link has expired or was already used"))?)
         }
         (None, None) => None,
@@ -239,7 +242,7 @@ async fn register(State(service): Shared, Json(request): Json<Register>) -> Answ
     let (id, name, passkeys) = match &known {
         Some(account) => {
             let name = account.name.as_str();
-            let passkeys = service.store.passkeys(&account.id)?;
+            let passkeys = service.store.passkeys(&account.id).await?;
             let passkeys = passkeys.iter().map(|it| it.passkey.cred_id().clone());
             (account.id, name, passkeys.collect())
         }
@@ -306,7 +309,10 @@ async fn finish_registration(
     let webauthn = &service.webauthn;
     let passkey = webauthn.finish_passkey_registration(&request.credential, &registration.state)?;
     if let Some(code) = &registration.recovery
-        && !service.store.spend_recovery(code)?
+        && !service
+            .store
+            .spend_recovery(&registration.account, code)
+            .await?
     {
         return Err(bad("this link was already used"));
     }
@@ -315,9 +321,13 @@ async fn finish_registration(
         let name = if name.is_empty() { NAMELESS } else { &name };
         service
             .store
-            .add_account(&registration.account, name, &passkey)?;
+            .add_account(&registration.account, name, &passkey)
+            .await?;
     } else {
-        service.store.add_passkey(&registration.account, &passkey)?;
+        service
+            .store
+            .add_passkey(&registration.account, &passkey)
+            .await?;
     }
     service.open_session(registration.account)
 }
@@ -340,14 +350,14 @@ async fn finish_login(
     let state = state.ok_or_else(late)?;
     let webauthn = &service.webauthn;
     let (handle, passkey) = webauthn.identify_discoverable_authentication(&request.credential)?;
-    let known = service.store.passkey(passkey)?;
+    let known = service.store.passkey(passkey).await?;
     let known = known.filter(|(account, _)| store::handle(account) == handle);
     let (account, mut passkey) =
         known.ok_or_else(|| bad("this passkey was removed from its account"))?;
     let result =
         webauthn.finish_discoverable_authentication_v2(&request.credential, state, &passkey)?;
     if passkey.update_credential(&result) == Some(true) {
-        service.store.update_passkey(&passkey)?;
+        service.store.update_passkey(&account, &passkey).await?;
     }
     service.open_session(account)
 }
@@ -366,14 +376,14 @@ struct Item {
 }
 
 async fn account(State(service): Shared, Json(request): Json<Session>) -> Answer {
-    let account = service.account(&request.session)?;
-    let passkeys = service.store.passkeys(&account.id)?.into_iter();
+    let account = service.account(&request.session).await?;
+    let passkeys = service.store.passkeys(&account.id).await?.into_iter();
     let passkeys = passkeys.map(|it| Item {
         id: hex(it.passkey.cred_id().as_ref()),
         name: "Passkey".into(),
         added: it.added,
     });
-    let devices = service.store.devices(&account.id)?.into_iter();
+    let devices = service.store.devices(&account.id).await?.into_iter();
     let devices = devices.map(|it| Item {
         id: hex(&it.key),
         name: it.name,
@@ -391,9 +401,9 @@ async fn account(State(service): Shared, Json(request): Json<Session>) -> Answer
 /// A link for making a passkey on another device, also as a picture for its
 /// camera.
 async fn add_device(State(service): Shared, Json(request): Json<Session>) -> Answer {
-    let account = service.account(&request.session)?;
+    let account = service.account(&request.session).await?;
     let expires = SystemTime::now() + ADDITION_LIFETIME;
-    let code = service.store.add_recovery(&account.id, expires)?;
+    let code = service.store.add_recovery(&account.id, expires).await?;
     let link = format!("{}/#recover={code}", service.url);
     let picture = QrCode::new(&link).map_err(|err| anyhow!("cannot draw the link: {err}"))?;
     let picture = picture.render::<svg::Color>().build();
@@ -407,18 +417,18 @@ struct Remove {
 }
 
 async fn remove_passkey(State(service): Shared, Json(request): Json<Remove>) -> Answer {
-    let account = service.account(&request.session)?;
+    let account = service.account(&request.session).await?;
     let id = parse_hex(&request.id).ok_or_else(|| bad("that is not a passkey"))?;
-    if !service.store.remove_passkey(&account.id, &id)? {
+    if !service.store.remove_passkey(&account.id, &id).await? {
         return Err(bad("you would have no way to sign in without it"));
     }
     Ok(Json(json!({})))
 }
 
 async fn remove_device(State(service): Shared, Json(request): Json<Remove>) -> Answer {
-    let account = service.account(&request.session)?;
+    let account = service.account(&request.session).await?;
     let key = parse_hex(&request.id).ok_or_else(|| bad("that is not a device"))?;
-    service.store.remove_device(&account.id, &key)?;
+    service.store.remove_device(&account.id, &key).await?;
     Ok(Json(json!({})))
 }
 
@@ -437,7 +447,7 @@ struct Approve {
 }
 
 async fn approve(State(service): Shared, Json(request): Json<Approve>) -> Answer {
-    let account = service.account(&request.session)?.id;
+    let account = service.account(&request.session).await?.id;
     let key = parse_key(&request.key)?;
     let back = Url::parse(&request.back).ok();
     let back = back.filter(|url| service.may_return_to(url));
@@ -461,12 +471,12 @@ struct PassRequest {
 /// Anyone may ask, because a pass is useless without its device's key. The
 /// request is plain text so that browsers send it from any page at once.
 async fn pass(State(service): Shared, body: Bytes) -> Response {
-    let answer = issue(&service, &body);
+    let answer = issue(&service, &body).await;
     let headers: [(HeaderName, _); 1] = [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")];
     (headers, answer).into_response()
 }
 
-fn issue(service: &Service, body: &[u8]) -> Answer {
+async fn issue(service: &Service, body: &[u8]) -> Answer {
     let request: PassRequest = serde_json::from_slice(body).map_err(|err| bad(&err.to_string()))?;
     let key = parse_key(&request.key)?;
     if let Some(code) = &request.code {
@@ -475,9 +485,10 @@ fn issue(service: &Service, body: &[u8]) -> Answer {
         let (_, link) = link.ok_or_else(|| bad("this sign-in has expired, so please try again"))?;
         service
             .store
-            .link_device(&link.account, &key, &link.device)?;
+            .link_device(&link.account, &key, &link.device)
+            .await?;
     }
-    let Some(account) = service.store.device_account(&key)? else {
+    let Some(account) = service.store.device_account(&key).await? else {
         return Err(Failure(
             StatusCode::NOT_FOUND,
             "this device is signed out".into(),

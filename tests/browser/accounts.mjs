@@ -7,6 +7,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { launch, sleep, until } from "./firefox.mjs";
+import { stored } from "./stored.mjs";
 
 const [PRIVATE, PRIVATE_WEB, PUBLIC, PUBLIC_WEB, ACCOUNTS] = [18820, 18821, 18822, 18823, 18824];
 // Apart from the others, as each takes three ports in a row.
@@ -60,11 +61,11 @@ try {
       "--trust-issuer", issuer, "--accounts", accounts, ...options,
     ]);
   const hidden = serve(
-    PRIVATE, PRIVATE_WEB, "--members", join(folder, "members"), "--tower", join(folder, "tower.json"),
+    PRIVATE, PRIVATE_WEB, "--store", join(folder, "private.sqlite"), "--members", "--tower",
     "--gateway-port", "18827",
   );
   const friend = serve(
-    FRIEND, FRIEND_WEB, "--members", join(folder, "friends"), "--trust-gateway", url(PRIVATE),
+    FRIEND, FRIEND_WEB, "--store", join(folder, "friend.sqlite"), "--members", "--trust-gateway", url(PRIVATE),
   );
   const open = serve(PUBLIC, PUBLIC_WEB);
   await until("servers", () =>
@@ -202,7 +203,7 @@ try {
   await fill("new-server", url(FRIEND));
   await submit("add-server");
   await until("the new server", async () => (await page.count("#strip button")) === 2);
-  assert.match(readFileSync(join(folder, "tower.json"), "utf8"), /Friend/);
+  assert.match(stored(join(folder, "private.sqlite"), "object.tower.layout"), /Friend/);
   await go(1);
   await shows(page, "redeem");
   assert.equal(await page.text("host"), "Friend");

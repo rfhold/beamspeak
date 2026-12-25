@@ -9,6 +9,7 @@ anyhow.workspace = true
 axum = "0.8"
 beamspeak-pass.workspace = true
 beamspeak-protocol.workspace = true
+beamspeak-store.workspace = true
 clap.workspace = true
 getrandom.workspace = true
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }

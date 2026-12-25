@@ -10,6 +10,7 @@ axum = "0.8"
 beamspeak-pass.workspace = true
 beamspeak-protocol.workspace = true
 beamspeak-relay.workspace = true
+beamspeak-store.workspace = true
 beamspeak-tower.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true

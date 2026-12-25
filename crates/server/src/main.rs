@@ -1,13 +1,13 @@
 use std::collections::HashSet;
-use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, ensure};
 use beamspeak_protocol::IceServer;
 use beamspeak_relay::Rules;
 use beamspeak_server::{Config, Members, Object, OnChange, Server, Trust, gateway};
+use beamspeak_store::Store;
 use beamspeak_tower::{CHANNEL, HEARING, LAYOUT, LIFT, Layout, Lift};
 use clap::{Parser, value_parser};
 use ed25519_dalek::VerifyingKey;
@@ -27,11 +27,23 @@ struct Args {
     #[arg(long)]
     allowlist: Option<PathBuf>,
 
-    /// Admit only the owners and whoever they invite. This file keeps the list,
-    /// and is created if missing. Until someone owns the server, it prints a
-    /// link that makes one person its owner.
-    #[arg(long, value_name = "FILE", conflicts_with = "allowlist")]
-    members: Option<PathBuf>,
+    /// Keep the members and the tower here: in a SQLite file, or on NATS, as
+    /// `nats://HOST:PORT,HOST:PORT/BUCKET`. Either is created if missing.
+    #[arg(long, value_name = "PLACE")]
+    store: Option<String>,
+
+    /// Admit only the owners and whoever they invite. Until someone owns the
+    /// server, it prints a link that makes one person its owner. If the store
+    /// has no list yet, it begins with the one in FILE.
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with = "allowlist",
+        requires = "store",
+        num_args = 0..=1,
+        require_equals = true
+    )]
+    members: Option<Option<PathBuf>>,
 
     /// Where users sign in to get a pass from the trusted issuer: the URL of its
     /// `beamspeak-accounts`.
@@ -85,14 +97,15 @@ struct Args {
     #[arg(long = "ice-server", requires = "direct_voice", value_parser = parse_ice_server)]
     ice_servers: Vec<IceServer>,
 
-    /// Offer the servers in this JSON file, which clients reach through this
-    /// one. The 3D client shows them as a tower. Created if missing.
-    #[arg(long, value_name = "FILE")]
-    tower: Option<PathBuf>,
+    /// Offer other servers, which clients reach through this one. The 3D client
+    /// shows them as a tower. If the store has none yet, it begins with those
+    /// in FILE, which is JSON.
+    #[arg(long, value_name = "FILE", num_args = 0..=1, require_equals = true)]
+    tower: Option<Option<PathBuf>>,
 
     /// Let the user with this public key or account id, in hexadecimal, invite
-    /// others with `--members`, and choose the servers in the
-    /// tower, which changes its file. May be repeated.
+    /// others with `--members`, and choose the servers in the tower. May be
+    /// repeated.
     #[arg(long = "owner", value_name = "KEY", value_parser = Trust::parse_user)]
     owners: Vec<[u8; 32]>,
 
@@ -155,24 +168,43 @@ async fn main() -> Result<()> {
         let issuers = args.issuers;
         Trust::Only { keys, issuers }
     };
-    let open = |path: &PathBuf| Members::open(path).with_context(|| path.display().to_string());
-    let members = args.members.as_ref().map(open).transpose()?;
+    let store = match &args.store {
+        Some(place) => Some(Store::open(place).await?),
+        None => None,
+    };
+    let members = match (&args.members, &store) {
+        (Some(file), Some(store)) => {
+            let first = file.as_ref().map(|path| read(path)).transpose()?;
+            let first = first.unwrap_or_default();
+            let members = Members::open(store.clone(), &first);
+            Some(members.await.context("the list of members")?)
+        }
+        _ => None,
+    };
     let owner_code = match &members {
-        Some(members) if args.owners.is_empty() => members.invite_owner()?,
+        Some(members) if args.owners.is_empty() => members.invite_owner().await?,
         _ => None,
     };
     let public_url = args.addresses.first().map(|address| url_of(address));
-    let layout = args.tower.as_ref().map(|path| {
-        let url = public_url.clone();
-        let url = url.unwrap_or_else(|| format!("ws://{}", args.addr));
-        load_tower(path, &url).with_context(|| path.display().to_string())
+    let layout = args.tower.as_ref().map(|file| match file {
+        Some(path) => {
+            let layout = Layout::parse(read(path)?.as_bytes());
+            layout.with_context(|| path.display().to_string())
+        }
+        // Only the server itself.
+        None => {
+            let mut layout = Layout::default();
+            let url = public_url.clone();
+            let url = url.unwrap_or_else(|| format!("ws://{}", args.addr));
+            layout.add("", &url).map(|()| layout)
+        }
     });
     let layout = layout.transpose()?;
-    let on_change = args
-        .tower
-        .map(|path| save_tower(path, args.neighbors.clone()));
-    let mut neighbors = args.neighbors;
-    neighbors.extend(layout.iter().flat_map(Layout::urls));
+    if layout.is_some() && store.is_none() {
+        println!("no store: changes to the tower are lost when this stops");
+    }
+    let on_change = layout.is_some().then(|| lead_to(args.neighbors.clone()));
+    let neighbors = args.neighbors;
     let voice_address = args.voice_address.unwrap_or_else(own_address);
     let voice_port = args.voice_port.unwrap_or(args.addr.port());
     let gateway_port = args.gateway_port.or_else(|| match voice_port {
@@ -211,6 +243,7 @@ async fn main() -> Result<()> {
         objects: layout.as_ref().map(tower_objects).unwrap_or_default(),
         owners: args.owners.iter().copied().collect(),
         on_change,
+        store,
     };
     let server = Server::bind(args.addr, config).await?;
     let addr = server.local_addr()?;
@@ -259,25 +292,8 @@ fn url_of(address: &str) -> String {
     }
 }
 
-/// Begins with only the server itself, at `url`.
-fn load_tower(path: &Path, url: &str) -> Result<Layout> {
-    match std::fs::read(path) {
-        Ok(json) => Layout::parse(&json),
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            let mut layout = Layout::default();
-            layout.add("", url)?;
-            write_tower(path, &layout.to_json())?;
-            Ok(layout)
-        }
-        Err(err) => Err(err.into()),
-    }
-}
-
-/// Never leaves half a file behind.
-fn write_tower(path: &Path, json: &[u8]) -> Result<()> {
-    let draft = path.with_extension("draft");
-    std::fs::write(&draft, json)?;
-    Ok(std::fs::rename(&draft, path)?)
+fn read(path: &Path) -> Result<String> {
+    std::fs::read_to_string(path).with_context(|| path.display().to_string())
 }
 
 fn tower_objects(layout: &Layout) -> Vec<Object> {
@@ -285,6 +301,8 @@ fn tower_objects(layout: &Layout) -> Vec<Object> {
         scope: CHANNEL.into(),
         name: name.into(),
         value,
+        // A lift does not remember where it was.
+        lasts: owners_only,
         owners_only,
         // The other clients list the servers.
         everywhere: owners_only,
@@ -295,21 +313,14 @@ fn tower_objects(layout: &Layout) -> Vec<Object> {
     ]
 }
 
-/// Keeps the file up to date as owners change the tower. Clients reach the
-/// servers in it, and also `neighbors`.
-fn save_tower(path: PathBuf, neighbors: Vec<String>) -> OnChange {
+/// Lets clients reach the servers in the tower, and also `neighbors`.
+fn lead_to(neighbors: Vec<String>) -> OnChange {
     Arc::new(move |name, value| {
         if name != LAYOUT {
             return Ok(None);
         }
-        let layout = Layout::parse(value)?;
-        write_tower(&path, value).map_err(|err| {
-            eprintln!("cannot save {}: {err:#}", path.display());
-            anyhow!("the server cannot save that")
-        })?;
-        Ok(Some(
-            neighbors.iter().cloned().chain(layout.urls()).collect(),
-        ))
+        let urls = Layout::parse(value)?.urls();
+        Ok(Some(neighbors.iter().cloned().chain(urls).collect()))
     })
 }
 
