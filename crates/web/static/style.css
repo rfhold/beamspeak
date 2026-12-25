@@ -400,3 +400,9 @@ i.busy::after { content: none; }
   #controls { order: 4; grid-template-columns: 1fr auto; align-items: center; padding-block: 0.5rem; background: var(--panel); }
   #microphone { grid-row: 2; grid-column: 1 / -1; }
 }
+
+/* A new version of the client: how far it is, as a row of dots, then the offer to use it. */
+#update { position: fixed; z-index: 20; top: calc(0.75rem + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 0.75rem; max-width: calc(100vw - 1.5rem); min-height: 2.75rem; padding: 0.375rem 0.5rem 0.375rem 1rem; background: var(--plate); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 8px 24px #000; font-size: 0.875rem; white-space: nowrap; }
+#update button { width: auto; height: 2rem; padding: 0 0.75rem; font-size: 0.875rem; }
+.progress { position: relative; width: 72px; height: 6px; margin-right: 0.5rem; background: radial-gradient(circle, var(--faint) 2.1px, transparent 2.6px) 0 0 / 6px 6px; }
+.progress::after { content: ""; position: absolute; inset: 0; width: round(calc(var(--done, 0) * 100%), 6px); background: radial-gradient(circle, var(--system) 2.1px, transparent 2.6px) 0 0 / 6px 6px; }

@@ -46,7 +46,9 @@ cargo run -p beamspeak-server -- 127.0.0.1:8090
 cargo run --release -p beamspeak-spatial
 ```
 
-The browser client is at <http://127.0.0.1:8081>, and "Visit in 3D" there leads
+The browser client is at <http://127.0.0.1:8081>. Browsers can install it as an
+app. It keeps itself on the device, fetches new versions in the background and
+offers to refresh when one is ready. There, "Visit in 3D" leads
 to the tower, which is a download of about 10 MB. Building it needs the
 `wasm32-unknown-unknown` target and a `wasm-bindgen` CLI matching `Cargo.lock`.
 

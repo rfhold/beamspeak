@@ -4,12 +4,17 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- A second line of defence: nothing in a message can run or load anything. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self' ws: wss: https: http://localhost:*; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self' ws: wss: https: http://localhost:*; worker-src 'self'; manifest-src 'self'; form-action 'none'; base-uri 'none'">
 <title>BeamSpeak</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg">
+<link rel="apple-touch-icon" href="icon-full.png">
+<meta name="theme-color" content="#000000">
 <link rel="preload" href="fonts/NotoSans-Regular.ttf" as="font" type="font/ttf" crossorigin>
 <link rel="preload" href="fonts/NotoSans-Medium.ttf" as="font" type="font/ttf" crossorigin>
 <link rel="stylesheet" href="style.css">
 <script type="module" src="main.js"></script>
+<script type="module" src="update.js"></script>
 </head>
 <body id="page">
 <!-- Shown once its fields are filled in. -->

@@ -12,6 +12,13 @@ for client in beamspeak_web beamspeak-spatial; do
         "target/wasm32-unknown-unknown/web/$client.wasm"
 done
 cp -r crates/web/static/. crates/desktop/fonts crates/desktop/icons target/web/
+# The service worker keeps these, by what is in them.
+files=$(cd target/web && find . -type f ! -name sw.js ! -name '*LICENSE' ! -name OFL.txt ! -name '.*' -printf '%P\n' | LC_ALL=C sort |
+    while read -r path; do
+        printf '"%s":["%s",%s],' "$path" "$(sha256sum <"$path" | cut -d' ' -f1)" "$(stat -c %s "$path")"
+    done)
+sed -i "s|^const FILES = {};|const FILES = {${files%,}};|" target/web/sw.js
+grep -q '^const FILES = {"' target/web/sw.js
 # The server sends these compressed copies to browsers that accept them.
 gzip -9 --keep target/web/*.{wasm,js,css} target/web/fonts/*.ttf
 echo "built target/web"

@@ -8,3 +8,4 @@ source scripts/virtual-audio.sh
 node tests/browser/run.mjs
 node tests/browser/tower.mjs
 node tests/browser/accounts.mjs
+node tests/browser/update.mjs

@@ -262,6 +262,10 @@ which would not carry voice. `private` and `bool` are gateways to `public` and
 - **The browser virtualizes the chat**, through `content-visibility`: every
   message is in the page, so searching and selecting work, but those out of
   view are not laid out or painted.
+- **The browser client keeps itself on the device**, with a service worker that
+  knows the hash of every file. It never mixes two versions, and uses a new one
+  only when the user agrees, as that ends their call. The 3D client is fetched
+  ahead of time only by those who have used it.
 - **Messages never become HTML source.** The browser client creates each
   element itself, and a content security policy backs that up.
 - **Markdown nested over 20 levels is shown as plain text**, because drawing it
@@ -300,6 +304,7 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 | Taking over from a killed server and NATS server, and from one that stops: reconnecting, voice, every message that was seen is kept once and in order | `scripts/test-standby.sh` |
 | Backups: fetching, restoring onto NATS, refusing broken ones and stores in use | `scripts/test-backup.sh`, `crates/store/tests/store.rs` |
 | An invite link and an alias in Firefox | `scripts/test-browser.sh` |
+| The browser client opens without a server, updates in the background and asks first | `tests/browser/update.mjs` |
 | Accounts in Firefox with a pretend security key: web and native sign-in, several devices, signing out, recovery, removal, blocking | `tests/browser/accounts.mjs` |
 | Agents: tokens, headers, versions, reading, writing, listening, who may read what | `crates/server/tests/server.rs`, `crates/server/src/mcp` |
 | Agents signing in: registering, consent with a passkey, codes, renewing, removal | `tests/browser/accounts.mjs`, `crates/accounts/src` |
