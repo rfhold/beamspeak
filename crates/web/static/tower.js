@@ -11,6 +11,27 @@ function fail(why) {
   problem.hidden = false;
 }
 
+// Browsers that hide what hardware they run on also claim a pixel density that
+// the canvas does not have. Pointing would be off by as much.
+async function correctDensity() {
+  const actual = await new Promise((resolve) => {
+    const observer = new ResizeObserver(([entry]) => {
+      observer.disconnect();
+      resolve(entry.devicePixelContentBoxSize?.[0].inlineSize / entry.contentRect.width);
+    });
+    try {
+      observer.observe(view, { box: "device-pixel-content-box" });
+    } catch {
+      resolve(devicePixelRatio); // Safari cannot tell, but does not hide it either.
+    }
+  });
+  const correction = actual / devicePixelRatio;
+  // Sizes are rounded to whole pixels.
+  if (!(Math.abs(correction - 1) > 0.01)) return;
+  const { get } = Object.getOwnPropertyDescriptor(window, "devicePixelRatio");
+  Object.defineProperty(window, "devicePixelRatio", { get: () => get.call(window) * correction });
+}
+
 // Browsers limit the size of pictures, and those that hide what hardware they
 // run on claim a low limit. Beyond it, this draws fewer pixels and enlarges them.
 const gl = document.createElement("canvas").getContext("webgl2");
@@ -25,6 +46,7 @@ function fit() {
 }
 
 if (gl) {
+  await correctDensity();
   fit();
   addEventListener("resize", fit);
   addEventListener("error", ({ message }) => fail(`The tower stopped working: ${message}`));

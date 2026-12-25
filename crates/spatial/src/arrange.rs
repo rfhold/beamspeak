@@ -1,8 +1,8 @@
 //! Lets those who may rearrange the tower drag servers and rooms around.
 
 use beamspeak_tower::{
-    Area, BACK, FLOOR_HEIGHT, FRONT, LIFT_EDGE, Layout, ROOM_FRONT, ROOM_WIDTH, Slot, door,
-    floor_height, site_end,
+    BACK, FLOOR_HEIGHT, FRONT, LIFT_EDGE, LOBBY_EDGE, Layout, ROOM_FRONT, ROOM_WIDTH, Side, Slot,
+    door, floor_height, site_end,
 };
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
@@ -43,21 +43,37 @@ enum Thing {
 }
 
 impl Thing {
-    /// What is at a point on the front of the tower.
-    fn at(layout: &Layout, x: f32, y: f32) -> Option<Self> {
-        let floor = (y / FLOOR_HEIGHT) as usize;
-        if y < 0.0 || floor >= layout.floors.len() {
-            return None;
-        }
-        match Area::of([x, y, BACK]) {
-            Area::Lobby(side) => Some(Self::Server(Slot { floor, side })),
-            Area::Room(side, room) => {
-                let slot = Slot { floor, side };
-                let exists = room < layout.site(slot)?.rooms.len();
-                exists.then_some(Self::Room(slot, room))
+    /// The first of all things that a line of sight meets.
+    fn seen(layout: &Layout, ray: Ray3d) -> Option<Self> {
+        let sides = [Side::Left, Side::Right];
+        let slots =
+            (0..layout.floors.len()).flat_map(|floor| sides.map(|side| Slot { floor, side }));
+        let things = slots.flat_map(|slot| {
+            let rooms = layout.site(slot).map_or(0, |site| site.rooms.len());
+            let rooms = (0..rooms).map(move |room| Self::Room(slot, room));
+            std::iter::once(Self::Server(slot)).chain(rooms)
+        });
+        let hits = things.filter_map(|thing| Some((distance(ray, thing.space())?, thing)));
+        let nearest = hits.min_by(|(a, _), (b, _)| a.total_cmp(b));
+        nearest.map(|(_, thing)| thing)
+    }
+
+    /// Two corners of where to point at to mean this: a lobby, or a room with
+    /// its part of the corridor.
+    fn space(self) -> [Vec3; 2] {
+        let (slot, from, to) = match self {
+            Self::Server(slot) => (slot, LIFT_EDGE, LOBBY_EDGE),
+            Self::Room(slot, room) => {
+                let middle = door(slot.side, room)[0].abs();
+                (slot, middle - ROOM_WIDTH / 2.0, middle + ROOM_WIDTH / 2.0)
             }
-            Area::Lift | Area::Corridor(_) => None,
-        }
+        };
+        let (a, b) = (slot.side.sign() * from, slot.side.sign() * to);
+        let bottom = floor_height(slot.floor);
+        [
+            Vec3::new(a.min(b), bottom, BACK),
+            Vec3::new(a.max(b), bottom + FLOOR_HEIGHT, FRONT),
+        ]
     }
 
     /// Whether there is anything to pick up.
@@ -107,6 +123,14 @@ impl Thing {
     }
 }
 
+/// How far along a ray this box begins, if the ray meets it.
+fn distance(ray: Ray3d, [low, high]: [Vec3; 2]) -> Option<f32> {
+    let speed = ray.direction.recip();
+    let (a, b) = ((low - ray.origin) * speed, (high - ray.origin) * speed);
+    let (enter, leave) = (a.min(b).max_element(), a.max(b).min_element());
+    (enter <= leave && leave >= 0.0).then_some(enter)
+}
+
 fn point(
     tower: Res<Tower>,
     mut arranging: ResMut<Arranging>,
@@ -116,10 +140,7 @@ fn point(
     let (camera, eye) = *camera;
     arranging.under_cursor = window.cursor_position().and_then(|cursor| {
         let ray = camera.viewport_to_world(eye, cursor).ok()?;
-        let front = Vec3::new(0.0, 0.0, ROOM_FRONT);
-        let distance = ray.intersect_plane(front, InfinitePlane3d::new(Vec3::Z))?;
-        let point = ray.get_point(distance);
-        Thing::at(&tower.layout, point.x, point.y)
+        Thing::seen(&tower.layout, ray)
     });
 }
 
@@ -160,8 +181,6 @@ fn drag(
 
 #[cfg(test)]
 mod tests {
-    use beamspeak_tower::{LOBBY_EDGE, Side};
-
     use super::*;
 
     #[test]
@@ -171,7 +190,13 @@ mod tests {
             {"right": {"name": "b", "url": "ws://b"}}
         ]}"#;
         let layout = Layout::parse(layout.as_bytes()).unwrap();
-        let at = |x, floor| Thing::at(&layout, x, floor_height(floor) + 1.0);
+        let look = |from: Vec3, to: Vec3| {
+            Thing::seen(&layout, Ray3d::new(from, Dir3::new(to - from).unwrap()))
+        };
+        let at = |x, floor| {
+            let to = Vec3::new(x, floor_height(floor) + 1.0, 0.0);
+            look(to + Vec3::Z * 50.0, to)
+        };
         let slot = |floor, side| Slot { floor, side };
         let a = at(-9.0, 0).unwrap();
         assert_eq!(a, Thing::Server(slot(0, Side::Left)));

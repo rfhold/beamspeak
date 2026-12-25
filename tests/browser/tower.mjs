@@ -13,6 +13,9 @@ const HOME = 18796;
 const FAR = 18806;
 const WEB = 18799;
 const FAKE_MIC_HZ = 1000;
+// Just above the floor of the upper lobbies, where being off a little means
+// the lower ones.
+const [LEFT, RIGHT] = [[150, 250], [1000, 250]];
 const url = (port) => `ws://127.0.0.1:${port}`;
 const children = [];
 const step = (name) => console.log(`ok - ${name}`);
@@ -111,7 +114,7 @@ try {
   await sleep(6000);
   // The camera shows about 49 pixels per meter, and the user is in the middle.
   await page.keys("t");
-  await page.drag([940, 125], [140, 125]);
+  await page.drag(RIGHT, LEFT);
   await page.keys("t");
   const floors = () => JSON.parse(stored(store, "object.tower.layout")).floors;
   await until("new order", () => floors()[1].left?.name === "Far", 10);
@@ -127,7 +130,12 @@ try {
     "webgl.force-enabled": true,
   });
   const before = mate.log.length;
-  page = await firefox.page(`http://127.0.0.1:${WEB}/tower.html?server=${encodeURIComponent(url(HOME))}`);
+  page = await firefox.page(`http://127.0.0.1:${WEB}/`);
+  // Wider than the textures it admits to.
+  await page.resize(2400, 720);
+  await until("form", () => page.eval(`document.activeElement?.id === "server"`));
+  await page.eval(`void localStorage.setItem("beamspeak.identity", "${hex(user.d)}")`);
+  await page.navigate(`http://127.0.0.1:${WEB}/tower.html?server=${encodeURIComponent(url(HOME))}`);
   await until("arrival", () => /^joined/m.test(mate.log.slice(before)), 60);
   await sleep(3000);
   const { width, shown, trouble } = JSON.parse(await page.eval(`JSON.stringify({
@@ -140,6 +148,13 @@ try {
   assert.deepEqual([shown, trouble], [0, false]);
   step("the 3D client copes with browsers that hide what hardware they run on");
   await page.click("#tower");
+  await page.keys("t");
+  await sleep(300);
+  const wider = ([x, y]) => [x + (2400 - 1080) / 2, y];
+  await page.drag(wider(LEFT), wider(RIGHT));
+  await page.keys("t");
+  await until("the old order", () => floors()[1].right?.name === "Far", 10);
+  step("pointing is exact there too, while the picture is enlarged");
   await page.keys("x");
   await until("text view", () =>
     page.eval(`document.getElementById("status")?.textContent === "Connected"`).catch(() => false));
