@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use beamspeak_core::{Destination, Guest, Member, Status, name_hue};
 use beamspeak_tower as tower;
-use beamspeak_tower::{Area, HEARING, Layout, Lift, Slot};
+use beamspeak_tower::{Area, Layout, Lift, Slot};
 use beamspeak_voice::proximity::Pose;
 use bevy::prelude::*;
 
@@ -365,7 +365,7 @@ fn seat(client: &Client, layout: &Layout, guests: Vec<Guest>) -> Vec<Present> {
         let Some((slot, room)) = tower::locate(layout, &destination) else {
             continue;
         };
-        guests.sort_by_key(|guest| guest.member.user);
+        guests.sort_by_cached_key(|it| (it.member.user, it.member.handle.clone()));
         let seats = tower::seats(slot, room, guests.iter().map(|guest| &guest.member.user));
         for (guest, seat) in guests.into_iter().zip(seats) {
             seated.push((guest, seat));
@@ -415,7 +415,5 @@ fn move_people(
 
 /// Whether the user can hear someone, apart from their being quiet.
 pub fn in_earshot(player: &Transform, person: &Transform) -> bool {
-    let pose = Pose::at(player.translation.to_array());
-    let gains = HEARING.gains(&pose, person.translation.to_array());
-    gains.left + gains.right > 0.02
+    tower::in_earshot(player.translation.to_array(), person.translation.to_array())
 }

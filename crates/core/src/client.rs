@@ -250,27 +250,28 @@ impl Client {
         let main = self.main().state().members.values();
         let secluded = main.filter(|member| member.volume == Some(0.0));
         let secluded: HashMap<_, _> = secluded
-            .filter_map(|member| Some((member.user, member.pose.as_ref()?.position)))
+            .filter_map(|member| Some((who(member), member.pose.as_ref()?.position)))
             .collect();
         let main = self.main().state().members.values();
-        let mut here: HashSet<_> = main.map(|member| member.user).collect();
-        here.insert(self.main().user());
-        here.extend(self.visits.iter().map(|visit| visit.session.user()));
+        let mut here: HashSet<_> = main.map(who).collect();
+        here.insert((self.main().user(), None));
+        here.extend(self.visits.iter().map(|it| (it.session.user(), None)));
         let mut met: Vec<Met> = Vec::new();
-        let mut loudest: HashMap<[u8; 32], usize> = HashMap::new();
+        let mut loudest: HashMap<Who, usize> = HashMap::new();
         for visit in &self.visits {
             for (id, member) in &visit.session.state().members {
-                let place = secluded.get(&member.user).or(visit.places.get(id));
+                let who = who(member);
+                let place = secluded.get(&who).or(visit.places.get(id));
                 let gains = self.gains_at(place) * member.volume.unwrap_or(1.0);
-                let known = here.contains(&member.user);
-                let mut chosen = !known || secluded.contains_key(&member.user);
-                if chosen && let Some(&rival) = loudest.get(&member.user) {
+                let known = here.contains(&who);
+                let mut chosen = !known || secluded.contains_key(&who);
+                if chosen && let Some(&rival) = loudest.get(&who) {
                     let rival: &mut Met = &mut met[rival];
                     chosen = gains.left + gains.right > rival.gains.left + rival.gains.right;
                     rival.chosen = !chosen;
                 }
                 if chosen {
-                    loudest.insert(member.user, met.len());
+                    loudest.insert(who, met.len());
                 }
                 met.push(Met {
                     known,
@@ -337,6 +338,15 @@ impl Client {
     fn voice_tunnel(&self) -> u32 {
         self.talking().map_or(0, |index| self.behind[index].tunnel)
     }
+}
+
+/// A person, or an agent of theirs by its name.
+type Who = ([u8; 32], Option<String>);
+
+/// Who that is on every server, whatever their id there.
+fn who(member: &Member) -> Who {
+    let agent = member.handle.split_once('/');
+    (member.user, agent.map(|(_, name)| name.to_lowercase()))
 }
 
 /// Someone on a visit, as this user hears them.
@@ -1323,6 +1333,29 @@ mod tests {
         place(&mut world, "ws://a.example", "both", 1.0);
         assert_eq!(world.guests()[0].0, "ws://a.example");
         assert_eq!(audible(&world), 2);
+    }
+
+    #[test]
+    fn agents_are_not_taken_for_their_people() {
+        let mut world = World::online(None);
+        world.visit(&[("ws://a.example", "x", 1.0)]);
+        world.from(1, ready());
+        let arrives = |id: &str, scope: &str, seed: u8, handle: &str| {
+            let [Body::PresenceEvent(event), _] = arrival(scope, id, seed) else {
+                unreachable!();
+            };
+            let handle = handle.into();
+            Body::PresenceEvent(pb::PresenceEvent { handle, ..event })
+        };
+        // The user's own, that of someone in the tower, and one in the tower.
+        world.from(1, arrives("own", "x", 7, "Me/scout"));
+        world.from(1, arrives("other", "x", 2, "Ann/scout"));
+        world.from(1, arrives("walking", "x", 2, "Ann/walker"));
+        world.host_sends(arrives("ann", "tower", 2, "Ann"));
+        world.host_sends(arrives("body", "tower", 2, "Ann/Walker"));
+        let mut guests: Vec<_> = world.guests().into_iter().map(|it| it.1).collect();
+        guests.sort();
+        assert_eq!(guests, ["other", "own"]);
     }
 
     #[test]

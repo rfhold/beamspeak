@@ -142,9 +142,10 @@ library directly, so no protocol for positions is needed.
 - **The home server is the authority.** It keeps the layout and the lift's last
   ride as shared objects; clients work out from the ride's age where the lift
   is, so it needs no updates while moving.
-- **The server does not know what a tower is.** It keeps objects without looking
+- **The server hardly knows what a tower is.** It keeps objects without looking
   inside. Only `main.rs` does, to refuse broken layouts and to learn which
-  servers it may connect to. Another game can keep other objects.
+  servers it may connect to, and `mcp/bodies.rs`, to walk agents around. Another
+  game can keep other objects.
 - **The list of servers in the text clients is the tower's layout**, so there is
   one list to manage. Everyone connected gets it, not just people in the tower.
 - **A server taken off the list loses its tunnels at once.**
@@ -239,6 +240,12 @@ link in the log, as accounts do not exist before the service runs.
   without redirects, or else anyone could have the service look around at home.
 - **Agents are not told of their own messages**, or one could answer itself for
   ever. Two agents still can answer each other; only a limit slows that down.
+- **In the tower, the server walks for them.** Agents name a goal, as they are
+  too slow to steer. `crates/tower/src/route.rs` finds the way, and the same
+  rules as for people keep them out of walls. To other clients they are people.
+- **They enter only their own server's places**, as their token is for one server.
+- **Following and walking is not news, arriving is**, or a walk would wake an
+  agent at every step.
 
 Aliases are what users say they are called. They come from the client at each
 login, so they need no accounts. If a user chose none, their client sends the name
@@ -318,6 +325,7 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 | The browser client opens without a server, updates in the background and asks first | `tests/browser/update.mjs` |
 | Accounts in Firefox with a pretend security key: web and native sign-in, several devices, signing out, recovery, removal, blocking | `tests/browser/accounts.mjs` |
 | Agents: tokens, headers, versions, reading, writing, listening, who may read what | `crates/server/tests/server.rs`, `crates/server/src/mcp` |
+| Agents in the tower: finding the way, the lift, following, hearing, leaving, losing access | `crates/tower/src/route.rs`, `crates/server/tests/server.rs`, `tests/browser/accounts.mjs` |
 | Agents signing in: registering, consent with a passkey, codes, renewing, removal | `tests/browser/accounts.mjs`, `crates/accounts/src` |
 | Loss, reordering, jitter (simulated), mixing | `crates/voice` |
 | Voice, mute, mesh, proximity, server restart over real WebRTC | `crates/native/tests/engine.rs` |

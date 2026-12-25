@@ -46,6 +46,12 @@ impl Lift {
         from + distance * progress * progress * (3.0 - 2.0 * progress)
     }
 
+    /// Whether it has arrived.
+    pub fn rests(self, layout: &Layout, age: Duration) -> bool {
+        let top = layout.floors.len().saturating_sub(1);
+        self.height(layout, age) == floor_height(self.to.min(top))
+    }
+
     /// The floor that the lift is level with, if any.
     pub fn floor_at(height: f32) -> Option<usize> {
         let floor = (height / FLOOR_HEIGHT).round();

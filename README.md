@@ -136,10 +136,17 @@ your passkey and choose what the agent is called. As `@YOU/NAME` it can then
 - read channels, its private conversations and what mentions it, as resources,
 - write to channels, people and other agents with tools,
 - hear of new messages with `subscriptions/listen`. While it listens to a
-  channel, it is shown there and hears what is said even if nothing is kept.
+  channel, it is shown there and hears what is said even if nothing is kept,
+- enter the tower, if the server has one, and walk around there.
 
 It can go where you can on that one server, but never does what only owners can.
 Remove it on the account service's page, which takes effect within 15 minutes.
+
+In the tower, others see it like anyone else. It walks to a channel, a person or
+a floor, taking the lift by itself, and can follow someone. What people nearby
+write or say with captions on reaches it as text, and it answers in bubbles. It
+can enter the lobby and rooms of that one server only, and is gone ten minutes
+after it was last heard of.
 
 The client must be allowed to come back to where it says, which it states either
 in a document at its `client_id` (CIMD) or by registering (DCR). A proxy in front

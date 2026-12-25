@@ -14,13 +14,16 @@
 mod layout;
 mod lift;
 mod plan;
+mod route;
 mod sound;
 
 pub use anyhow::Result;
+pub use beamspeak_core::Destination;
 pub use layout::{Layout, Site, Slot};
 pub use lift::Lift;
 pub use plan::*;
-pub use sound::{HEARING, visits};
+pub use route::{Move, beside, lift_at, route, spot};
+pub use sound::{HEARING, in_earshot, visits};
 
 /// The channel on the home server for everyone in the tower.
 pub const CHANNEL: &str = "tower";

@@ -498,7 +498,7 @@ try {
   const renewed = await refresh(tokens.refresh_token);
   assert.equal(renewed.status, 200, JSON.stringify(renewed.body));
   assert.notEqual(renewed.body.refresh_token, tokens.refresh_token);
-  assert.equal((await ask(renewed.body.access_token, "tools/list")).body.result.tools.length, 3);
+  assert.equal((await ask(renewed.body.access_token, "tools/list")).body.result.tools.length, 8);
   await browser.activate();
   await browser.navigate("about:blank");
   await browser.navigate(accounts);
@@ -618,6 +618,29 @@ try {
   await guest.navigate(`${web(PUBLIC_WEB)}tower.html?server=${encodeURIComponent(url(PRIVATE))}`);
   await until("the tower", () => guest.eval(`document.getElementById("problem").hidden`).catch(() => false), 60);
   await sleep(4000);
+  const agentDoes = async (name, args = {}) => {
+    const { body } = await ask(tokens.access_token, "tools/call", { name, arguments: args });
+    assert.equal(body.result.isError, false, JSON.stringify(body));
+  };
+  const around = async () => {
+    const { body } = await ask(tokens.access_token, "resources/read", { uri: "beamspeak://surroundings" });
+    return JSON.parse(body.result.contents[0].text);
+  };
+  await agentDoes("enter_tower");
+  await agentDoes("walk_to", { to: "@Bob", follow: true });
+  await until("the agent beside Bob", async () =>
+    (await around()).in_earshot.some((it) => it.who === "@Bob" && it.meters < 2));
+  await agentDoes("say_nearby", { text: "hello Bob" });
+  await sleep(1000);
+  await shot(guest, "tower-agent");
+  await guest.keys("Enter");
+  await sleep(300);
+  await guest.keys("hello scout", "Enter");
+  await until("the agent hears Bob", async () =>
+    (await around()).heard.some((it) => it.from === "@Bob" && it.text === "hello scout"));
+  await agentDoes("leave_tower");
+  step("an agent walks up to someone in 3D, and they talk");
+
   await write(page, "where are you");
   await guest.activate();
   await sleep(1500);

@@ -242,8 +242,23 @@ impl Hub {
         handles.filter(|it| !it.is_empty()).collect()
     }
 
-    pub fn object(&self, scope: &str, name: &str) -> Option<&[u8]> {
-        Some(&self.objects.get(scope)?.get(name)?.value)
+    /// Everyone in a scope: their id, what to call them, and where they are if
+    /// they say so.
+    pub fn people(&self, scope: &str) -> Vec<(String, String, Option<[f32; 3]>)> {
+        let members = self.scopes.get(scope).into_iter();
+        let members = members.flat_map(|scope| scope.members.values());
+        let describe = |it: &Member| {
+            let name = match it.handle.is_empty() {
+                true => it.alias.clone(),
+                false => format!("@{}", it.handle),
+            };
+            (it.id.clone(), name, it.position())
+        };
+        members.map(describe).collect()
+    }
+
+    pub fn object(&self, scope: &str, name: &str) -> Option<&Object> {
+        self.objects.get(scope)?.get(name)
     }
 
     pub fn rename(&mut self, scope_name: &str, id: &str, alias: &str) {

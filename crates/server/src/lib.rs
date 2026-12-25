@@ -36,6 +36,7 @@ use connection::{Refusal, refuse};
 use gateway::Gateway;
 use history::Histories;
 use hub::Hub;
+use mcp::Bodies;
 pub use members::Members;
 use people::Directory;
 use trust::Admitted;
@@ -148,6 +149,11 @@ impl Config {
         self.members.as_ref().is_none_or(known) || self.owners.contains(user)
     }
 
+    /// Whether that is the URL of this server.
+    fn is_here(&self, url: &str) -> bool {
+        beamspeak_protocol::address(url).is_some_and(|it| self.addresses.contains(&it))
+    }
+
     fn is_owner(&self, user: &[u8; 32]) -> bool {
         let owns = |members: &Arc<Members>| members.is_owner(user);
         self.owners.contains(user) || self.members.as_ref().is_some_and(owns)
@@ -181,6 +187,7 @@ struct Shared {
     /// Only with a store, as people are written to while they are away.
     directory: Option<Directory>,
     agents: Agents,
+    bodies: Bodies,
 }
 
 impl Shared {
@@ -251,6 +258,7 @@ impl Server {
             saving: Default::default(),
             histories: config.store.clone().map(Histories::new),
             agents: Agents::default(),
+            bodies: Bodies::default(),
             directory: config.store.clone().map(Directory::new),
             config,
             hub: Mutex::new(hub),

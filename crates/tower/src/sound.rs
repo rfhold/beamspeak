@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use beamspeak_core::Destination;
-use beamspeak_voice::proximity::{Falloff, Hearing};
+use beamspeak_voice::proximity::{Falloff, Hearing, Pose};
 
 use crate::layout::{Layout, Slot};
 use crate::plan::{
@@ -74,6 +74,12 @@ fn to_door(side: crate::Side, room: usize, at: Position) -> f32 {
     (at[0] - x).hypot(at[2] - z)
 }
 
+/// Whether people at these places can hear each other, unless they are quiet.
+pub fn in_earshot(a: Position, b: Position) -> bool {
+    let gains = HEARING.gains(&Pose::at(a), b);
+    gains.left + gains.right > 0.02
+}
+
 /// The channels to be connected to at a place, and how loud to be heard in
 /// each. `now` are those already connected.
 pub fn visits(
@@ -139,8 +145,6 @@ fn loudness(slot: Slot, room: Option<usize>, at: Position) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use beamspeak_voice::proximity::Pose;
-
     use super::*;
     use crate::layout::tests::tower;
     use crate::plan::Side;

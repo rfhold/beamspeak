@@ -8,7 +8,7 @@ use beamspeak_tower::{CHANNEL, LAYOUT, Layout};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::{Value, json};
 
-use super::{Agent, Failure, invalid};
+use super::{Agent, Failure, bodies, invalid};
 use crate::connection::now_ms;
 use crate::history::Keep;
 use crate::hub::Member;
@@ -57,6 +57,9 @@ pub enum Place {
     /// By the last part of its scope.
     Direct(String),
     Mentions,
+    Tower,
+    /// Of its body in the tower.
+    Surroundings,
 }
 
 impl Place {
@@ -74,6 +77,8 @@ impl Place {
                 "channels" => Self::Channels,
                 "directs" => Self::Directs,
                 "mentions" => Self::Mentions,
+                "tower" => Self::Tower,
+                "surroundings" => Self::Surroundings,
                 _ => return None,
             },
             Some(("channels", name)) => {
@@ -109,6 +114,8 @@ impl Place {
             Self::Directs => "directs".into(),
             Self::Direct(id) => format!("directs/{id}"),
             Self::Mentions => "mentions".into(),
+            Self::Tower => "tower".into(),
+            Self::Surroundings => "surroundings".into(),
         };
         format!("{SCHEME}{path}")
     }
@@ -119,18 +126,22 @@ impl Place {
             Self::Channel(name) => Some(name.clone()),
             Self::Direct(id) => Some(format!("{DIRECT}{id}")),
             Self::Mentions => Some(member.principal().inbox()),
-            Self::Me | Self::People | Self::Channels | Self::Directs => None,
+            _ => None,
         }
     }
 
     /// Whether the server tells when it changes.
     pub fn has_news(&self) -> bool {
-        !matches!(self, Self::Me | Self::People)
+        !matches!(self, Self::Me | Self::People | Self::Tower)
     }
 }
 
 impl Agent {
     pub async fn may_read(&self, place: &Place) -> Result<bool, Failure> {
+        // Everyone in 3D is there, and nobody else.
+        if *place == Place::Channel(CHANNEL.into()) && self.has_tower() {
+            return Ok(false);
+        }
         match place.scope(&self.0.member) {
             None => Ok(true),
             Some(scope) => Ok(match self.0.check_entry(&scope).await {
@@ -139,6 +150,11 @@ impl Agent {
                 Err(refusal) => return Err(refusal.into()),
             }),
         }
+    }
+
+    fn has_tower(&self) -> bool {
+        let hub = self.0.shared.hub.lock().unwrap();
+        hub.object(CHANNEL, LAYOUT).is_some()
     }
 
     pub async fn resources(&self) -> Result<Vec<Value>, Failure> {
@@ -189,6 +205,23 @@ impl Agent {
                 describe(place, name, title.into(), description)
             })
             .collect();
+        if self.has_tower() {
+            resources.extend([
+                describe(
+                    Place::Tower,
+                    "tower",
+                    "Tower".into(),
+                    "The floors, servers and channels of the 3D tower, and who is where.",
+                ),
+                describe(
+                    Place::Surroundings,
+                    "surroundings",
+                    "Surroundings".into(),
+                    "While you are in the tower: where you are, what you are doing, who is in \
+                     earshot, and what they said. Listen to this to hear them.",
+                ),
+            ]);
+        }
         for channel in self.channels() {
             let title = format!("#{channel}");
             let name = format!("channel {channel}");
@@ -210,14 +243,10 @@ impl Agent {
         let shared = &self.0.shared;
         let hub = shared.hub.lock().unwrap();
         let layout = hub.object(CHANNEL, LAYOUT);
-        let layout = layout.and_then(|it| Layout::parse(it).ok());
-        let is_here = |url: &str| {
-            let address = pb::address(url);
-            address.is_some_and(|it| shared.config.addresses.contains(&it))
-        };
+        let layout = layout.and_then(|it| Layout::parse(&it.value).ok());
         let mut channels = Vec::new();
         for (_, site) in layout.iter().flat_map(Layout::sites) {
-            if is_here(&site.url) {
+            if shared.config.is_here(&site.url) {
                 channels.push(site.lobby.clone());
                 channels.extend(site.rooms.iter().cloned());
             }
@@ -296,6 +325,14 @@ impl Agent {
                 json!({ "with": self.others(&direct) })
             }
             Place::Mentions => json!({}),
+            Place::Tower => match bodies::tower(&self.0.shared) {
+                Some(tower) => return Ok(tower),
+                None => return invalid("this server has no tower"),
+            },
+            Place::Surroundings => {
+                let principal = self.0.member.principal();
+                return Ok(bodies::surroundings(&self.0.shared, &principal));
+            }
         };
         let scope = place.scope(&self.0.member).unwrap_or_default();
         let mut keep = Keep::default();
@@ -334,9 +371,12 @@ fn describe_keep(keep: Keep) -> String {
     }
 }
 
+pub fn describe_time(ms: i64) -> String {
+    httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64))
+}
+
 pub fn describe_message(event: &pb::TextEvent) -> Value {
-    let time = UNIX_EPOCH + Duration::from_millis(event.timestamp_ms.max(0) as u64);
-    let mut message = json!({ "time": httpdate::fmt_http_date(time), "text": event.text });
+    let mut message = json!({ "time": describe_time(event.timestamp_ms), "text": event.text });
     if event.handle.is_empty() {
         // Anyone may call themselves that.
         message["name"] = event.alias.clone().into();
@@ -365,6 +405,8 @@ mod tests {
             Place::Channel("off topic/ü?".into()),
             Place::Direct(id),
             Place::Mentions,
+            Place::Tower,
+            Place::Surroundings,
         ] {
             assert_eq!(Place::parse(&place.uri()), Some((place, None)));
         }

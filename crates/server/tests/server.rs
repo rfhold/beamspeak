@@ -1712,3 +1712,264 @@ async fn agents_read_write_and_listen() {
         (&json!("a"), &json!("complete"))
     );
 }
+
+/// With a tower of two floors. The server itself is on the upper one.
+async fn start_with_tower(config: Config) -> String {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = port.local_addr().unwrap();
+    drop(port);
+    let layout = json!({ "floors": [
+        { "left": { "name": "Far", "url": "wss://far.example" } },
+        { "right": { "name": "Home", "url": format!("ws://{address}"), "rooms": ["music"] } },
+    ] });
+    let object = |name: &str, value: String, everywhere| beamspeak_server::Object {
+        scope: "tower".into(),
+        name: name.into(),
+        value: value.into(),
+        lasts: false,
+        owners_only: everywhere,
+        everywhere,
+    };
+    let config = Config {
+        addresses: vec![address.to_string()],
+        objects: vec![
+            object("layout", layout.to_string(), true),
+            object("lift", String::new(), false),
+        ],
+        ..config
+    };
+    let server = Server::bind(address, config).await.unwrap();
+    tokio::spawn(server.run());
+    format!("ws://{address}")
+}
+
+#[tokio::test]
+async fn an_agent_leaves_the_tower_when_its_person_is_removed() {
+    let issuer = Issuer::from_seed([5; 32]);
+    let store = Store::memory().unwrap();
+    let url = start_with_tower(Config {
+        members: Some(Arc::new(Members::open(store.clone(), "").await.unwrap())),
+        owners: [[1; 32]].into(),
+        ..with_agents(&issuer, store)
+    })
+    .await;
+    let enter = async |account: u8, name: &str, invite: String| {
+        let identity = Identity::generate().unwrap();
+        let expires = SystemTime::now() + Duration::from_secs(600);
+        let person = Some(([account; 32], name));
+        let pass = issuer.issue(identity.public_key(), person, &[&url], expires);
+        let mut client = Client::connect(&url).await;
+        let hello = client.hello(&identity).await;
+        let Body::AuthProof(mut proof) = proof_with_pass(&url, &identity, &hello, &pass) else {
+            unreachable!()
+        };
+        proof.invite = invite;
+        client.send(Body::AuthProof(proof)).await;
+        let ready = client.next().await;
+        assert!(matches!(ready, Some(Body::SessionReady(_))), "{ready:?}");
+        client
+    };
+    let mut ann = enter(1, "Ann", String::new()).await;
+    ann.send(Body::InviteCreate(pb::InviteCreate {})).await;
+    let code = ann
+        .until(|body| match body {
+            Body::Invite(invite) => Some(invite.code),
+            _ => None,
+        })
+        .await;
+    let _bob = enter(2, "Bob", code).await;
+    ann.request(subscribe("tower")).await.unwrap();
+
+    let scout = Agent::new(&issuer, &url, 2, "Bob", "scout", 600);
+    scout.call("enter_tower", json!({})).await.unwrap();
+    let scout_is = |present: bool| {
+        move |body| match body {
+            Body::PresenceEvent(event) if event.handle == "Bob/scout" => {
+                (event.present == present).then_some(())
+            }
+            _ => None,
+        }
+    };
+    ann.until(scout_is(true)).await;
+    let user = [2; 32].to_vec().into();
+    ann.send(Body::MemberRemove(pb::MemberRemove { user }))
+        .await;
+    ann.until(scout_is(false)).await;
+}
+
+/// Waits until an agent's walk has ended, and returns how.
+async fn arrive(agent: &Agent) -> Value {
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let around = agent.read("beamspeak://surroundings").await;
+            if around["you"]["doing"] == "standing" {
+                return around["you"].clone();
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("it never arrived")
+}
+
+#[tokio::test]
+async fn agents_walk_around_in_the_tower() {
+    let issuer = Issuer::from_seed([5; 32]);
+    let url = start_with_tower(with_agents(&issuer, Store::memory().unwrap())).await;
+    let identity = Identity::generate().unwrap();
+    let expires = SystemTime::now() + Duration::from_secs(600);
+    let pass = issuer.issue(
+        identity.public_key(),
+        Some(([1; 32], "Ann")),
+        &[&url],
+        expires,
+    );
+    let mut ann = Client::connect(&url).await;
+    let hello = ann.hello(&identity).await;
+    ann.send(proof_with_pass(&url, &identity, &hello, &pass))
+        .await;
+    ann.request(subscribe("tower")).await.unwrap();
+    let stand = |x: f32, y: f32, z: f32, sequence: u64| {
+        Body::SpatialUpdate(pb::SpatialUpdate {
+            scope: "tower".into(),
+            position: Some(pb::Vector3 { x, y, z }),
+            orientation: Some(pb::Quaternion {
+                w: 1.0,
+                ..Default::default()
+            }),
+            sequence,
+            on_phone: false,
+        })
+    };
+    // In the lobby upstairs.
+    ann.send(stand(7.0, 5.0, 2.0, 1)).await;
+
+    let scout = Agent::new(&issuer, &url, 2, "Bob", "scout", 600);
+    let around = "beamspeak://surroundings";
+    let nothing = json!({});
+    assert_eq!(scout.read(around).await["in_tower"], false);
+    let early = scout.call("walk_to", json!({ "to": "lift" })).await;
+    assert_eq!(early.unwrap_err(), "use enter_tower first");
+    let mut events = scout.listen(&[around, "beamspeak://channels/tower"]).await;
+    let first = events.next().await;
+    let honored = &first["params"]["notifications"]["resourceSubscriptions"];
+    assert_eq!(*honored, json!([around]));
+
+    scout.call("enter_tower", nothing.clone()).await.unwrap();
+    let arrival = ann.presence().await;
+    assert_eq!((&*arrival.handle, arrival.present), ("Bob/scout", true));
+    let place = ann
+        .until(|body| match body {
+            Body::SpatialEvent(event) => event.position,
+            _ => None,
+        })
+        .await;
+    assert!(place.x.hypot(place.z) < 2.0 && place.y == 0.0, "{place:?}");
+
+    // It may not go everywhere.
+    let tower = scout.read("beamspeak://tower").await;
+    let [far, home] = [0, 1].map(|floor| &tower["floors"][floor]["servers"][0]);
+    assert_eq!(
+        (&far["you_may_enter"], &home["you_may_enter"]),
+        (&json!(false), &json!(true))
+    );
+    assert_eq!(home["channels"][1]["channel"], "#music");
+    for bad in [
+        json!({ "to": "#nowhere" }),
+        json!({ "to": "@Zoe" }),
+        json!({ "to": "lift", "floor": 3 }),
+        json!({ "to": "#music", "follow": true }),
+    ] {
+        assert!(scout.call("walk_to", bad.clone()).await.is_err(), "{bad}");
+    }
+
+    // Up with the lift, and into a room.
+    scout
+        .call("walk_to", json!({ "to": "#music" }))
+        .await
+        .unwrap();
+    let you = arrive(&scout).await;
+    assert_eq!(
+        (&you["place"], &you["floor"]),
+        (&json!("#music of Home"), &json!(2))
+    );
+    assert_eq!(you["last"], "you arrived at #music");
+    assert_eq!(events.update().await, (around.into(), Value::Null));
+
+    // To someone, and on when they go.
+    let follow = json!({ "to": "@ann", "follow": true });
+    scout.call("walk_to", follow).await.unwrap();
+    let is_near = |around: &Value| {
+        let near = around["in_earshot"].as_array().unwrap();
+        let ann = near.iter().find(|it| it["who"] == "@Ann");
+        ann.is_some_and(|it| it["meters"].as_f64().unwrap() < 2.0)
+    };
+    for x in [7.0, 13.0] {
+        ann.send(stand(x, 5.0, 2.0, x as u64)).await;
+        timeout(Duration::from_secs(20), async {
+            while !is_near(&scout.read(around).await) {
+                sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .expect("it never came");
+    }
+
+    // They hear each other, and so does someone in the lobby without 3D.
+    ann.request(subscribe("lobby")).await.unwrap();
+    let said = scout.call("say_nearby", json!({ "text": "hello" })).await;
+    assert_eq!(said.unwrap(), around);
+    let mut scopes = Vec::new();
+    for _ in 0..2 {
+        let heard = ann
+            .until(|body| match body {
+                Body::UtteranceEvent(event) => Some(event),
+                _ => None,
+            })
+            .await;
+        assert_eq!(heard.text, "hello");
+        scopes.push(heard.scope);
+    }
+    scopes.sort();
+    assert_eq!(scopes, ["lobby", "tower"]);
+    for scope in ["tower", "lobby"] {
+        let utterance = pb::UtterancePublish {
+            scope: scope.into(),
+            utterance_id: 9,
+            text: "hi scout".into(),
+            spoken: false,
+        };
+        ann.request(Body::UtterancePublish(utterance))
+            .await
+            .unwrap();
+    }
+    loop {
+        let (place, heard) = events.update().await;
+        assert_eq!(place, around);
+        if !heard.is_null() {
+            assert_eq!(
+                (&heard["from"], &heard["text"]),
+                (&json!("@Ann"), &json!("hi scout"))
+            );
+            break;
+        }
+    }
+    let heard = scout.read(around).await["heard"].take();
+    assert_eq!(heard.as_array().unwrap().len(), 1, "{heard}");
+
+    // It cannot follow to another server.
+    ann.send(stand(-7.0, 0.0, 2.0, 20)).await;
+    let denied = scout.call("walk_to", json!({ "to": "@Ann" })).await;
+    let reason = "@Ann is in #lobby of Far, where you may not go";
+    assert_eq!(denied.unwrap_err(), reason);
+
+    scout.call("leave_tower", nothing).await.unwrap();
+    let gone = ann
+        .until(|body| match body {
+            Body::PresenceEvent(event) if event.scope == "tower" => Some(event),
+            _ => None,
+        })
+        .await;
+    assert!(!gone.present);
+    assert_eq!(scout.read(around).await["in_tower"], false);
+}

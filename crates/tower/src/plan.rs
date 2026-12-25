@@ -17,9 +17,9 @@ pub const ROOM_FRONT: f32 = 0.0;
 pub const BACK: f32 = -6.0;
 pub const DOOR_WIDTH: f32 = 2.0;
 /// Half the width of a person.
-const GIRTH: f32 = 0.35;
+pub(crate) const GIRTH: f32 = 0.35;
 /// Sofas line the back of lobbies.
-const SOFAS: f32 = -4.9;
+pub(crate) const SOFAS: f32 = -4.9;
 /// Tables stand in the middle of lobbies and rooms, and people around them.
 pub const TABLE_RADIUS: f32 = 0.8;
 

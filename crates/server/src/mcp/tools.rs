@@ -4,14 +4,16 @@ use beamspeak_protocol as pb;
 use serde_json::{Map, Value, json};
 
 use super::place::Place;
-use super::{Agent, Failure, invalid};
+use super::{Agent, Failure, bodies, invalid};
 use crate::connection::{Refusal, refuse};
 use crate::people::is_private;
+use crate::talk::Talker;
 
 const DAY: u64 = 24 * 60 * 60;
 
 pub fn list() -> Value {
     let text = json!({ "type": "string", "description": "Markdown. @HANDLE mentions someone." });
+    let nothing = json!({ "type": "object", "additionalProperties": false });
     json!([
         {
             "name": "send_direct",
@@ -71,6 +73,71 @@ pub fn list() -> Value {
             },
             "annotations": { "destructiveHint": true, "idempotentHint": true },
         },
+        {
+            "name": "enter_tower",
+            "title": "Enter the tower",
+            "description": "Gives you a body in the 3D tower, on the lift, where everyone there \
+                sees you. It goes away with leave_tower, or after ten minutes in which you \
+                neither ask for nor listen to anything.",
+            "inputSchema": nothing,
+            "annotations": { "destructiveHint": false, "idempotentHint": true },
+        },
+        {
+            "name": "leave_tower",
+            "title": "Leave the tower",
+            "description": "Takes your body out of the tower.",
+            "inputSchema": nothing,
+            "annotations": { "destructiveHint": false, "idempotentHint": true },
+        },
+        {
+            "name": "walk_to",
+            "title": "Walk somewhere in the tower",
+            "description": "Sets off at once, taking the lift if need be, and does not wait until \
+                you are there: beamspeak://surroundings tells. You can enter the channels of \
+                this server, and see others only from the lift.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "description": "A channel such as \"#music\", someone such as \"@ann\", \
+                            or \"lift\".",
+                    },
+                    "follow": {
+                        "type": "boolean",
+                        "description": "Whether to stay with that person as they walk on.",
+                    },
+                    "floor": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Where to ride with the lift, if that is where you go.",
+                    },
+                },
+                "required": ["to"],
+                "additionalProperties": false,
+            },
+            "annotations": { "destructiveHint": false, "idempotentHint": true },
+        },
+        {
+            "name": "stop_walking",
+            "title": "Stop walking",
+            "description": "Stay where you are, and follow nobody.",
+            "inputSchema": nothing,
+            "annotations": { "destructiveHint": false, "idempotentHint": true },
+        },
+        {
+            "name": "say_nearby",
+            "title": "Say something nearby",
+            "description": "Shows a few words above you to everyone in earshot, for a moment. \
+                Nobody keeps them. The result says who that was.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"],
+                "additionalProperties": false,
+            },
+            "annotations": { "destructiveHint": false, "openWorldHint": true },
+        },
     ])
 }
 
@@ -86,6 +153,11 @@ impl Agent {
             "send_direct" => self.send_direct(arguments).await,
             "send_message" => self.send_message(arguments).await,
             "set_keeping" => self.set_keeping(arguments).await,
+            "enter_tower" => self.enter_tower(),
+            "leave_tower" => self.leave_tower(),
+            "walk_to" => self.walk_to(arguments),
+            "stop_walking" => self.stop_walking(),
+            "say_nearby" => self.say_nearby(arguments),
             name => return invalid(format!("there is no tool {name}")),
         };
         Ok(match done {
@@ -151,6 +223,48 @@ impl Agent {
         };
         self.0.keep(update).await?;
         Ok(json!({ "uri": uri }))
+    }
+
+    fn enter_tower(&self) -> Result<Value, Refusal> {
+        let Talker { member, shared } = &self.0;
+        bodies::enter(shared, member)?;
+        Ok(bodies::surroundings(shared, &member.principal()))
+    }
+
+    fn leave_tower(&self) -> Result<Value, Refusal> {
+        let Talker { member, shared } = &self.0;
+        shared.bodies.leave(&member.principal());
+        Ok(bodies::surroundings(shared, &member.principal()))
+    }
+
+    fn walk_to(&self, arguments: &Map<String, Value>) -> Result<Value, Refusal> {
+        let to = text(arguments, "to")?;
+        let follow = match arguments.get("follow") {
+            None => false,
+            Some(Value::Bool(follow)) => *follow,
+            Some(_) => return refuse("invalid", "follow must be true or false"),
+        };
+        let floor = match arguments.get("floor") {
+            None => None,
+            Some(floor) => match floor.as_u64() {
+                Some(floor) => Some(floor),
+                None => return refuse("invalid", "floor must be a number from 1"),
+            },
+        };
+        let Talker { member, shared } = &self.0;
+        bodies::go(shared, &member.principal(), to, floor, follow)
+    }
+
+    fn stop_walking(&self) -> Result<Value, Refusal> {
+        let Talker { member, shared } = &self.0;
+        bodies::stop(shared, &member.principal())?;
+        Ok(bodies::surroundings(shared, &member.principal()))
+    }
+
+    fn say_nearby(&self, arguments: &Map<String, Value>) -> Result<Value, Refusal> {
+        let Talker { member, shared } = &self.0;
+        let near = bodies::say(shared, &member.principal(), text(arguments, "text")?)?;
+        Ok(json!({ "uri": Place::Surroundings.uri(), "in_earshot": near }))
     }
 }
 

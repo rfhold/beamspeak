@@ -8,6 +8,7 @@ use std::time::Duration;
 use beamspeak_protocol as pb;
 use beamspeak_protocol::{Body, Envelope, Message};
 use beamspeak_tower::{CHANNEL, LAYOUT};
+use serde_json::Value;
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message as Frame;
 
@@ -50,12 +51,16 @@ pub enum News {
     Kept(String),
     /// There is a new conversation, or a new channel.
     Listed,
+    /// Someone near its body said something, or not so near.
+    Uttered(Arc<pb::UtteranceEvent>),
+    /// Its surroundings have changed, perhaps by what someone said.
+    Nearby(Option<Value>),
 }
 
 /// Has an agent be in these scopes until dropped, and a bit longer.
 pub struct Listening {
     shared: Arc<Shared>,
-    principal: Principal,
+    member: Member,
     scopes: Vec<String>,
     pub news: broadcast::Receiver<News>,
     /// Whether it may stay for that bit.
@@ -78,6 +83,14 @@ impl Agents {
     pub fn id(&self, principal: &Principal) -> Option<String> {
         let present = self.present.lock().unwrap();
         Some(present.get(principal)?.member.id.clone())
+    }
+
+    pub fn tell(&self, principal: &Principal, news: News) {
+        let present = self.present.lock().unwrap();
+        if let Some(agent) = present.get(principal) {
+            // Fails only if nobody listens right now.
+            let _ = agent.news.send(news);
+        }
     }
 
     /// What the agent heard in a scope since it began to listen.
@@ -124,7 +137,7 @@ pub fn listen(shared: &Arc<Shared>, member: &Member, scopes: Vec<String>) -> Opt
     }
     Some(Listening {
         shared: Arc::clone(shared),
-        principal,
+        member: agent.member.clone(),
         scopes,
         news: agent.news.subscribe(),
         lingers: true,
@@ -133,6 +146,12 @@ pub fn listen(shared: &Arc<Shared>, member: &Member, scopes: Vec<String>) -> Opt
 
 /// Takes in what reaches an agent until it is gone.
 async fn hear(shared: Arc<Shared>, principal: Principal, id: String, mut queues: Queues) {
+    // It gets this again when it enters the tower.
+    let mut layout = {
+        let hub = shared.hub.lock().unwrap();
+        let layout = hub.object(CHANNEL, LAYOUT);
+        layout.map(|it| it.value.clone()).unwrap_or_default()
+    };
     while let Some(batch) = queues.main.recv().await {
         for frame in batch {
             let Frame::Binary(bytes) = frame else {
@@ -158,9 +177,14 @@ async fn hear(shared: Arc<Shared>, principal: Principal, id: String, mut queues:
                     }
                     News::Said(Arc::new(event))
                 }
+                Some(Body::UtteranceEvent(event)) => News::Uttered(Arc::new(event)),
                 Some(Body::KeepEvent(event)) => News::Kept(event.scope),
                 Some(Body::Direct(_)) => News::Listed,
                 Some(Body::ObjectEvent(it)) if (&*it.scope, &*it.name) == (CHANNEL, LAYOUT) => {
+                    if it.value == layout {
+                        continue;
+                    }
+                    layout = it.value.into();
                     News::Listed
                 }
                 _ => continue,
@@ -171,10 +195,17 @@ async fn hear(shared: Arc<Shared>, principal: Principal, id: String, mut queues:
     }
 }
 
+impl Listening {
+    /// Who the agent is to others.
+    pub fn member(&self) -> &Member {
+        &self.member
+    }
+}
+
 impl Drop for Listening {
     fn drop(&mut self) {
         let shared = Arc::clone(&self.shared);
-        let principal = self.principal.clone();
+        let principal = self.member.principal();
         let scopes = std::mem::take(&mut self.scopes);
         if self.lingers
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
