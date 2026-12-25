@@ -20,6 +20,7 @@ join its channel.
 | `crates/pass` | Lets a central service vouch for users of many servers |
 | `crates/voice` | Voice detection, jitter buffer, proximity, Opus, mixing |
 | `crates/protocol` | Messages generated from `proto/` |
+| `website` | The page at beamspeak.io |
 
 [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) explains how these fit
 together, and [proto/README.md](proto/README.md) describes the protocol.

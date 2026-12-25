@@ -29,3 +29,7 @@ deploy *args:
 # `down FOLDER` keeps a last backup there and deletes the machine. `up BACKUP` brings it back.
 spin direction place:
     scripts/spin.sh {{ quote(direction) }} {{ quote(place) }}
+
+# Put the page in website/ at beamspeak.io.
+site *args:
+    cd website && pnpm install --frozen-lockfile && pnpm run deploy {{ args }}
