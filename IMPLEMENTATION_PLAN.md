@@ -14,7 +14,8 @@
 - Shared, exported voice helpers, including voice detection.
 - Buf for every protobuf generation step. Generated code is tracked, so a
   checkout builds without Buf.
-- Not for now: federation, message history, end-to-end encryption.
+- Channels keep messages only if an owner says so, for as long as they say.
+- Not for now: federation, end-to-end encryption.
 
 ## Architecture
 
@@ -71,6 +72,14 @@ is a SQLite file, or a bucket in NATS JetStream for several machines.
 - **A change is saved before anyone is told about it.**
 - **Reads go to the leader of the NATS stream**, as its other copies can be
   behind.
+- **Each message is a value of its own**, under its channel and a number. Numbers
+  have no gaps, so a client can tell what it missed, and two servers cannot both
+  use the same one. The first is the time in milliseconds, so that numbers do not
+  repeat after everything was deleted.
+- **A shorter limit rewrites old messages.** The channel is marked until that is
+  done, so that it is finished after a crash.
+- **Kept messages name their author** as they were called then, since they may be
+  gone.
 - **The files of earlier versions are only read**, once, into a new store.
 - **A lease says who is active.** Its holder stops a few seconds before anyone
   else can get it. Nothing uses it yet.
@@ -240,6 +249,7 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 | Invites work once and survive restarts, aliases reach others, a full server | `crates/server/tests/server.rs`, `crates/server/src/members.rs` |
 | The store, alike on SQLite and three NATS servers | `scripts/test-nats.sh` |
 | No confirmed write is lost when the leading NATS server is killed | `scripts/test-failover.sh` |
+| Kept messages: pages, limits, catching up, who may change what | `crates/server/src/history.rs`, `crates/server/tests/server.rs`, `crates/core/src/session.rs`, `tests/browser/accounts.mjs`, `crates/desktop/tests/window.rs` |
 | An invite link and an alias in Firefox | `scripts/test-browser.sh` |
 | Accounts in Firefox with a pretend security key: web and native sign-in, several devices, signing out, recovery, removal, blocking | `tests/browser/accounts.mjs` |
 | Loss, reordering, jitter (simulated), mixing | `crates/voice` |

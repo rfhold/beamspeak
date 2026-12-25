@@ -64,7 +64,7 @@ button.quiet { width: 1.75rem; height: 1.75rem; padding: 0; color: var(--muted);
 button.quiet:hover { color: var(--bright); background: var(--hover); }
 button:disabled { opacity: 0.5; pointer-events: none; }
 
-select { appearance: none; padding-right: 2rem; text-overflow: ellipsis; background: url(icons/chevron-down.svg) right 10px center / 0.875rem no-repeat; cursor: pointer; }
+select { appearance: none; padding-right: 2rem; text-overflow: ellipsis; background: url(icons/select.svg) right 10px center / 0.875rem no-repeat; cursor: pointer; }
 select:hover { background-color: var(--hover); }
 option { background: var(--plate); }
 
@@ -247,6 +247,8 @@ i.busy::after { content: none; }
 #chat header .icon { color: var(--muted); }
 #title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 1.125rem; }
 #count { flex: none; padding-left: 0.4rem; font-size: 0.875rem; color: var(--muted); }
+#kept { margin-left: auto; flex: none; font-size: 0.875rem; color: var(--muted); }
+#keep { width: auto; margin-left: auto; flex: none; }
 #trouble::before { content: ""; display: inline-block; width: 0.875rem; height: 0.875rem; margin-right: 0.5rem; vertical-align: -0.1rem; background: var(--note); mask: url(icons/triangle-alert.svg) center / contain; }
 #notice { --note: var(--system); flex: none; display: flex; align-items: center; gap: 0.75rem; padding: 0.5rem 1.25rem; font-size: 0.875rem; color: var(--bright); background: rgb(from var(--note) r g b / 0.1); border-bottom: 1px solid var(--border); }
 
@@ -317,6 +319,7 @@ i.busy::after { content: none; }
 .body .image { color: var(--muted); }
 .body .image::before { content: "\1f5bc\fe0e  "; }
 
+#logs .earlier { flex: none; align-self: center; margin: 0.75rem; }
 #latest { position: absolute; bottom: 1rem; left: 50%; translate: -50%; width: 2rem; padding: 0; border-radius: 50%; background: var(--plate); }
 #latest:hover { background: var(--hover); }
 #captions { flex: none; padding: 0 1.25rem; font-size: 0.875rem; overflow-wrap: anywhere; }
@@ -358,7 +361,8 @@ i.busy::after { content: none; }
   .managed li { flex-wrap: wrap; }
   .managed li div { flex-basis: 60%; }
   #return { grid-column: 1 / -1; }
-  #chat header { display: none; }
+  #chat header { height: auto; padding: 0.4rem 1rem; }
+  #chat header > :not(#keep, #kept), #chat header:has(> #keep[hidden]):has(> #kept[hidden]) { display: none; }
   #managing { order: 4; display: flex; background: var(--panel); }
   #controls { order: 4; grid-template-columns: 1fr auto; align-items: center; padding-block: 0.5rem; background: var(--panel); }
   #microphone { grid-row: 2; grid-column: 1 / -1; }

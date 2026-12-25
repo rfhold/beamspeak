@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use beamspeak_browser::{default_server, window};
 use beamspeak_core::{
-    Chat, Entry, LinkPhase, MAX_TEXT_BYTES, Member, NAME_DOTS, Roster, State, Status, clean_alias,
-    hex, name_dots, name_hue, parse_server,
+    Chat, Earlier, Entry, Keep, Limit, LinkPhase, MAX_TEXT_BYTES, Member, NAME_DOTS, Roster, State,
+    Status, clean_alias, hex, name_dots, name_hue, parse_server,
 };
 use beamspeak_tower::{Layout, Site};
 use wasm_bindgen::prelude::*;
@@ -68,6 +68,9 @@ struct Tile {
 struct Log {
     scroller: Element,
     rows: Element,
+    /// Loads older messages.
+    earlier: HtmlButtonElement,
+    first: Option<Entry>,
     last: Option<Entry>,
 }
 
@@ -243,6 +246,9 @@ impl Page {
 
     pub fn show(&mut self, state: &State, voice: &State) {
         let old = self.state.replace(state.clone());
+        if old.as_ref().is_none_or(|old| old.keep != state.keep) {
+            show_keep(state.keep);
+        }
         self.voice = Some(voice.clone());
         let is_here =
             |old: State| (old.server, old.channel) == (state.server.clone(), state.channel.clone());
@@ -253,6 +259,8 @@ impl Page {
         } else {
             self.show_strip(state);
         }
+        self.log((state.server.clone(), state.channel.clone()))
+            .offer_earlier(state.earlier);
         let status = get::<Element>("status");
         status.set_class_name(match state.status {
             Status::Online => "online",
@@ -549,7 +557,8 @@ impl Page {
 
     pub fn add_chat(&mut self, chat: Chat) {
         let state = self.state.as_ref();
-        if matches!(chat.entry, Entry::Message { .. })
+        if !chat.earlier
+            && matches!(chat.entry, Entry::Message { .. })
             && state.is_some_and(|state| state.server != chat.server)
         {
             self.unread.insert(chat.server.clone());
@@ -557,7 +566,29 @@ impl Page {
                 self.show_strip(&state);
             }
         }
-        self.log((chat.server, chat.channel)).add(chat.entry);
+        let log = self.log((chat.server, chat.channel));
+        if chat.earlier {
+            log.add_earlier(chat.entry);
+        } else {
+            log.add(chat.entry);
+        }
+    }
+
+    /// How long the channel should keep messages from now on, if the user just
+    /// chose that and stands by it.
+    pub fn chosen_limit(&self) -> Option<Limit> {
+        let state = self.state.as_ref()?;
+        let keep = state.keep?;
+        let index = get::<HtmlSelectElement>("keep").selected_index();
+        let limit = *limits(keep.limit).get(usize::try_from(index).ok()?)?;
+        let question = match limit {
+            Limit::Nothing => "Delete all messages that this channel has kept, for everyone?",
+            _ => "Delete the messages that are older than that, for everyone?",
+        };
+        let sure = limit >= keep.limit || window().confirm_with_message(question).unwrap_or(false);
+        // Until the server agrees.
+        show_keep(Some(keep));
+        sure.then_some(limit)
     }
 
     /// Shows whether the message being written can be sent.
@@ -612,8 +643,16 @@ impl Log {
         let rows = create("div", "");
         append(&scroller, &rows);
         append(&get("logs"), &scroller);
-        let position = scroller.clone();
+        // The column is reversed, so this is above them.
+        let earlier: HtmlButtonElement = create("button", "earlier").unchecked_into();
+        earlier.set_hidden(true);
+        append(&scroller, &earlier);
+        let (position, button) = (scroller.clone(), earlier.clone());
         let on_scroll = Closure::<dyn Fn()>::new(move || {
+            let above = position.scroll_height() - position.client_height() + position.scroll_top();
+            if above < 200 && !button.hidden() {
+                button.click();
+            }
             get::<HtmlElement>("latest").set_hidden(position.scroll_top() > -60);
         });
         // Dropped by the browser along with the element.
@@ -622,18 +661,79 @@ impl Log {
         Self {
             scroller,
             rows,
+            earlier,
+            first: None,
             last: None,
         }
+    }
+
+    /// Lets the user load what was said before all this.
+    fn offer_earlier(&self, earlier: Earlier) {
+        let full = self.rows.child_element_count() >= MAX_ROWS;
+        self.earlier.set_hidden(full || earlier == Earlier::Nothing);
+        self.earlier.set_disabled(earlier == Earlier::Loading);
+        set_text(
+            &self.earlier,
+            match earlier {
+                Earlier::Loading => "Loading",
+                _ => "Show earlier messages",
+            },
+        );
+    }
+
+    fn add_earlier(&mut self, entry: Entry) {
+        let above = row(&entry, true);
+        match (self.first.take(), self.rows.first_element_child()) {
+            (Some(first), Some(old)) => {
+                // Its author may be named above now.
+                let below = row(&first, !first.continues(&entry));
+                let _ = old.replace_with_with_node_2(&above, &below);
+            }
+            _ => {
+                append(&self.rows, &above);
+                self.last = Some(entry.clone());
+            }
+        }
+        self.first = Some(entry);
     }
 
     fn add(&mut self, entry: Entry) {
         let continues = self.last.as_ref().is_some_and(|last| entry.continues(last));
         append(&self.rows, &row(&entry, !continues));
+        self.first.get_or_insert_with(|| entry.clone());
         self.last = Some(entry);
         if self.rows.child_element_count() > MAX_ROWS
             && let Some(oldest) = self.rows.first_element_child()
         {
             oldest.remove();
+        }
+    }
+}
+
+/// What to offer in a channel with this limit.
+fn limits(current: Limit) -> Vec<Limit> {
+    let mut limits = Limit::CHOICES.to_vec();
+    if !limits.contains(&current) {
+        limits.push(current);
+        limits.sort();
+    }
+    limits
+}
+
+/// Everyone sees when messages are kept, and owners can change it.
+fn show_keep(keep: Option<Keep>) {
+    let writable = keep.is_some_and(|keep| keep.writable);
+    let limit = keep.map_or(Limit::Nothing, |keep| keep.limit);
+    let kept = get::<HtmlElement>("kept");
+    kept.set_hidden(writable || limit == Limit::Nothing);
+    set_text(&kept, &limit.label());
+    let select = get::<HtmlSelectElement>("keep");
+    select.set_hidden(!writable);
+    select.set_length(0);
+    for choice in limits(limit) {
+        if let Ok(option) = HtmlOptionElement::new_with_text(&choice.label()) {
+            option.set_selected(choice == limit);
+            append(&select, &option);
         }
     }
 }
@@ -834,9 +934,17 @@ pub fn focus(id: &str) {
     let _ = get::<HtmlElement>(id).focus();
 }
 
+/// With the date, unless that is today.
 fn time(timestamp_ms: i64) -> String {
     let date = js_sys::Date::new(&(timestamp_ms as f64).into());
-    format!("{:02}:{:02}", date.get_hours(), date.get_minutes())
+    let time = format!("{:02}:{:02}", date.get_hours(), date.get_minutes());
+    let day = |date: &js_sys::Date| (date.get_full_year(), date.get_month(), date.get_date());
+    let (year, month, number) = day(&date);
+    if day(&js_sys::Date::new_0()) == (year, month, number) {
+        time
+    } else {
+        format!("{year}-{:02}-{number:02} {time}", month + 1)
+    }
 }
 
 /// What the user wants to be called.

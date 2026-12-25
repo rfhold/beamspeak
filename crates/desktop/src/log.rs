@@ -40,30 +40,49 @@ impl Log {
         self.rows.is_empty()
     }
 
+    pub fn is_full(&self) -> bool {
+        self.rows.len() >= MAX_ROWS
+    }
+
     pub fn get(&self, index: usize) -> Option<&Row> {
         self.rows.get(index)
     }
 
     pub fn add(&mut self, entry: Entry, cx: &mut App) {
-        let full = self.rows.len() == MAX_ROWS;
+        let full = self.is_full();
         if full {
             self.rows.pop_front();
         }
-        self.rows.push_back(Row {
-            id: self.added,
-            heading: !self
-                .rows
-                .back()
-                .is_some_and(|last| entry.continues(&last.entry)),
-            plain: matches!(&entry, Entry::Message { text, .. } if markdown(text).is_none()),
-            entry,
-        });
-        self.added += 1;
+        let last = self.rows.back();
+        let heading = !last.is_some_and(|last| entry.continues(&last.entry));
+        let row = self.row(entry, heading);
+        self.rows.push_back(row);
         self.scroller.update(cx, |scroller, cx| {
             if full {
                 scroller.splice(0..1, 0, cx);
             }
             scroller.append(1, cx);
         });
+    }
+
+    /// Puts this before everything else.
+    pub fn add_earlier(&mut self, entry: Entry, cx: &mut App) {
+        if let Some(first) = self.rows.front_mut() {
+            first.heading = !first.entry.continues(&entry);
+        }
+        let row = self.row(entry, true);
+        self.rows.push_front(row);
+        self.scroller
+            .update(cx, |scroller, cx| scroller.prepend(1, cx));
+    }
+
+    fn row(&mut self, entry: Entry, heading: bool) -> Row {
+        self.added += 1;
+        Row {
+            id: self.added,
+            heading,
+            plain: matches!(&entry, Entry::Message { text, .. } if markdown(text).is_none()),
+            entry,
+        }
     }
 }

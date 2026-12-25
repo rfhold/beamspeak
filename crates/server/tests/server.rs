@@ -1017,3 +1017,108 @@ async fn a_full_server_turns_clients_away() {
     sleep(Duration::from_millis(200)).await;
     Client::join(&url, "lobby").await;
 }
+
+#[tokio::test]
+async fn channels_keep_messages_if_an_owner_says_so() {
+    let owner = Identity::generate().unwrap();
+    let store = Store::memory().unwrap();
+    let config = || Config {
+        owners: HashSet::from([owner.public_key()]),
+        store: Some(store.clone()),
+        ..Default::default()
+    };
+    let url = start(config()).await;
+    let keep = |keep, seconds| {
+        let scope = "lobby".into();
+        Body::KeepPublish(pb::KeepPublish {
+            scope,
+            keep,
+            seconds,
+        })
+    };
+    let acked = async |client: &mut Client| {
+        let ack = |body| matches!(body, Body::Ack(_)).then_some(());
+        client.until(ack).await
+    };
+    let kept = async |client: &mut Client| {
+        client
+            .until(|body| match body {
+                Body::KeepEvent(event) => Some(event),
+                _ => None,
+            })
+            .await
+    };
+    let history = async |client: &mut Client, after| {
+        let scope = "lobby".into();
+        let request = pb::HistoryRequest {
+            scope,
+            after,
+            before: 0,
+        };
+        client.send(Body::HistoryRequest(request)).await;
+        let messages = client
+            .until(|body| match body {
+                Body::History(history) => Some(history.messages),
+                _ => None,
+            })
+            .await;
+        acked(client).await;
+        messages
+    };
+    let enter = async |client: &mut Client| {
+        client.send(subscribe("lobby")).await;
+        let event = kept(client).await;
+        acked(client).await;
+        event
+    };
+
+    let mut boss = Client::login(&url, &owner).await;
+    assert_eq!(
+        boss.request(keep(true, 0)).await.unwrap_err(),
+        "not_subscribed"
+    );
+    let event = enter(&mut boss).await;
+    assert!(event.writable && !event.keep);
+    let mut guest = Client::login(&url, &Identity::generate().unwrap()).await;
+    assert!(!enter(&mut guest).await.writable);
+    assert_eq!(
+        guest.request(keep(true, 0)).await.unwrap_err(),
+        "not_allowed"
+    );
+    guest.request(text("lobby", "gone")).await.unwrap();
+    assert_eq!(boss.text().await.number, 0);
+
+    assert_eq!(
+        boss.request(keep(true, 5)).await.unwrap_err(),
+        "invalid_limit"
+    );
+    boss.request(keep(true, 0)).await.unwrap();
+    let event = kept(&mut guest).await;
+    assert!(event.keep && !event.writable);
+    guest
+        .send(Body::Profile(pb::Profile {
+            alias: "Ann".into(),
+        }))
+        .await;
+    for said in ["one", "two"] {
+        guest.send(text("lobby", said)).await;
+    }
+    let one = boss.text().await;
+    let two = boss.text().await;
+    assert_eq!((&*one.text, &*one.alias), ("one", "Ann"));
+    assert_eq!(two.number, one.number + 1);
+
+    // For whoever comes later, also after a restart.
+    let url = start(config()).await;
+    let mut late = Client::login(&url, &Identity::generate().unwrap()).await;
+    assert_eq!(enter(&mut late).await.newest, two.number);
+    assert_eq!(history(&mut late, 0).await, [one.clone(), two.clone()]);
+    assert_eq!(history(&mut late, one.number).await, [two]);
+    late.request(subscribe("other")).await.unwrap();
+    let elsewhere = pb::HistoryRequest {
+        scope: "secret".into(),
+        ..Default::default()
+    };
+    let refused = late.request(Body::HistoryRequest(elsewhere)).await;
+    assert_eq!(refused.unwrap_err(), "not_subscribed");
+}

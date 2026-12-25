@@ -3,6 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::future::pending;
 use std::net::SocketAddr;
+use std::ops::RangeInclusive;
 use std::pin::pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard};
@@ -22,6 +23,7 @@ use uuid::Uuid;
 
 use crate::Shared;
 use crate::gateway::Tunnel;
+use crate::history::{self, Keep};
 use crate::hub::{Hub, Member, Outbox, Queues};
 
 /// How long someone who was removed can stay at most.
@@ -37,6 +39,8 @@ const MAX_NAME_BYTES: usize = 128;
 const MAX_SCOPES: usize = 64;
 const MAX_TUNNELS: usize = 24;
 const MAX_OBJECT_BYTES: usize = 64 * 1024;
+/// From a minute to ten years.
+const KEEP_SECONDS: RangeInclusive<u64> = 60..=10 * 366 * 24 * 60 * 60;
 const MESSAGES_PER_SECOND: f64 = 100.0;
 const MESSAGE_BURST: f64 = 300.0;
 
@@ -360,6 +364,10 @@ impl Client {
                 }
                 self.shared.change_object(update, &self.member.id).await?;
             }
+            Body::Subscribe(pb::Subscribe { scope, .. }) => self.enter(scope).await?,
+            Body::TextPublish(pb::TextPublish { scope, text }) => self.say(&scope, text).await?,
+            Body::KeepPublish(update) => self.keep(update).await?,
+            Body::HistoryRequest(request) => self.show_history(request).await?,
             Body::RtcSignal(signal) if self.shared.relay.is_some() => {
                 self.connect_voice(&signal)?;
             }
@@ -374,19 +382,6 @@ impl Client {
         let mut hub = shared.hub.lock().unwrap();
         let id = &self.member.id;
         match body {
-            Body::Subscribe(pb::Subscribe { scope, .. }) => {
-                check_name(&scope)?;
-                if self.scopes.contains(&scope) {
-                    return Ok(());
-                }
-                if self.scopes.len() == MAX_SCOPES {
-                    return refuse("too_many_scopes", "leave another scope first");
-                }
-                let is_owner = shared.config.is_owner(&self.member.user);
-                hub.join(&scope, self.member.clone(), is_owner);
-                self.scopes.insert(scope);
-                Ok(())
-            }
             Body::Unsubscribe(pb::Unsubscribe { scope, .. }) => {
                 if self.scopes.remove(&scope) {
                     hub.leave(&scope, id);
@@ -411,10 +406,6 @@ impl Client {
                     hub.rename(scope, id, &self.member.alias);
                 }
                 Ok(())
-            }
-            Body::TextPublish(pb::TextPublish { scope, text }) => {
-                check_text(&text)?;
-                hub.say(&scope, id, text, now_ms())
             }
             Body::SpatialUpdate(update) => {
                 if !is_finite(&update) {
@@ -459,6 +450,144 @@ impl Client {
             _ => refuse("unexpected", "clients do not send that"),
         }
     }
+}
+
+/// Channels and what is said there.
+impl Client {
+    async fn enter(&mut self, scope: String) -> Result<(), Refusal> {
+        check_name(&scope)?;
+        if self.scopes.contains(&scope) {
+            return Ok(());
+        }
+        if self.scopes.len() == MAX_SCOPES {
+            return refuse("too_many_scopes", "leave another scope first");
+        }
+        // Held to the end, so that no message comes before the event. Without
+        // the store, they can at least talk.
+        let mut history = self.history(&scope).await.unwrap_or_default();
+        let shared = &self.shared;
+        let is_owner = shared.config.is_owner(&self.member.user);
+        let member = self.member.clone();
+        shared.hub.lock().unwrap().join(&scope, member, is_owner);
+        if let Some(history) = &mut history {
+            let event = pb::KeepEvent {
+                writable: is_owner,
+                ..describe_keep(&scope, history)
+            };
+            self.member.outbox.send(0, Body::KeepEvent(event));
+        }
+        self.scopes.insert(scope);
+        Ok(())
+    }
+
+    async fn say(&self, scope: &str, text: String) -> Result<(), Refusal> {
+        check_text(&text)?;
+        let hub = &self.shared.hub;
+        // Before the store has to do anything for them.
+        let is_there = self.scopes.contains(scope);
+        let mut history = match is_there {
+            true => self.history(scope).await?,
+            false => None,
+        };
+        let id = &self.member.id;
+        let event = hub.lock().unwrap().message(scope, id, text, now_ms())?;
+        let keeps = history.as_mut().is_some_and(|it| it.keep().on);
+        let news = match history.as_mut().filter(|_| keeps) {
+            // Locked until everyone has it, so that numbers arrive in order.
+            Some(history) => {
+                let event = pb::TextEvent {
+                    user: self.member.user.to_vec().into(),
+                    alias: self.member.alias.clone(),
+                    ..event
+                };
+                or_unsaved(history.add(event).await)?
+            }
+            None => vec![event],
+        };
+        let hub = hub.lock().unwrap();
+        news.into_iter().for_each(|event| hub.say(event));
+        Ok(())
+    }
+
+    async fn keep(&self, update: pb::KeepPublish) -> Result<(), Refusal> {
+        if !self.shared.config.is_owner(&self.member.user) {
+            return refuse("not_allowed", "only the server's owners may do that");
+        }
+        let pb::KeepPublish {
+            scope,
+            keep,
+            seconds,
+        } = update;
+        if !self.scopes.contains(&scope) {
+            return refuse("not_subscribed", "enter that channel first");
+        }
+        if seconds != 0 && !KEEP_SECONDS.contains(&seconds) {
+            return refuse("invalid_limit", "that is too short or too long");
+        }
+        let Some(mut history) = self.history(&scope).await? else {
+            return refuse("no_store", "this server has nowhere to keep messages");
+        };
+        let shared = Arc::clone(&self.shared);
+        // Goes on even if the client leaves.
+        let change = tokio::spawn(async move {
+            let seconds = if keep { seconds } else { 0 };
+            let keep = Keep { on: keep, seconds };
+            let result = history.set_keep(keep, now_ms()).await;
+            let event = describe_keep(&scope, &mut history);
+            let is_owner = |user: &[u8; 32]| shared.config.is_owner(user);
+            shared.hub.lock().unwrap().tell_keep(&event, is_owner);
+            result
+        });
+        or_unsaved(change.await.map_err(Into::into).flatten())
+    }
+
+    async fn show_history(&self, request: pb::HistoryRequest) -> Result<(), Refusal> {
+        let pb::HistoryRequest {
+            scope,
+            after,
+            before,
+        } = request;
+        if !self.scopes.contains(&scope) {
+            return refuse("not_subscribed", "enter that channel first");
+        }
+        let (messages, more) = match self.history(&scope).await? {
+            Some(mut history) => or_unsaved(history.page(after, before, now_ms()).await)?,
+            None => (Vec::new(), false),
+        };
+        let history = pb::History {
+            scope,
+            messages,
+            more,
+        };
+        self.member.outbox.send(0, Body::History(history));
+        Ok(())
+    }
+
+    /// `None` if this server cannot keep messages.
+    async fn history(&self, scope: &str) -> Result<Option<history::Open>, Refusal> {
+        match &self.shared.histories {
+            Some(histories) => or_unsaved(histories.open(scope, now_ms()).await).map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+fn describe_keep(scope: &str, history: &mut history::Open) -> pb::KeepEvent {
+    let Keep { on, seconds } = history.keep();
+    pb::KeepEvent {
+        scope: scope.into(),
+        keep: on,
+        seconds,
+        writable: false,
+        newest: history.newest(),
+    }
+}
+
+fn or_unsaved<T>(result: anyhow::Result<T>) -> Result<T, Refusal> {
+    result.or_else(|err| {
+        eprintln!("cannot use the message store: {err:#}");
+        refuse("not_saved", "the server cannot reach its stored messages")
+    })
 }
 
 impl Client {
@@ -643,7 +772,7 @@ fn is_finite(update: &pb::SpatialUpdate) -> bool {
     numbers.iter().all(|v| v.is_finite())
 }
 
-fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     let elapsed = SystemTime::now().duration_since(UNIX_EPOCH);
     elapsed.unwrap_or_default().as_millis() as i64
 }

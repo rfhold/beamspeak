@@ -29,6 +29,11 @@ pub struct State {
     /// Everyone with access to the server, for owners who asked.
     pub roster: Option<Roster>,
     pub channel: String,
+    /// What this channel keeps of what is said. `None` if it is not known, or
+    /// if the server cannot keep anything.
+    pub keep: Option<Keep>,
+    /// Whether there is more to see from before.
+    pub earlier: Earlier,
     pub in_voice: bool,
     pub muted: bool,
     pub speaking: bool,
@@ -44,6 +49,83 @@ pub struct State {
     pub relay: Option<Link>,
     /// Everyone else in the channel, by participant id.
     pub members: BTreeMap<String, Member>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keep {
+    pub limit: Limit,
+    /// Whether the user may change it.
+    pub writable: bool,
+}
+
+/// How long a channel keeps messages. Shorter ones are less.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Limit {
+    /// They reach only those who are there.
+    Nothing,
+    Seconds(u64),
+    Forever,
+}
+
+const MINUTE_SECONDS: u64 = 60;
+const HOUR_SECONDS: u64 = 60 * MINUTE_SECONDS;
+const DAY_SECONDS: u64 = 24 * HOUR_SECONDS;
+
+impl Limit {
+    /// What to offer.
+    pub const CHOICES: [Self; 6] = [
+        Self::Nothing,
+        Self::Seconds(DAY_SECONDS),
+        Self::Seconds(7 * DAY_SECONDS),
+        Self::Seconds(30 * DAY_SECONDS),
+        Self::Seconds(365 * DAY_SECONDS),
+        Self::Forever,
+    ];
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Nothing => "Not kept".into(),
+            Self::Seconds(seconds) => format!("Kept for {}", span(seconds)),
+            Self::Forever => "Kept for good".into(),
+        }
+    }
+
+    /// For everyone there when it changes.
+    pub(crate) fn news(self) -> String {
+        match self {
+            Self::Nothing => "messages here are no longer kept".into(),
+            Self::Seconds(seconds) => format!("messages here are now kept for {}", span(seconds)),
+            Self::Forever => "messages here are now kept for good".into(),
+        }
+    }
+}
+
+/// In the largest unit that fits exactly.
+fn span(seconds: u64) -> String {
+    let units = [
+        (DAY_SECONDS, "day"),
+        (HOUR_SECONDS, "hour"),
+        (MINUTE_SECONDS, "minute"),
+        (1, "second"),
+    ];
+    let unit = units
+        .iter()
+        .find(|(length, _)| seconds.is_multiple_of(*length));
+    let (length, name) = unit.unwrap_or(&units[3]);
+    match seconds / length {
+        1 => format!("1 {name}"),
+        n => format!("{n} {name}s"),
+    }
+}
+
+/// Messages from before those that are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Earlier {
+    #[default]
+    Nothing,
+    /// See [`crate::Client::load_earlier`].
+    More,
+    Loading,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -399,6 +481,15 @@ mod tests {
             );
         }
         assert_eq!(name_dots("ann (you)"), looks[0].0);
+    }
+
+    #[test]
+    fn limits_are_easy_to_read() {
+        let labels = Limit::CHOICES.map(Limit::label);
+        assert_eq!(labels[1], "Kept for 1 day");
+        assert_eq!(labels[2], "Kept for 7 days");
+        assert_eq!(Limit::Seconds(5400).label(), "Kept for 90 minutes");
+        assert_eq!(Limit::Seconds(61).label(), "Kept for 61 seconds");
     }
 
     #[test]

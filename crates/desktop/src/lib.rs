@@ -15,7 +15,7 @@ mod sidebar;
 mod theme;
 mod welcome;
 
-use beamspeak_core::{Chat, State};
+use beamspeak_core::{Chat, Limit, State};
 use beamspeak_tower::Layout;
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use gpui_kit::prelude::*;
@@ -50,6 +50,10 @@ pub enum Command {
     SetServers(Layout),
     Join(String),
     Say(String),
+    /// Have the channel in view keep messages for this long, for owners.
+    SetKeep(Limit),
+    /// Get messages from before those that arrived.
+    LoadEarlier,
     SetVoice(bool),
     SetMuted(bool),
     /// Whether to show people what the user says as text.

@@ -153,6 +153,8 @@ impl Client {
             }
             Command::Join(channel) => self.update(move |session| session.join(&channel)),
             Command::Say(text) => self.update(move |session| session.say(&text)),
+            Command::SetKeep(limit) => self.update(move |client| client.set_keep(limit)),
+            Command::LoadEarlier => self.update(|client| client.load_earlier()),
             Command::SetVoice(on) => self.update(move |session| session.set_voice(on)),
             Command::SetMuted(on) => self.update(move |session| session.set_muted(on)),
             Command::SignIn => {

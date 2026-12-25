@@ -109,6 +109,12 @@ impl Handle {
                 engine.choose_microphone(page::chosen_microphone());
             }
         });
+        on("keep", "change", |app| {
+            let limit = app.0.borrow().page.chosen_limit();
+            if let Some(limit) = limit {
+                app.update(|client| client.set_keep(limit));
+            }
+        });
         on("text", "input", |app| {
             app.0.borrow().page.check_message();
         });
@@ -136,6 +142,7 @@ impl Handle {
         on_button("strip", |app, button| {
             app.show(&button.get_attribute("data-server").unwrap_or_default());
         });
+        on_button("logs", |app, _| app.update(Client::load_earlier));
         on_button("server-list", Self::manage_server);
         on_button("roster-lists", |app, button| {
             if let Some(link) = button.get_attribute("data-link") {

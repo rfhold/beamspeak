@@ -7,7 +7,10 @@ use beamspeak_voice::proximity::{Gains, Hearing, Pose};
 
 use crate::accounts::{self, Grant, PassProblem};
 use crate::identity::{self, Identity};
-use crate::state::{Link, LinkPhase, Member, OpenInvite, Person, Remark, Roster, State, Status};
+use crate::state::{
+    Earlier, Keep, Limit, Link, LinkPhase, Member, OpenInvite, Person, Remark, Roster, State,
+    Status,
+};
 
 /// How often to call [`Session::tick`].
 pub const TICK: Duration = Duration::from_millis(50);
@@ -18,6 +21,9 @@ const LINK_TIMEOUT: u64 = 400;
 const LINK_RETRY: u64 = 40;
 /// Each voice costs something even while silent.
 const MAX_VOICES: usize = 32;
+
+/// In ticks: 5 seconds before asking again for messages that did not come.
+const HISTORY_RETRY: u64 = 100;
 
 const MIN_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
@@ -77,6 +83,9 @@ pub struct Chat {
     pub server: String,
     pub channel: String,
     pub entry: Entry,
+    /// Whether this is older than everything else in the channel, and goes
+    /// before it, rather than new.
+    pub earlier: bool,
 }
 
 /// Something that everyone in a channel shares, or everyone on the server.
@@ -152,6 +161,35 @@ impl Names {
     }
 }
 
+/// Which of a channel's kept messages the user has seen, by number.
+#[derive(Default)]
+struct Past {
+    first: u64,
+    last: u64,
+    /// Whether there are some before the first.
+    more: bool,
+}
+
+/// A request for messages that a channel has kept.
+struct Ask {
+    want: Want,
+    /// The number of the request.
+    id: u64,
+    /// The tick at which to ask again, if it failed.
+    retry: Option<u64>,
+    /// New messages that have to wait for those before them.
+    held: Vec<pb::TextEvent>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Want {
+    /// On the first visit.
+    Latest,
+    /// What was said while the user was away.
+    Missed,
+    Earlier,
+}
+
 pub struct Session {
     identity: Identity,
     /// The server this is connected to, as logins name it.
@@ -175,6 +213,11 @@ pub struct Session {
     watching: bool,
     /// Whether that list may have changed.
     stale: bool,
+    /// Whether to show what was said before the user came.
+    remembers: bool,
+    /// By channel.
+    pasts: HashMap<String, Past>,
+    ask: Option<Ask>,
     /// How loud others should play the user, from 0 to 1.
     volume: f32,
     /// Present for proximity voice; otherwise everyone is at full volume.
@@ -206,6 +249,8 @@ impl Session {
             invite: None,
             roster: None,
             channel: String::new(),
+            keep: None,
+            earlier: Earlier::Nothing,
             in_voice: false,
             muted: false,
             speaking: false,
@@ -228,6 +273,9 @@ impl Session {
             invite: String::new(),
             watching: false,
             stale: false,
+            remembers: true,
+            pasts: HashMap::new(),
+            ask: None,
             volume: 1.0,
             hearing,
             direct_allowed: false,
@@ -318,6 +366,34 @@ impl Session {
         } else {
             self.notice("not sent: no connection");
         }
+    }
+
+    /// Has the channel keep messages for this long, for owners.
+    pub fn set_keep(&mut self, limit: Limit) {
+        if self.state.is_online() && self.state.keep.is_some_and(|keep| keep.writable) {
+            let seconds = match limit {
+                Limit::Seconds(seconds) => seconds,
+                Limit::Nothing | Limit::Forever => 0,
+            };
+            self.send(Body::KeepPublish(pb::KeepPublish {
+                scope: self.state.channel.clone(),
+                keep: limit != Limit::Nothing,
+                seconds,
+            }));
+        }
+    }
+
+    /// Gets more messages from before, if [`State::earlier`] says that there
+    /// are any.
+    pub fn load_earlier(&mut self) {
+        if self.state.earlier == Earlier::More && self.ask.is_none() {
+            self.ask(Want::Earlier, Vec::new());
+        }
+    }
+
+    /// For places where nobody reads the chat.
+    pub(crate) fn forget_past(&mut self) {
+        self.remembers = false;
     }
 
     pub(crate) fn set_captions(&mut self, on: bool) {
@@ -605,6 +681,7 @@ impl Session {
     /// Returns how long to wait before connecting again, if that is worth it.
     pub fn closed(&mut self, reason: &str) -> Option<Duration> {
         self.clear_members();
+        self.leave_past();
         self.state.roster = None;
         self.close_relay();
         self.state.id.clear();
@@ -622,6 +699,7 @@ impl Session {
         let Ok(envelope) = Envelope::decode(message) else {
             return self.notice("the server sent something unreadable");
         };
+        let request_id = envelope.request_id;
         let Some(body) = envelope.body else {
             return;
         };
@@ -665,6 +743,9 @@ impl Session {
             Body::Invite(invite) => {
                 self.state.invite = Some(invite_link(&self.state.server, &invite.code));
             }
+            Body::Error(error) if self.ask.as_ref().is_some_and(|it| it.id == request_id) => {
+                self.history_failed(&error.message);
+            }
             Body::Error(error) if self.state.is_online() => self.notice(&error.message),
             // Worth another try, because a new pass may be on its way.
             Body::Error(error) if error.code == "pass_expired" => {}
@@ -678,6 +759,8 @@ impl Session {
             Body::VoiceEvent(event) if event.scope == *channel => self.voice(event),
             Body::SpatialEvent(event) if event.scope == *channel => self.moved(event),
             Body::TextEvent(event) if event.scope == *channel => self.text(event),
+            Body::KeepEvent(event) if event.scope == *channel => self.keeps(&event),
+            Body::History(history) if history.scope == *channel => self.history(history),
             Body::UtteranceEvent(event) if event.scope == *channel => self.uttered(event),
             Body::ObjectEvent(event) => {
                 self.outputs.push_back(Output::Object(Object {
@@ -785,24 +868,179 @@ impl Session {
     }
 
     fn text(&mut self, event: pb::TextEvent) {
-        let name = if event.participant_id == self.state.id {
-            &self.state.name
-        } else if let Some(member) = self.state.members.get(&event.participant_id) {
-            &member.name
-        } else {
+        let remark = Some(self.remark(0, &event.text, false, true));
+        if event.participant_id == self.state.id {
+            self.state.remark = remark;
+        } else if let Some(member) = self.state.members.get_mut(&event.participant_id) {
+            member.remark = remark;
+        } else if event.number == 0 {
             return;
-        };
+        }
+        if event.number > 0 {
+            if let Some(ask) = &mut self.ask
+                && ask.want != Want::Earlier
+            {
+                return ask.held.push(event);
+            }
+            let past = self.past();
+            if event.number <= past.last {
+                return;
+            }
+            past.last = event.number;
+        }
+        self.show_text(&event, false);
+    }
+
+    fn show_text(&mut self, event: &pb::TextEvent, earlier: bool) {
         let entry = Entry::Message {
-            name: name.clone(),
+            name: self.author(event),
             text: printable(&event.text),
             timestamp_ms: event.timestamp_ms,
         };
-        let remark = Some(self.remark(0, &event.text, false, true));
-        match self.state.members.get_mut(&event.participant_id) {
-            Some(member) => member.remark = remark,
-            None => self.state.remark = remark,
+        self.add(entry, earlier);
+    }
+
+    /// Who wrote this, by the name they have now if they are here.
+    fn author(&self, event: &pb::TextEvent) -> String {
+        let members = &self.state.members;
+        if event.number == 0 {
+            let member = members.get(&event.participant_id);
+            return member.map_or(&self.state.name, |it| &it.name).clone();
         }
-        self.chat(entry);
+        let user: [u8; 32] = event.user.as_ref().try_into().unwrap_or_default();
+        if user == self.user {
+            return self.state.name.clone();
+        }
+        if let Some(member) = members.values().find(|member| member.user == user) {
+            return member.name.clone();
+        }
+        // Nobody may be taken for someone who is here.
+        let alias = clean_alias(&event.alias);
+        let here = members.values().map(|it| (it.alias.as_str(), &it.user));
+        let everyone = here.chain([(&*self.state.alias, &self.user), (&*alias, &user)]);
+        Names::new(everyone).show(&alias, &user)
+    }
+
+    fn past(&mut self) -> &mut Past {
+        self.pasts.entry(self.state.channel.clone()).or_default()
+    }
+
+    fn keeps(&mut self, event: &pb::KeepEvent) {
+        let limit = match (event.keep, event.seconds) {
+            (false, _) => Limit::Nothing,
+            (true, 0) => Limit::Forever,
+            (true, seconds) => Limit::Seconds(seconds),
+        };
+        let writable = event.writable;
+        let before = self.state.keep.replace(Keep { limit, writable });
+        if let Some(before) = before {
+            if before.limit != limit {
+                self.notice(&limit.news());
+            }
+            if limit == Limit::Nothing {
+                self.past().more = false;
+            }
+        } else if self.remembers {
+            let past = self.past();
+            if event.newest == 0 {
+                // Whatever comes from now on is new.
+                *past = Past {
+                    first: 1,
+                    last: past.last.max(1),
+                    more: false,
+                };
+            } else if past.last == 0 {
+                self.ask(Want::Latest, Vec::new());
+            } else if past.last < event.newest {
+                self.ask(Want::Missed, Vec::new());
+            }
+        }
+        self.show_earlier();
+    }
+
+    fn ask(&mut self, want: Want, held: Vec<pb::TextEvent>) {
+        let past = self.past();
+        let (after, before) = match want {
+            Want::Latest => (0, 0),
+            Want::Missed => (past.last, 0),
+            Want::Earlier => (0, past.first),
+        };
+        self.send(Body::HistoryRequest(pb::HistoryRequest {
+            scope: self.state.channel.clone(),
+            after,
+            before,
+        }));
+        self.ask = Some(Ask {
+            want,
+            id: self.last_id,
+            retry: None,
+            held,
+        });
+        self.show_earlier();
+    }
+
+    fn history(&mut self, history: pb::History) {
+        let Some(ask) = self.ask.take() else {
+            return;
+        };
+        let mut messages = history.messages;
+        let past = self.past();
+        if ask.want == Want::Missed {
+            messages.retain(|event| event.number > past.last);
+            let more = history.more && !messages.is_empty();
+            self.catch_up(messages);
+            if more {
+                return self.ask(Want::Missed, ask.held);
+            }
+        } else {
+            if ask.want == Want::Earlier {
+                messages.retain(|event| event.number < past.first);
+            } else {
+                past.last = messages.last().map_or(1, |event| event.number);
+            }
+            past.first = messages.first().map_or(1, |event| event.number);
+            past.more = history.more && !messages.is_empty();
+            for event in messages.iter().rev() {
+                self.show_text(event, true);
+            }
+        }
+        self.catch_up(ask.held);
+        self.show_earlier();
+    }
+
+    /// Shows what the user has not seen of these.
+    fn catch_up(&mut self, messages: Vec<pb::TextEvent>) {
+        for event in messages {
+            let past = self.past();
+            if event.number > past.last {
+                past.last = event.number;
+                self.show_text(&event, false);
+            }
+        }
+    }
+
+    fn history_failed(&mut self, why: &str) {
+        let retry = Some(self.ticks + HISTORY_RETRY);
+        if let Some(ask) = &mut self.ask {
+            ask.retry = retry;
+            self.notice(&format!("no earlier messages for now: {why}"));
+        }
+    }
+
+    /// Anything asked for will be asked for again on the way back in.
+    fn leave_past(&mut self) {
+        self.ask = None;
+        self.state.keep = None;
+        self.state.earlier = Earlier::Nothing;
+    }
+
+    fn show_earlier(&mut self) {
+        let want = self.ask.as_ref().map(|ask| ask.want);
+        self.state.earlier = match want {
+            Some(Want::Latest | Want::Earlier) => Earlier::Loading,
+            _ if self.past().more => Earlier::More,
+            _ => Earlier::Nothing,
+        };
     }
 
     fn uttered(&mut self, event: pb::UtteranceEvent) {
@@ -861,6 +1099,7 @@ impl Session {
     }
 
     fn enter_channel(&mut self) {
+        self.leave_past();
         if self.state.channel.is_empty() {
             return;
         }
@@ -924,14 +1163,15 @@ impl Session {
     }
 
     fn notice(&mut self, text: &str) {
-        self.chat(Entry::Notice(printable(text)));
+        self.add(Entry::Notice(printable(text)), false);
     }
 
-    fn chat(&mut self, entry: Entry) {
+    fn add(&mut self, entry: Entry, earlier: bool) {
         self.outputs.push_back(Output::Chat(Chat {
             server: self.state.server.clone(),
             channel: self.state.channel.clone(),
             entry,
+            earlier,
         }));
     }
 
@@ -1012,6 +1252,12 @@ impl Session {
         // Not for each of many who come at once.
         if self.stale && ticks.is_multiple_of(ROSTER_TICKS) {
             self.list_members();
+        }
+        if let Some(ask) = &mut self.ask
+            && ask.retry.is_some_and(|retry| retry <= ticks)
+        {
+            let (want, held) = (ask.want, std::mem::take(&mut ask.held));
+            self.ask(want, held);
         }
         let members = self.state.members.values_mut();
         let remarks = members.map(|member| &mut member.remark);
@@ -1730,8 +1976,148 @@ mod tests {
                 text: "a [2J\nb".into(),
                 timestamp_ms: 0,
             },
+            earlier: false,
         };
         assert_eq!(drain(&mut session), [Output::Chat(expected)]);
+    }
+
+    /// Kept messages with these numbers, which are also their texts.
+    fn kept(numbers: std::ops::Range<u64>) -> Vec<pb::TextEvent> {
+        let message = |number: u64| pb::TextEvent {
+            scope: "lobby".into(),
+            participant_id: "gone".into(),
+            text: number.to_string(),
+            number,
+            user: vec![0xaa; 32].into(),
+            alias: "Ann".into(),
+            ..Default::default()
+        };
+        numbers.map(message).collect()
+    }
+
+    fn keeps(newest: u64) -> Body {
+        Body::KeepEvent(pb::KeepEvent {
+            scope: "lobby".into(),
+            keep: true,
+            newest,
+            ..Default::default()
+        })
+    }
+
+    fn history(messages: std::ops::Range<u64>, more: bool) -> Body {
+        Body::History(pb::History {
+            scope: "lobby".into(),
+            messages: kept(messages),
+            more,
+        })
+    }
+
+    fn says(session: &mut Session, number: u64) {
+        for event in kept(number..number + 1) {
+            receive(session, Body::TextEvent(event));
+        }
+    }
+
+    /// The numbers that were asked for, as after and before, and the messages
+    /// to show, with a `^` if they go on top.
+    fn past(session: &mut Session) -> (Vec<(u64, u64)>, String) {
+        let (mut asked, mut shown) = (Vec::new(), Vec::new());
+        for output in std::iter::from_fn(|| session.poll()) {
+            match output {
+                Output::Send(bytes) => {
+                    let body = Envelope::decode(&bytes[..]).unwrap().body;
+                    if let Some(Body::HistoryRequest(it)) = body {
+                        asked.push((it.after, it.before));
+                    }
+                }
+                Output::Chat(Chat {
+                    entry: Entry::Message { text, .. },
+                    earlier,
+                    ..
+                }) => shown.push(if earlier { format!("^{text}") } else { text }),
+                _ => {}
+            }
+        }
+        (asked, shown.join(" "))
+    }
+
+    #[test]
+    fn newcomers_see_what_was_said_and_can_go_back() {
+        let mut session = session(None);
+        receive(&mut session, keeps(9));
+        assert_eq!(session.state().earlier, Earlier::Loading);
+        // What is new waits for what came before, and may come twice.
+        says(&mut session, 10);
+        says(&mut session, 11);
+        assert_eq!(past(&mut session), (vec![(0, 0)], String::new()));
+        receive(&mut session, history(8..11, true));
+        assert_eq!(past(&mut session), (vec![], "^10 ^9 ^8 11".into()));
+        assert_eq!(session.state().earlier, Earlier::More);
+
+        session.load_earlier();
+        session.load_earlier();
+        says(&mut session, 12);
+        assert_eq!(past(&mut session), (vec![(0, 8)], "12".into()));
+        receive(&mut session, history(6..8, false));
+        assert_eq!(past(&mut session), (vec![], "^7 ^6".into()));
+        assert_eq!(session.state().earlier, Earlier::Nothing);
+        session.load_earlier();
+        assert_eq!(past(&mut session).0, []);
+    }
+
+    #[test]
+    fn whoever_was_away_catches_up() {
+        let mut session = session(None);
+        receive(&mut session, keeps(0));
+        says(&mut session, 5);
+        assert_eq!(past(&mut session), (vec![], "5".into()));
+        session.closed("lost");
+        login(&mut session);
+        receive(&mut session, keeps(8));
+        says(&mut session, 9);
+        receive(&mut session, history(6..8, true));
+        assert_eq!(past(&mut session), (vec![(5, 0), (7, 0)], "6 7".into()));
+        receive(&mut session, history(8..10, false));
+        assert_eq!(past(&mut session), (vec![], "8 9".into()));
+
+        // The same after looking at another channel.
+        session.join("other");
+        session.join("lobby");
+        receive(&mut session, keeps(9));
+        assert_eq!(past(&mut session), (vec![], String::new()));
+    }
+
+    #[test]
+    fn a_failed_request_for_history_is_repeated() {
+        let mut session = session(None);
+        receive(&mut session, keeps(5));
+        let error = Body::Error(pb::Error::default());
+        let message = Envelope::new(session.last_id, error).encode_to_vec();
+        session.received(&message);
+        says(&mut session, 6);
+        assert_eq!(past(&mut session), (vec![(0, 0)], String::new()));
+        for _ in 0..HISTORY_RETRY {
+            session.tick();
+        }
+        assert_eq!(past(&mut session), (vec![(0, 0)], String::new()));
+        receive(&mut session, history(5..7, false));
+        assert_eq!(past(&mut session), (vec![], "^6 ^5".into()));
+    }
+
+    #[test]
+    fn nobody_in_the_history_passes_for_someone_present() {
+        let mut session = session(None);
+        let [event] = &kept(1..2)[..] else {
+            panic!("one message");
+        };
+        assert_eq!(session.author(event), "Ann");
+        session.set_alias("ann");
+        assert_eq!(session.author(event), "Ann#aaaaaaaa");
+        let event = pb::TextEvent {
+            user: session.user.to_vec().into(),
+            ..event.clone()
+        };
+        assert_eq!(session.author(&event), "ann");
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use beamspeak_core::{
-    Chat, Entry, Identity, Member, OpenInvite, Person, Roster, Session, State, Status,
+    Chat, Entry, Identity, Keep, Limit, Member, OpenInvite, Person, Roster, Session, State, Status,
 };
 use beamspeak_desktop::{Icons, Start, Update};
 use beamspeak_tower::Layout;
@@ -94,8 +94,9 @@ fn main() -> gpui_kit::Result<()> {
     };
     for (name, width, state) in [
         ("welcome", 1080., None),
-        ("voice", 1080., Some(state)),
+        ("voice", 1080., Some(state.clone())),
         ("quiet", 1080., Some(quiet)),
+        ("limits", 1080., Some(state.clone())),
         ("offline", 640., Some(offline)),
         ("members", 1080., Some(owner.clone())),
         ("elsewhere", 1080., Some(elsewhere)),
@@ -130,6 +131,10 @@ fn state() -> State {
         in_voice: true,
         speaking: true,
         audio: "microphone live".into(),
+        keep: Some(Keep {
+            limit: Limit::CHOICES[2],
+            writable: true,
+        }),
         members: members.map(|m| (m.name.clone(), m)).into(),
         ..session.state().clone()
     }
@@ -184,6 +189,7 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
                 server,
                 channel,
                 entry,
+                earlier: false,
             }));
         }
     }
@@ -193,6 +199,10 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
         window.resize(size(px(width), px(720.)));
         window.bounds_changed(cx);
     })?;
+    if path.ends_with("limits.png") {
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.click("keep", cx))?;
+    }
     if managing {
         let page = if path.ends_with("servers.png") {
             "servers"

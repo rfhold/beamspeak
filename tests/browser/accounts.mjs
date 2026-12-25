@@ -239,6 +239,53 @@ try {
   await press(page, "close-servers");
   step("a removed server is gone from the list");
 
+  const logged = () => page.text("logs");
+  const choose = (label) => page.eval(`(() => {
+    const select = document.getElementById("keep");
+    select.selectedIndex = [...select.options].findIndex((it) => it.text === ${JSON.stringify(label)});
+    select.dispatchEvent(new Event("change"));
+  })()`);
+  const kept = () => page.eval(`document.getElementById("keep").selectedOptions[0]?.text`);
+  const again = async () => {
+    await page.reload();
+    await connect(page, url(PRIVATE));
+    await status(page, "Connected");
+    await shows(page, "keep");
+  };
+  await shows(page, "keep");
+  assert.equal(await kept(), "Not kept");
+  await fill("text", "soon gone");
+  await submit("composer");
+  await until("a message", async () => (await logged()).includes("soon gone"));
+  await choose("Kept for good");
+  await until("keeping", async () => (await kept()) === "Kept for good");
+  for (let index = 100; index < 160; index++) {
+    await fill("text", `kept ${index}`);
+    await submit("composer");
+  }
+  await until("all of them", async () => (await logged()).includes("kept 159"));
+  await again();
+  await until("the latest", async () => (await logged()).includes("kept 159"));
+  assert.doesNotMatch(await logged(), /soon gone|kept 100/);
+  await page.eval(`void (document.querySelector(".log:not([hidden])").scrollTop = -1e6)`);
+  await until("the first", async () => (await logged()).includes("kept 100"));
+  assert.deepEqual(
+    (await logged()).match(/kept \d+/g),
+    Array.from({ length: 60 }, (_, index) => `kept ${index + 100}`),
+  );
+  step("channels keep messages, and older ones load on the way up");
+
+  await page.eval(`void (window.confirm = () => false)`);
+  await choose("Not kept");
+  assert.equal(await kept(), "Kept for good");
+  await page.eval(`void (window.confirm = () => true)`);
+  await choose("Not kept");
+  await until("no keeping", async () => (await kept()) === "Not kept");
+  await again();
+  await until("arrival", async () => (await logged()).includes("joined #"));
+  assert.doesNotMatch(await logged(), /kept 1/);
+  step("an owner deletes what a channel has kept");
+
   // The port sets apart what the two pages store.
   const guest = await firefox.page(web(PUBLIC_WEB));
   await guest.eval("localStorage.clear()");

@@ -47,6 +47,8 @@ icons! {
     ArrowDown "arrow-down"
     ArrowUp "arrow-up"
     Captions "captions"
+    Check "check"
+    ChevronDown "chevron-down"
     Field "field"
     Hash "hash"
     ImageOff "image-off"

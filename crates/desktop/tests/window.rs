@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use beamspeak_core::{
-    Chat, Entry, Identity, MAX_TEXT_BYTES, OpenInvite, Person, Roster, Session, State, Status,
+    Chat, Earlier, Entry, Identity, Keep, Limit, MAX_TEXT_BYTES, OpenInvite, Person, Roster,
+    Session, State, Status,
 };
 use beamspeak_desktop::{Command, Icons, Start, Update};
 use beamspeak_tower::Layout;
@@ -105,6 +106,7 @@ fn chat(text: &str) -> Chat {
             text: text.into(),
             timestamp_ms: 0,
         },
+        earlier: false,
     }
 }
 
@@ -385,4 +387,54 @@ fn servers_are_chosen_and_managed_at_home() {
         panic!("nothing was renamed");
     };
     assert!(renamed.list(HERE)[1].name.contains("Farther"));
+}
+
+#[test]
+fn owners_choose_how_long_messages_are_kept() {
+    let mut tester = Tester::online();
+    let keeping = |limit, writable| State {
+        keep: Some(Keep { limit, writable }),
+        ..state()
+    };
+    tester.update(at(&keeping(Limit::Nothing, true)));
+    let choose = |tester: &mut Tester, down: usize| {
+        tester.act(|window, cx| window.click("keep", cx));
+        for key in vec!["down"; down].into_iter().chain(["enter"]) {
+            tester.act(|window, cx| window.press(key, cx));
+        }
+    };
+    choose(&mut tester, 6);
+    let forever = Command::SetKeep(Limit::Forever);
+    assert_eq!(tester.command(), Some(forever));
+
+    // What deletes messages needs another click.
+    tester.update(at(&keeping(Limit::Forever, true)));
+    choose(&mut tester, 1);
+    assert_eq!(tester.command(), None);
+    tester.act(|window, cx| window.click("keep-messages", cx));
+    choose(&mut tester, 1);
+    tester.act(|window, cx| window.click("delete-messages", cx));
+    let nothing = Command::SetKeep(Limit::Nothing);
+    assert_eq!(tester.command(), Some(nothing));
+}
+
+#[test]
+fn earlier_messages_load_at_the_start() {
+    let mut tester = Tester::online();
+    tester.says("now");
+    let more = State {
+        earlier: Earlier::More,
+        ..state()
+    };
+    tester.update(at(&more));
+    assert_eq!(tester.command(), Some(Command::LoadEarlier));
+    assert_eq!(tester.command(), None, "one request at a time");
+    for index in 0..100 {
+        tester.update(Update::Chat(Chat {
+            earlier: true,
+            ..chat(&format!("earlier {index}"))
+        }));
+    }
+    tester.update(at(&more));
+    assert_eq!(tester.command(), None, "the start is out of view");
 }

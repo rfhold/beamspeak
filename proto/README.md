@@ -124,6 +124,21 @@ changes one, and `ObjectEvent` reports it, along with its age and whether the
 receiver may change it. The server decides which objects exist, and may show
 some to everyone who is logged in, whatever their scopes.
 
+## Messages that are kept
+
+A server with a store tells everyone who enters a scope, with `KeepEvent`,
+whether it keeps messages there and for how long. Owners change that with
+`KeepPublish`.
+
+Messages that are kept have a `number`. Within a scope it only ever grows, so a
+client that was away asks for what came `after` the last one it has, with
+`HistoryRequest`, until `History` says that there is no more. For older messages
+it asks for those `before` the first one it has. `KeepEvent` comes before any
+`TextEvent` with a number, so a client can tell from `newest` whether it missed
+something. The same message may come both ways and is told by its number.
+
+`UtteranceEvent`s are never kept.
+
 ## Unused so far
 
 `capabilities` and `kinds` are reserved for extensions and currently ignored.

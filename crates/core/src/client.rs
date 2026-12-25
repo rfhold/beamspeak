@@ -11,7 +11,7 @@ use crate::accounts::{Grant, PassProblem};
 use crate::identity::Identity;
 use crate::invite::parse_server;
 use crate::session::{Call, Output, Session, TICK};
-use crate::state::{Member, State, Status};
+use crate::state::{Limit, Member, State, Status};
 
 /// A channel on some server.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -392,6 +392,18 @@ impl Client {
         self.settle();
     }
 
+    /// See [`Session::set_keep`].
+    pub fn set_keep(&mut self, limit: Limit) {
+        self.main_mut().set_keep(limit);
+        self.settle();
+    }
+
+    /// See [`Session::load_earlier`].
+    pub fn load_earlier(&mut self) {
+        self.main_mut().load_earlier();
+        self.settle();
+    }
+
     /// Says something that nobody needs to keep to whoever can hear the user.
     pub fn utter(&mut self, text: &str) {
         self.utterances += 1;
@@ -552,6 +564,7 @@ impl Client {
                 continue;
             }
             let mut session = Session::new(self.identity.clone(), None);
+            session.forget_past();
             session.join(&destination.channel);
             session.set_volume(volume);
             session.set_alias(&self.alias);

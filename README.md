@@ -96,6 +96,20 @@ Whoever runs the service can `list` accounts, `block` them, and `recover` one
 whose passkeys are lost, which prints a link for making a new one. `--domain` is
 what passkeys belong to: changing it makes all of them useless.
 
+## Keeping messages
+
+Normally a message reaches only those who are in the channel, and the server
+forgets it at once. With `--store FILE`, owners can choose at the top of each
+channel to keep messages for a day, a week, a month, a year or for good.
+Everyone who enters then sees earlier messages, including those from before they
+joined the server, and scrolling up loads more.
+
+A shorter limit also deletes older messages, and "Not kept" deletes all of them.
+A longer one applies only to messages from then on. Captions and what people say
+nearby in the 3D client are never kept.
+
+Whoever runs the server can read what it keeps.
+
 ## Several servers
 
 With `--tower`, a server offers others to everyone who connects to it. The

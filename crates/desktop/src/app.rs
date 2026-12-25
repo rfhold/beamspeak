@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use beamspeak_core::{Entry, LinkPhase, MAX_TEXT_BYTES, Member, State, parse_server};
+use beamspeak_core::{
+    Earlier, Entry, Limit, LinkPhase, MAX_TEXT_BYTES, Member, State, parse_server,
+};
 use beamspeak_tower::{Layout, Site};
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use futures_util::StreamExt;
@@ -100,6 +102,8 @@ pub enum Removal {
     Member([u8; 32]),
     /// By its URL.
     Server(String),
+    /// Those in the channel in view that this limit leaves no room for.
+    Messages(Limit),
 }
 
 impl BeamSpeak {
@@ -249,6 +253,13 @@ impl BeamSpeak {
                         message.set_placeholder(placeholder, window, cx);
                     });
                 }
+                let is_here =
+                    |old: &State| (&old.server, &old.channel) == (&state.server, &state.channel);
+                if !self.state.as_ref().is_some_and(is_here)
+                    && let Some(Removal::Messages(_)) = self.removing
+                {
+                    self.removing = None;
+                }
                 self.log((state.server.clone(), state.channel.clone()), cx);
                 self.unread.remove(&state.server);
                 let channels = self.channels_of(&state.server);
@@ -261,13 +272,18 @@ impl BeamSpeak {
             }
             Update::Chat(chat) => {
                 let state = self.state.as_ref();
-                if matches!(chat.entry, Entry::Message { .. })
+                if !chat.earlier
+                    && matches!(chat.entry, Entry::Message { .. })
                     && state.is_some_and(|state| state.server != chat.server)
                 {
                     self.unread.insert(chat.server.clone());
                 }
-                self.log((chat.server, chat.channel), cx)
-                    .add(chat.entry, cx);
+                let log = self.log((chat.server, chat.channel), cx);
+                if chat.earlier {
+                    log.add_earlier(chat.entry, cx);
+                } else {
+                    log.add(chat.entry, cx);
+                }
             }
             Update::Servers(layout, writable) => {
                 self.sites = layout.list(&self.home);
@@ -498,9 +514,35 @@ impl BeamSpeak {
                 Removal::Server(url) => {
                     self.change_servers(|layout, _| layout.remove(&url));
                 }
+                Removal::Messages(limit) => self.send(Command::SetKeep(limit)),
             }
         }
         cx.notify();
+    }
+
+    /// Has the channel keep messages for this long. Asks first if that deletes
+    /// some.
+    pub(crate) fn set_keep(&mut self, limit: Limit, cx: &mut Context<Self>) {
+        let state = self.state.as_ref();
+        let current = state.and_then(|state| state.keep).map(|keep| keep.limit);
+        self.removing = None;
+        if current.is_some_and(|current| limit < current) {
+            self.remove(Removal::Messages(limit), cx);
+        } else if current != Some(limit) {
+            self.send(Command::SetKeep(limit));
+        }
+        cx.notify();
+    }
+
+    /// Asks for older messages, if there are any.
+    pub(crate) fn load_earlier(&mut self) {
+        if let Some(state) = &mut self.state
+            && state.earlier == Earlier::More
+        {
+            // Not again before the answer.
+            state.earlier = Earlier::Loading;
+            self.send(Command::LoadEarlier);
+        }
     }
 
     pub(crate) fn use_invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {

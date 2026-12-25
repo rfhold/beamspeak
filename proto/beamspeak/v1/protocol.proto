@@ -39,6 +39,10 @@ message Envelope {
     InviteCancel invite_cancel = 39;
     MembersRequest members_request = 40;
     MemberList member_list = 41;
+    KeepPublish keep_publish = 42;
+    KeepEvent keep_event = 43;
+    HistoryRequest history_request = 44;
+    History history = 45;
   }
 }
 
@@ -206,6 +210,57 @@ message TextEvent {
   string participant_id = 3;
   int64 timestamp_ms = 4;
   string text = 5;
+  // Its place among the messages that the scope keeps. Each has the number
+  // after the one before. Zero if this one is not kept.
+  uint64 number = 6;
+  // Who wrote it and their alias then, as in PresenceEvent, since they may be
+  // gone. Only for messages that are kept.
+  bytes user = 7;
+  string alias = 8;
+  // When it will be deleted, in Unix time in milliseconds. Zero for never.
+  int64 expires_ms = 9;
+}
+
+// Decides which messages a scope keeps, for owners of the server.
+message KeepPublish {
+  string scope = 1;
+  // Without this, messages reach only those who are there, and any that were
+  // kept are deleted.
+  bool keep = 2;
+  // For how long. Zero for good. Less than before also applies to messages
+  // that are there already, more only to later ones.
+  uint64 seconds = 3;
+}
+
+// Sent on entering a scope, unless the server cannot keep messages, and to
+// everyone there after a change.
+message KeepEvent {
+  string scope = 1;
+  bool keep = 2;
+  uint64 seconds = 3;
+  // Whether the recipient may change it.
+  bool writable = 4;
+  // The number of the latest message, if there are any. Later ones follow as
+  // TextEvents.
+  uint64 newest = 5;
+}
+
+// Asks for messages that a scope has kept, which the sender must be in.
+// Answered with one History.
+message HistoryRequest {
+  string scope = 1;
+  // For those right after the message with this number.
+  uint64 after = 2;
+  // Otherwise for those right before this one, or the latest if zero.
+  uint64 before = 3;
+}
+
+message History {
+  string scope = 1;
+  // From old to new.
+  repeated TextEvent messages = 2;
+  // Whether there are more in the direction that was asked for.
+  bool more = 3;
 }
 
 message Vector3 {

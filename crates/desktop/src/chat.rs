@@ -1,9 +1,10 @@
 //! The conversation in the current channel.
 
-use beamspeak_core::{Entry, MAX_TEXT_BYTES, Member, State, Status, is_web};
+use beamspeak_core::{Entry, Keep, Limit, MAX_TEXT_BYTES, Member, State, Status, is_web};
 use chrono::{DateTime, Local};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, Textarea};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::message_scroller::MessageScroller;
 use gpui_kit::component::text::{MarkdownExtensions, TextView, TextViewStyle};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconNamed, Sizable, h_flex, v_flex};
@@ -13,7 +14,7 @@ use gpui_kit::{
     div, px, rems,
 };
 
-use crate::app::BeamSpeak;
+use crate::app::{BeamSpeak, Removal};
 use crate::assets::Glyph;
 use crate::log::{Log, Row};
 use crate::people::avatar;
@@ -49,7 +50,9 @@ impl BeamSpeak {
                     .text_sm()
                     .text_color(theme.muted_foreground)
                     .child(state.head_count()),
-            );
+            )
+            .child(div().flex_1())
+            .children(state.keep.and_then(|keep| self.keep(keep, cx)));
         v_flex()
             .flex_1()
             .min_w_0()
@@ -61,10 +64,74 @@ impl BeamSpeak {
             .child(self.composer(state, cx))
     }
 
+    /// Everyone sees when messages are kept, and owners can change it.
+    fn keep(&self, keep: Keep, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !keep.writable {
+            let label = div()
+                .flex_none()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(keep.limit.label());
+            return (keep.limit != Limit::Nothing).then(|| label.into_any_element());
+        }
+        if let Some(Removal::Messages(limit)) = &self.removing {
+            let limit = *limit;
+            let what = match limit {
+                Limit::Nothing => "Delete all kept messages",
+                _ => "Delete older messages",
+            };
+            let choice = h_flex()
+                .flex_none()
+                .gap_2()
+                .child(
+                    Button::new("delete-messages")
+                        .danger()
+                        .small()
+                        .label(what)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.remove(Removal::Messages(limit), cx);
+                        })),
+                )
+                .child(
+                    Button::new("keep-messages")
+                        .small()
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.removing = None;
+                            cx.notify();
+                        })),
+                );
+            return Some(choice.into_any_element());
+        }
+        let this = cx.entity();
+        let button = Button::new("keep")
+            .small()
+            .label(keep.limit.label())
+            .tooltip("How long messages are kept")
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                Limit::CHOICES.into_iter().fold(menu, |menu, limit| {
+                    let this = this.clone();
+                    let item = PopupMenuItem::new(limit.label())
+                        .checked(limit == keep.limit)
+                        .on_click(move |_, _, cx| {
+                            this.update(cx, |this, cx| this.set_keep(limit, cx));
+                        });
+                    menu.item(item)
+                })
+            });
+        Some(button.into_any_element())
+    }
+
     fn messages(&self, state: &State, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let place = (state.server.clone(), state.channel.clone());
         let log = self.logs.get(&place).filter(|log| !log.is_empty())?;
         let row = cx.processor(move |this: &mut Self, index: usize, _, cx| {
+            let log = this.logs.get(&place);
+            // The user has scrolled to the start.
+            if index == 0 && log.is_some_and(|log| !log.is_full()) {
+                this.load_earlier();
+            }
             let row = this.logs.get(&place).and_then(|log| Log::get(log, index));
             row.map_or_else(|| div().into_any_element(), |row| draw(row, cx))
         });
@@ -294,7 +361,11 @@ fn markdown(id: u64, text: &str) -> TextView {
         })
 }
 
+/// With the date, unless that is today.
 fn time(timestamp_ms: i64) -> String {
     let time = DateTime::from_timestamp_millis(timestamp_ms).unwrap_or_default();
-    time.with_timezone(&Local).format("%H:%M").to_string()
+    let time = time.with_timezone(&Local);
+    let is_today = time.date_naive() == Local::now().date_naive();
+    let format = if is_today { "%H:%M" } else { "%Y-%m-%d %H:%M" };
+    time.format(format).to_string()
 }

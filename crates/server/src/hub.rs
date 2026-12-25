@@ -351,16 +351,42 @@ impl Hub {
         }
     }
 
-    pub fn say(&mut self, name: &str, id: &str, text: String, now_ms: i64) -> Result<(), Refusal> {
+    /// What to send out if `id` may say this.
+    pub fn message(
+        &mut self,
+        name: &str,
+        id: &str,
+        text: String,
+        now_ms: i64,
+    ) -> Result<pb::TextEvent, Refusal> {
         self.member(name, id)?;
-        self.scopes[name].tell_all(Body::TextEvent(pb::TextEvent {
+        Ok(pb::TextEvent {
             scope: name.into(),
             event_id: Uuid::new_v4().to_string(),
             participant_id: id.into(),
             timestamp_ms: now_ms,
             text,
-        }));
-        Ok(())
+            ..Default::default()
+        })
+    }
+
+    pub fn say(&self, event: pb::TextEvent) {
+        if let Some(scope) = self.scopes.get(&event.scope) {
+            scope.tell_all(Body::TextEvent(event));
+        }
+    }
+
+    /// Tells everyone in a scope what it keeps.
+    pub fn tell_keep(&self, event: &pb::KeepEvent, is_owner: impl Fn(&[u8; 32]) -> bool) {
+        let members = self.scopes.get(&event.scope).into_iter();
+        for member in members.flat_map(|scope| scope.members.values()) {
+            let writable = is_owner(&member.user);
+            let event = pb::KeepEvent {
+                writable,
+                ..event.clone()
+            };
+            member.outbox.send(0, Body::KeepEvent(event));
+        }
     }
 
     /// Replaces any other stream the member already has in this scope.

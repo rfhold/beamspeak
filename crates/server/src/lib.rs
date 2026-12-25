@@ -9,6 +9,7 @@
 
 mod connection;
 pub mod gateway;
+mod history;
 mod hub;
 mod members;
 mod trust;
@@ -28,6 +29,7 @@ use tokio::task::JoinSet;
 
 use connection::{Refusal, refuse};
 use gateway::Gateway;
+use history::Histories;
 use hub::Hub;
 pub use members::Members;
 pub use trust::Trust;
@@ -58,7 +60,7 @@ pub struct Config {
     pub trusted_gateways: Option<Vec<String>>,
     /// Things that everyone in a scope shares.
     pub objects: Vec<Object>,
-    /// Where to keep those that last.
+    /// Where to keep those that last, and messages.
     pub store: Option<Store>,
     /// Users who may change every object.
     pub owners: HashSet<[u8; 32]>,
@@ -167,6 +169,7 @@ struct Shared {
     /// Held while saving an object, so that everyone learns of changes in the
     /// same order.
     saving: tokio::sync::Mutex<()>,
+    histories: Option<Histories>,
 }
 
 impl Shared {
@@ -235,6 +238,7 @@ impl Server {
             voices: voices as u32,
             last_voice_id: AtomicU32::new(0),
             saving: Default::default(),
+            histories: config.store.clone().map(Histories::new),
             config,
             hub: Mutex::new(hub),
         };
