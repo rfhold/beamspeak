@@ -12,10 +12,14 @@ trap 'rm -rf -- "$work"' EXIT
 # deb NAME DESCRIPTION EXTRA_DEPENDENCIES
 deb() {
     local name=$1 stage="$work/$1" depends
-    strip --strip-unneeded "$stage"/usr/bin/*
+    local file binaries=()
+    for file in "$stage"/usr/bin/*; do
+        [[ $(head -c 2 "$file") == '#!' ]] || binaries+=("$file")
+    done
+    strip --strip-unneeded "${binaries[@]}"
     mkdir -p "$work/debian" "$stage/DEBIAN"
     printf 'Source: beamspeak\n\nPackage: %s\nArchitecture: any\n' "$name" >"$work/debian/control"
-    depends=$(cd "$work" && dpkg-shlibdeps -O $(printf -- '-e %s ' "$name"/usr/bin/*))
+    depends=$(cd "$work" && dpkg-shlibdeps -O $(printf -- '-e %s ' "${binaries[@]#"$work"/}"))
     cat >"$stage/DEBIAN/control" <<CONTROL
 Package: $name
 Version: $version-$release

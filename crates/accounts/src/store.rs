@@ -132,6 +132,11 @@ impl Store {
     /// accounts in the database at `old`, if there is one, the first time.
     pub async fn open(place: &str, old: &Path) -> Result<Self> {
         let store = Self(Values::open(place).await?);
+        // Tells a store that nobody has used yet from one with a mistyped name,
+        // which is no good to back up.
+        if store.0.get("started").await?.is_none() {
+            store.0.set("started", b"").await?;
+        }
         let done = "imported.accounts";
         if old.exists() && store.0.get(done).await?.is_none() {
             let accounts = import::read(old).with_context(|| old.display().to_string())?;
