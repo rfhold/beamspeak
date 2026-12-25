@@ -38,6 +38,8 @@ interface Server {
   port: number;
   /** The tower it starts with. Its owner rearranges it from the 3D client. */
   tower: { left?: Site; right?: Site }[];
+  /** Servers through which people may come. Each of them can act as its users here. */
+  gateways: string[];
   flags: string[];
 }
 
@@ -58,18 +60,31 @@ const servers: Server[] = [
       { left: site("private", "Private"), right: site("public", "Public") },
       { left: site("thinktank", "Think Tank") },
     ],
+    gateways: ["private"],
     flags: [],
   },
   {
     name: "public",
     port: 8090,
     tower: [{ left: site("public", "Public") }],
+    gateways: ["private", "bool"],
     flags: ["--max-clients=100"],
   },
   {
     name: "thinktank",
     port: 8100,
     tower: [{ left: site("thinktank", "Think Tank") }],
+    gateways: ["private", "bool"],
+    flags: [],
+  },
+  {
+    name: "bool",
+    port: 8110,
+    tower: [
+      { left: site("bool", "Bool"), right: site("public", "Public") },
+      { left: site("thinktank", "Think Tank") },
+    ],
+    gateways: [],
     flags: [],
   },
 ];
@@ -175,7 +190,7 @@ const serverPlace = ({ name }: Server) => place(name, `/var/lib/beamspeak/${name
 const accountsPlace = place("accounts", "/var/lib/beamspeak-accounts/accounts.sqlite");
 const serverFlags = (machine: Machine, server: Server) => [
   listen(machine, server.port), `--public-url=${url(server.name)}`,
-  `--accounts=https://${accountsHost}`, `--trust-gateway=${url("private")}`,
+  `--accounts=https://${accountsHost}`, ...server.gateways.map(it => `--trust-gateway=${url(it)}`),
   `--store=${serverPlace(server)}`,
   // Only people with an invite may enter. Both files matter only until there is a store.
   `--members=/var/lib/beamspeak/${server.name}/members`,
@@ -249,6 +264,8 @@ const caddyfile = (machine: Machine) => (clustered ? issuers + askAround(machine
 		header Upgrade websocket
 	}
 	reverse_proxy @socket ${upstream(port)}
+	@agents path /mcp /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/mcp
+	reverse_proxy @agents ${upstream(port)}
 	root * /usr/share/beamspeak/web
 	header Cache-Control no-cache
 	file_server {
