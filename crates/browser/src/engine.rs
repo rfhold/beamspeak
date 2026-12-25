@@ -44,6 +44,8 @@ pub struct Engine {
     pub chat: mpsc::UnboundedReceiver<Chat>,
     /// People on the servers being visited.
     pub guests: watch::Receiver<Vec<Guest>>,
+    /// See [`Client::access`].
+    pub access: watch::Receiver<BTreeMap<String, Status>>,
     /// What the channel shares, whenever it changes.
     pub objects: mpsc::UnboundedReceiver<Object>,
     /// Names and ids of the microphones, once one has been used.
@@ -69,6 +71,7 @@ impl Engine {
         let (state_sender, state) = watch::channel(client.state().clone());
         let (chat_sender, chat) = mpsc::unbounded_channel();
         let (guests_sender, guests) = watch::channel(Vec::new());
+        let (access_sender, access) = watch::channel(BTreeMap::new());
         let (objects_sender, objects) = mpsc::unbounded_channel();
         let (microphones_sender, microphones) = watch::channel(Vec::new());
         let driver = Handle(Rc::new(RefCell::new(Driver {
@@ -81,6 +84,7 @@ impl Engine {
             state: state_sender,
             chat: chat_sender,
             guests: guests_sender,
+            access: access_sender,
             objects: objects_sender,
             microphones: microphones_sender,
             socket: None,
@@ -99,6 +103,7 @@ impl Engine {
             state,
             chat,
             guests,
+            access,
             objects,
             microphones,
             driver,
@@ -154,6 +159,7 @@ struct Driver {
     state: watch::Sender<State>,
     chat: mpsc::UnboundedSender<Chat>,
     guests: watch::Sender<Vec<Guest>>,
+    access: watch::Sender<BTreeMap<String, Status>>,
     objects: mpsc::UnboundedSender<Object>,
     microphones: watch::Sender<Vec<(String, String)>>,
     socket: Option<Socket>,
@@ -355,6 +361,7 @@ impl Driver {
                 changed
             });
         }
+        share(&self.access, &self.client.access());
         share(&self.guests, &self.client.guests());
         share(&self.state, self.client.state());
     }

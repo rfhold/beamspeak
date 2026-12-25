@@ -10,8 +10,8 @@ use beamspeak_tower::{
 use bevy::prelude::*;
 
 use crate::labels::Label;
-use crate::look::{Shapes, TEXT, glass, glowing, matte, part, site_hue};
-use crate::world::{Player, Tower};
+use crate::look::{RED, Shapes, TEXT, glass, glowing, matte, part, site_hue};
+use crate::world::{Access, Player, Tower};
 
 const SLAB: f32 = 0.3;
 const WALL: f32 = 0.12;
@@ -31,6 +31,8 @@ pub fn plugin(app: &mut App) {
             (
                 build_floors.run_if(view_changes),
                 build_lift.run_if(resource_changed::<Tower>),
+                build_barriers
+                    .run_if(resource_changed::<Tower>.or_else(resource_changed::<Access>)),
                 move_platform,
                 hide_distant_lamps,
             )
@@ -44,6 +46,10 @@ struct Floor(usize);
 
 #[derive(Component)]
 struct LiftPart;
+
+/// Keeps the user out of a server.
+#[derive(Component)]
+struct Barrier;
 
 #[derive(Component)]
 struct Lamp(usize);
@@ -65,6 +71,9 @@ struct Paints {
     lamp: Handle<StandardMaterial>,
     platform: Handle<StandardMaterial>,
     rim: Handle<StandardMaterial>,
+    barrier: Handle<StandardMaterial>,
+    /// Tints whatever is behind it.
+    tint: Handle<StandardMaterial>,
 }
 
 impl FromWorld for Paints {
@@ -82,6 +91,14 @@ impl FromWorld for Paints {
             lamp: materials.add(glowing(Color::srgb(1.0, 0.86, 0.66), 5.0)),
             platform: materials.add(matte(Color::srgb(0.38, 0.41, 0.48))),
             rim: materials.add(glowing(Color::srgb(0.94, 0.70, 0.30), 4.0)),
+            barrier: materials.add(StandardMaterial {
+                emissive: RED.to_linear() * 2.0,
+                ..glass(RED.with_alpha(0.45))
+            }),
+            tint: materials.add(StandardMaterial {
+                unlit: true,
+                ..glass(RED.with_alpha(0.18))
+            }),
         }
     }
 }
@@ -333,6 +350,44 @@ fn view_changes(
 }
 
 /// Builds the floors in view, and takes the others down.
+fn build_barriers(
+    mut commands: Commands,
+    tower: Res<Tower>,
+    access: Res<Access>,
+    old: Query<Entity, With<Barrier>>,
+    shapes: Res<Shapes>,
+    paints: Res<Paints>,
+) {
+    const THICKNESS: f32 = 0.3;
+    for barrier in &old {
+        commands.entity(barrier).despawn();
+    }
+    for (slot, site) in tower.layout.sites() {
+        if access.problem(&tower, slot).is_none() {
+            continue;
+        }
+        let sign = slot.side.sign();
+        let end = site_end(site.rooms.len());
+        let at = Transform::from_xyz(0.0, floor_height(slot.floor), 0.0);
+        commands
+            .spawn((Barrier, at, Visibility::default()))
+            .with_children(|parent| {
+                let mut block = |size: [f32; 3], x: f32, z: f32, paint| {
+                    let at = [sign * x, CEILING / 2.0, z];
+                    parent.spawn(part(&shapes.block, size, at, paint));
+                };
+                let edge = LIFT_EDGE + THICKNESS / 2.0;
+                block([THICKNESS, CEILING, DEPTH], edge, CENTER, &paints.barrier);
+                let front = [end - LIFT_EDGE, CEILING, 0.02];
+                block(front, (LIFT_EDGE + end) / 2.0, FRONT + 0.05, &paints.tint);
+                parent.spawn((
+                    Label::sign("No entry", 0.6, RED),
+                    Transform::from_xyz(sign * (LIFT_EDGE + LOBBY_EDGE) / 2.0, 1.2, FRONT),
+                ));
+            });
+    }
+}
+
 fn build_floors(
     mut commands: Commands,
     tower: Res<Tower>,

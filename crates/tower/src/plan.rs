@@ -110,14 +110,22 @@ pub fn site_end(rooms: usize) -> f32 {
 
 /// Walks from `from` by a `step` along X and Z, as far as walls allow. Those
 /// on the lift move with it.
-pub fn walk(layout: &Layout, lift: f32, from: Position, step: [f32; 2]) -> Position {
+///
+/// Nobody steps from the lift to a server that `lets_in` says no to.
+pub fn walk(
+    layout: &Layout,
+    lets_in: impl Fn(Slot) -> bool,
+    lift: f32,
+    from: Position,
+    step: [f32; 2],
+) -> Position {
     let mut at = from;
     let moved = |at: Position, x: f32, z: f32| [at[0] + x, at[1], at[2] + z];
     // One after the other, so that people slide along walls.
     for [x, z] in [[step[0], 0.0], [0.0, step[1]]] {
         let to = moved(at, x, z);
         let front = moved(to, x.signum() * GIRTH, z.signum() * GIRTH);
-        let clear = (x == 0.0 && z == 0.0) || can_pass(layout, lift, at, front);
+        let clear = (x == 0.0 && z == 0.0) || can_pass(layout, &lets_in, lift, at, front);
         if clear && !bumps(at, to) {
             at = to;
         }
@@ -129,7 +137,13 @@ pub fn walk(layout: &Layout, lift: f32, from: Position, step: [f32; 2]) -> Posit
     at
 }
 
-fn can_pass(layout: &Layout, lift: f32, from: Position, to: Position) -> bool {
+fn can_pass(
+    layout: &Layout,
+    lets_in: impl Fn(Slot) -> bool,
+    lift: f32,
+    from: Position,
+    to: Position,
+) -> bool {
     if !(BACK..=FRONT).contains(&to[2]) {
         return false;
     }
@@ -149,8 +163,10 @@ fn can_pass(layout: &Layout, lift: f32, from: Position, to: Position) -> bool {
         None => true,
         Some(side) => site(side).is_some_and(|site| to[0].abs() < site_end(site.rooms.len())),
     };
+    let admitted = |side| floor.is_some_and(|floor| lets_in(Slot { floor, side }));
     match (here, there) {
-        (Area::Lift | Area::Lobby(_), Area::Lobby(_)) => exists && to[2] > SOFAS,
+        (Area::Lift, Area::Lobby(side)) => exists && to[2] > SOFAS && admitted(side),
+        (Area::Lobby(_), Area::Lobby(_)) => exists && to[2] > SOFAS,
         // Out on the lift there is only the platform.
         (Area::Lift, Area::Lift) => true,
         (Area::Lobby(_), Area::Lift) => Lift::floor_at(lift) == floor,
@@ -241,9 +257,25 @@ mod tests {
     /// Walks in small steps, as people do.
     fn go(layout: &Layout, lift: f32, mut at: Position, by: [f32; 2]) -> Position {
         for _ in 0..100 {
-            at = walk(layout, lift, at, by.map(|it| it / 100.0));
+            at = walk(layout, |_| true, lift, at, by.map(|it| it / 100.0));
         }
         at
+    }
+
+    #[test]
+    fn servers_can_be_closed_to_someone_on_the_lift_but_not_trap_them() {
+        let layout = tower(1, 1);
+        let go = |mut at: Position, x: f32| {
+            for _ in 0..100 {
+                let lets_in = |slot: Slot| slot.side == Side::Left;
+                at = walk(&layout, lets_in, 0.0, at, [x / 100.0, 0.0]);
+            }
+            Area::of(at)
+        };
+        let middle = [0.0, 0.0, 2.0];
+        assert_eq!(go(middle, -8.0), Area::Lobby(Side::Left));
+        assert_eq!(go(middle, 8.0), Area::Lift);
+        assert_eq!(go([8.0, 0.0, 2.0], -8.0), Area::Lift);
     }
 
     #[test]

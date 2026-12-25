@@ -1,13 +1,12 @@
-//! Moves voice for a share of the players, on one UDP port.
+//! Moves voice for a share of the players, on one port.
 
 use std::collections::HashMap;
-use std::io::{self, ErrorKind};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::io::ErrorKind;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use socket2::{Domain, Socket, Type};
 use str0m::ice::StunMessage;
 use str0m::media::{Direction, Mid, Pt};
 use str0m::net::{Protocol, Receive};
@@ -17,14 +16,13 @@ use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval};
 
 use crate::crowd::{PlayerId, Turn};
+use crate::port::{Arrivals, Peer, Port, Streams};
 use crate::relay::{Listener, Routes, Seat, Shared};
 
 /// How often to look for connections with something due.
 const TICK: Duration = Duration::from_millis(5);
 /// How much of one kind of work to do before looking for others.
 const BATCH: usize = 256;
-/// Holds a burst from everyone at once.
-const SOCKET_BUFFER: usize = 8 << 20;
 /// Quieter than this is not talking, in dB below full scale.
 const QUIET: i8 = -50;
 /// How long connecting may take.
@@ -48,12 +46,13 @@ struct Worker<'a> {
     index: usize,
     shared: &'a Shared,
     socket: tokio::net::UdpSocket,
+    streams: Arc<Streams>,
     address: SocketAddr,
     players: HashMap<PlayerId, Player>,
     /// Players by the name their connection checks carry.
     names: HashMap<String, PlayerId>,
     /// Whose packets come from where, as learned from those checks.
-    sources: HashMap<SocketAddr, PlayerId>,
+    sources: HashMap<Peer, PlayerId>,
 }
 
 struct Player {
@@ -89,60 +88,30 @@ struct Slot {
 /// one who had no slot for a while has moved on.
 type Source = (Turn, Ssrc);
 
-/// Opens a UDP port for others to reach at `address`, which may belong to a
-/// router in front of this machine. Otherwise replies come from there too.
-pub fn bind(address: SocketAddr) -> io::Result<UdpSocket> {
-    match bind_exactly(address) {
-        // The address is that of a router in front of this machine.
-        Err(err) if err.kind() == ErrorKind::AddrNotAvailable => {
-            let any: IpAddr = match address {
-                SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
-                SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
-            };
-            bind_exactly(SocketAddr::new(any, address.port()))
-        }
-        result => result,
-    }
-}
-
-fn bind_exactly(address: SocketAddr) -> io::Result<UdpSocket> {
-    let socket = Socket::new(Domain::for_address(address), Type::DGRAM, None)?;
-    // The system may allow less.
-    socket.set_recv_buffer_size(SOCKET_BUFFER)?;
-    socket.set_send_buffer_size(SOCKET_BUFFER)?;
-    socket.set_nonblocking(true)?;
-    socket.bind(&address.into())?;
-    Ok(socket.into())
-}
-
-pub(crate) fn run(
-    index: usize,
-    socket: UdpSocket,
-    address: SocketAddr,
-    work: mpsc::Receiver<Work>,
-    shared: &Shared,
-) {
+pub(crate) fn run(index: usize, port: Port, work: mpsc::Receiver<Work>, shared: &Shared) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("a runtime");
     runtime.block_on(async {
-        let socket = tokio::net::UdpSocket::from_std(socket).expect("a nonblocking socket");
+        let socket = tokio::net::UdpSocket::from_std(port.udp).expect("a nonblocking socket");
+        let (streams, arrivals) = Streams::accept(port.tcp).expect("a nonblocking listener");
         let worker = Worker {
             index,
             shared,
             socket,
-            address,
+            streams,
+            address: port.entrance.address,
             players: HashMap::new(),
             names: HashMap::new(),
             sources: HashMap::new(),
         };
-        worker.run(work).await;
+        worker.run(work, arrivals).await;
     });
 }
 
 impl Worker<'_> {
-    async fn run(mut self, mut work: mpsc::Receiver<Work>) {
+    async fn run(mut self, mut work: mpsc::Receiver<Work>, mut arrivals: Arrivals) {
         let mut tick = interval(TICK);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut batch = Vec::with_capacity(BATCH);
@@ -151,6 +120,9 @@ impl Worker<'_> {
             tokio::select! {
                 _ = tick.tick() => self.tick(),
                 _ = self.socket.readable() => self.receive(),
+                Some((address, packet)) = arrivals.recv() => {
+                    self.take(&packet, Peer { address, tcp: true });
+                }
                 _ = work.recv_many(&mut batch, BATCH) => {
                     for item in batch.drain(..) {
                         match item {
@@ -182,46 +154,59 @@ impl Worker<'_> {
     fn receive(&mut self) {
         let mut buffer = [0; 2000];
         for _ in 0..BATCH {
-            let (length, source) = match self.socket.try_recv_from(&mut buffer) {
+            let (length, address) = match self.socket.try_recv_from(&mut buffer) {
                 Ok(received) => received,
                 Err(err) if err.kind() == ErrorKind::WouldBlock => return,
                 // Someone's port has closed, which their timeout deals with.
                 Err(_) => continue,
             };
-            let packet = &buffer[..length];
-            let Ok(contents) = packet.try_into() else {
-                continue;
-            };
-            let receive = Receive {
-                proto: Protocol::Udp,
-                source,
-                destination: self.address,
-                contents,
-            };
-            let input = Input::Receive(Instant::now(), receive);
-            // Checks go by name. Their address may have belonged to someone
-            // else a moment ago.
-            let check = StunMessage::parse(packet).ok();
-            let id = match &check {
-                Some(check) => {
-                    let name = check.split_username().map(|(ours, _)| ours);
-                    name.and_then(|name| self.names.get(name)).copied()
-                }
-                None => self.sources.get(&source).copied(),
-            };
-            if let Some(id) = id
-                && let Some(player) = self.players.get_mut(&id)
-                && player.rtc.accepts(&input)
-            {
-                if check.is_some() {
-                    self.sources.insert(source, id);
-                }
-                if player.rtc.handle_input(input).is_err() {
-                    player.rtc.disconnect();
-                }
-                // Right away, as it holds only one packet of voice.
-                self.drain(id);
+            self.take(
+                &buffer[..length],
+                Peer {
+                    address,
+                    tcp: false,
+                },
+            );
+        }
+    }
+
+    fn take(&mut self, packet: &[u8], from: Peer) {
+        let Ok(contents) = packet.try_into() else {
+            return;
+        };
+        let receive = Receive {
+            proto: if from.tcp {
+                Protocol::Tcp
+            } else {
+                Protocol::Udp
+            },
+            source: from.address,
+            destination: self.address,
+            contents,
+        };
+        let input = Input::Receive(Instant::now(), receive);
+        // Checks go by name. Their address may have belonged to someone else a
+        // moment ago.
+        let check = StunMessage::parse(packet).ok();
+        let id = match &check {
+            Some(check) => {
+                let name = check.split_username().map(|(ours, _)| ours);
+                name.and_then(|name| self.names.get(name)).copied()
             }
+            None => self.sources.get(&from).copied(),
+        };
+        if let Some(id) = id
+            && let Some(player) = self.players.get_mut(&id)
+            && player.rtc.accepts(&input)
+        {
+            if check.is_some() {
+                self.sources.insert(from, id);
+            }
+            if player.rtc.handle_input(input).is_err() {
+                player.rtc.disconnect();
+            }
+            // Right away, as it holds only one packet of voice.
+            self.drain(id);
         }
     }
 
@@ -273,10 +258,13 @@ impl Worker<'_> {
                     return;
                 }
                 Ok(Output::Transmit(packet)) => {
-                    // Lost if the system is overloaded. Voice cannot wait.
-                    let _ = self
-                        .socket
-                        .try_send_to(&packet.contents, packet.destination);
+                    let (contents, to) = (&packet.contents, packet.destination);
+                    if packet.proto == Protocol::Tcp {
+                        self.streams.send(contents, to);
+                    } else {
+                        // Lost if the system is overloaded. Voice cannot wait.
+                        let _ = self.socket.try_send_to(contents, to);
+                    }
                 }
                 Ok(Output::Event(Event::RtpPacket(packet))) => {
                     if player.may_send(&packet) {

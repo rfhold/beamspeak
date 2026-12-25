@@ -10,7 +10,7 @@ use beamspeak_voice::proximity::{Gains, Hearing, Pose};
 use crate::accounts::PassProblem;
 use crate::identity::Identity;
 use crate::session::{Call, Output, Session, TICK};
-use crate::state::{Member, State};
+use crate::state::{Member, State, Status};
 
 /// A channel on some server.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -55,6 +55,9 @@ pub struct Client {
     /// The utterance that is being transcribed.
     captioned: Option<u64>,
     alias: String,
+    /// Whether the user is in a place that belongs to a server they visit.
+    /// Then only people there learn what they say, not the main channel.
+    secluded: bool,
     /// By the URL of the service they are from.
     passes: BTreeMap<String, Pass>,
 }
@@ -108,6 +111,7 @@ impl Client {
             utterances: 0,
             captioned: None,
             alias: String::new(),
+            secluded: false,
             passes: BTreeMap::new(),
         }
     }
@@ -149,6 +153,7 @@ impl Client {
     /// Links to send the user's voice over.
     pub fn listeners(&self) -> Vec<u64> {
         let main = self.main().listeners().into_iter();
+        let main = main.filter(|_| !self.secluded);
         let main = main.map(|link| number(self.main_tunnel(), link));
         let audible = self.visits.iter().filter(|visit| visit.volume > 0.0);
         let visits = audible.flat_map(|visit| {
@@ -172,8 +177,30 @@ impl Client {
         main.chain(met).collect()
     }
 
+    /// How it goes with each server being visited, by URL. They let the user
+    /// in once they are [`Status::Online`].
+    pub fn access(&self) -> BTreeMap<String, Status> {
+        let mut access = BTreeMap::new();
+        for visit in &self.visits {
+            let status = &visit.session.state().status;
+            let known = access.entry(visit.destination.url.clone());
+            let known = known.or_insert_with(|| status.clone());
+            if *status == Status::Online {
+                known.clone_from(status);
+            }
+        }
+        access
+    }
+
     /// Everyone on every visit.
     fn met(&self) -> Vec<Met<'_>> {
+        // Of those in the main channel, whoever is secluded is heard only on
+        // visits, but stands where the main channel says.
+        let main = self.main().state().members.values();
+        let secluded = main.filter(|member| member.volume == Some(0.0));
+        let secluded: HashMap<_, _> = secluded
+            .filter_map(|member| Some((member.user, member.pose.as_ref()?.position)))
+            .collect();
         let main = self.main().state().members.values();
         let mut here: HashSet<_> = main.map(|member| member.user).collect();
         here.insert(self.main().user());
@@ -182,9 +209,10 @@ impl Client {
         let mut loudest: HashMap<[u8; 32], usize> = HashMap::new();
         for visit in &self.visits {
             for (id, member) in &visit.session.state().members {
-                let gains = self.gains_at(visit.places.get(id)) * member.volume.unwrap_or(1.0);
+                let place = secluded.get(&member.user).or(visit.places.get(id));
+                let gains = self.gains_at(place) * member.volume.unwrap_or(1.0);
                 let known = here.contains(&member.user);
-                let mut chosen = !known;
+                let mut chosen = !known || secluded.contains_key(&member.user);
                 if chosen && let Some(&rival) = loudest.get(&member.user) {
                     let rival: &mut Met = &mut met[rival];
                     chosen = gains.left + gains.right > rival.gains.left + rival.gains.right;
@@ -300,7 +328,11 @@ impl Client {
     }
 
     fn publish_utterance(&mut self, id: u64, text: &str, spoken: bool) {
-        self.main_mut().utter(id, text, spoken);
+        if self.secluded {
+            self.main_mut().note(id, text, spoken);
+        } else {
+            self.main_mut().utter(id, text, spoken);
+        }
         for visit in self.visits.iter_mut().filter(|visit| visit.volume > 0.0) {
             visit.session.utter(id, text, spoken);
         }
@@ -398,6 +430,19 @@ impl Client {
         self.settle();
     }
 
+    /// Says whose place the user is in, by the server's URL, if anyone's. On
+    /// other servers than the host, only people there hear them.
+    pub fn enter(&mut self, url: Option<&str>) {
+        let host = pb::address(&self.host_url);
+        let secluded = url.is_some_and(|url| pb::address(url) != host);
+        if self.secluded != secluded {
+            self.secluded = secluded;
+            let volume = if secluded { 0.0 } else { 1.0 };
+            self.main_mut().set_volume(volume);
+            self.settle();
+        }
+    }
+
     /// Decides where someone met on a visit stands. They are silent before.
     pub fn place_guest(&mut self, destination: &Destination, id: &str, place: [f32; 3]) {
         let mut visits = self.visits.iter_mut();
@@ -470,6 +515,18 @@ impl Client {
         self.main_mut().set_speaking(me, &main);
         for visit in &mut self.visits {
             visit.session.set_speaking(me, &of(visit.tunnel));
+        }
+        self.notice_secluded();
+    }
+
+    /// Shows in the main channel what people there say only on visits.
+    fn notice_secluded(&mut self) {
+        let main = match &mut self.behind {
+            Some(visit) => &mut visit.session,
+            None => &mut self.host,
+        };
+        for visit in &self.visits {
+            main.take_over(&visit.session);
         }
     }
 
@@ -564,6 +621,7 @@ impl Client {
             }
         }
         self.follow_passes();
+        self.notice_secluded();
         if let Some(visit) = &mut self.behind {
             visit.session.follow(&self.host.state().status);
             visit.flush(true, &mut self.host, &mut self.outputs);
@@ -682,7 +740,6 @@ mod tests {
 
     use super::*;
     use crate::session::Call;
-    use crate::state::Status;
 
     const HOST: &str = "ws://host.example:1";
 
@@ -967,6 +1024,62 @@ mod tests {
         assert_eq!(count(&world.host), 1);
         assert_eq!(count(&world.tunnels[&1].1), 1);
         assert_eq!(count(&world.tunnels[&2].1), 0);
+    }
+
+    #[test]
+    fn only_people_there_learn_what_is_said_on_another_server() {
+        let hearing = Falloff {
+            near: 1.0,
+            far: 10.0,
+        };
+        let mut world = World::online(Some(hearing.into()), None);
+        world.client.set_pose(Pose::at([0.0; 3]));
+        world.visit(&[("ws://a.example", "x", 1.0)]);
+        world.from(1, ready());
+        let url = "ws://a.example";
+        assert_eq!(world.client.access()[url], Status::Online);
+        world.client.set_voice(true);
+        world.collect();
+        let heard_by = |world: &World| world.client.listeners().len();
+        let everywhere = heard_by(&world);
+        let before = world.host.len();
+
+        world.client.enter(Some(HOST));
+        assert_eq!(heard_by(&world), everywhere);
+        world.client.enter(Some(url));
+        assert_eq!(heard_by(&world), everywhere - 1);
+        world.client.utter("secret");
+        world.collect();
+        let tells = |body: &Body| matches!(body, Body::UtterancePublish(_));
+        assert!(!world.host[before..].iter().any(tells));
+        assert!(world.tunnels[&1].1.iter().any(tells));
+        assert_eq!(world.client.state().remark.as_ref().unwrap().text, "secret");
+
+        world.client.enter(None);
+        assert_eq!(heard_by(&world), everywhere);
+        world.client.utter("hello");
+        world.collect();
+        assert!(world.host[before..].iter().any(tells));
+    }
+
+    #[test]
+    fn a_server_that_refuses_a_visit_gives_no_access() {
+        let mut world = World::online(None, None);
+        world.visit(&[("ws://a.example", "x", 1.0)]);
+        assert_eq!(world.client.access()["ws://a.example"], Status::Connecting);
+        world.from(
+            1,
+            Body::Error(pb::Error {
+                code: "invite_required".into(),
+                message: "you need an invite".into(),
+            }),
+        );
+        world.host_sends(Body::GatewayClose(pb::GatewayClose {
+            tunnel: 1,
+            reason: "closed".into(),
+        }));
+        let refused = Status::Refused("you need an invite".into());
+        assert_eq!(world.client.access()["ws://a.example"], refused);
     }
 
     #[test]

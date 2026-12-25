@@ -2,7 +2,7 @@
 //! those servers then never see.
 //!
 //! Messages travel through the client's own connection and voice through one
-//! UDP port. Voice stays encrypted between the client and the other server;
+//! port. Voice stays encrypted between the client and the other server;
 //! only the addresses on the packets change here.
 
 use std::collections::HashMap;
@@ -14,6 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use beamspeak_protocol as pb;
 use beamspeak_protocol::{Body, Envelope, Message, Signal};
+use beamspeak_relay::{Arrivals, Entrance, Peer, Port, Streams};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -39,7 +40,8 @@ pub struct Config {
     /// Where clients reach this machine. It may belong to a router that
     /// forwards the port.
     pub address: IpAddr,
-    /// UDP port for voice. 0 lets the system choose.
+    /// Port for voice, for UDP and also for TCP if nothing else uses that. 0
+    /// lets the system choose.
     pub port: u16,
 }
 
@@ -54,18 +56,18 @@ impl Gateway {
         for url in &config.neighbors {
             ensure!(pb::address(url).is_some(), "{url} is not a server");
         }
-        let socket = beamspeak_relay::bind(SocketAddr::new(config.address, config.port));
-        let socket = socket.with_context(|| format!("cannot use UDP port {}", config.port))?;
-        let socket = UdpSocket::from_std(socket)?;
-        let address = SocketAddr::new(config.address, socket.local_addr()?.port());
+        let port = Port::bind(SocketAddr::new(config.address, config.port));
+        let port = port.with_context(|| format!("cannot use UDP port {}", config.port))?;
+        let (streams, arrivals) = Streams::accept(port.tcp)?;
         let voice = Arc::new(Forwarder {
-            socket: Arc::new(socket),
-            address,
+            socket: UdpSocket::from_std(port.udp)?,
+            streams,
+            entrance: port.entrance,
             routes: Mutex::default(),
         });
         let receiver = tokio::spawn({
             let voice = Arc::clone(&voice);
-            async move { voice.receive().await }
+            async move { tokio::join!(voice.receive(), voice.receive_streams(arrivals)) }
         });
         Ok(Self {
             neighbors: config.neighbors,
@@ -75,8 +77,8 @@ impl Gateway {
     }
 
     /// Where clients send voice for other servers.
-    pub fn address(&self) -> SocketAddr {
-        self.voice.address
+    pub fn entrance(&self) -> Entrance {
+        self.voice.entrance
     }
 
     /// Connects to a neighbor. `None` if `url` is not one.
@@ -208,10 +210,11 @@ async fn converse(
 
 /// Moves voice packets between clients and neighbors.
 struct Forwarder {
-    /// Faces the clients.
-    socket: Arc<UdpSocket>,
+    /// Faces the clients, like `streams`.
+    socket: UdpSocket,
+    streams: Arc<Streams>,
     /// Where they send to.
-    address: SocketAddr,
+    entrance: Entrance,
     routes: Mutex<Routes>,
 }
 
@@ -220,14 +223,14 @@ struct Routes {
     /// By the name that the neighbor's relay gave the connection. Clients
     /// mention it before anything else.
     by_name: HashMap<String, Arc<Route>>,
-    by_client: HashMap<SocketAddr, Arc<Route>>,
+    by_client: HashMap<Peer, Arc<Route>>,
 }
 
 struct Route {
     name: String,
     /// Faces the neighbor, and nobody else.
     socket: UdpSocket,
-    client: Mutex<Option<SocketAddr>>,
+    client: Mutex<Option<Peer>>,
 }
 
 /// Keeps a route open.
@@ -258,8 +261,8 @@ impl Forwarder {
             .lines()
             .find_map(|it| it.strip_prefix("a=ice-ufrag:"));
         let name = name.context("the answer has no name")?.trim().to_string();
-        let target = answer.lines().find_map(candidate);
-        let target = target.context("the answer has no address")?;
+        let target = answer.lines().filter_map(candidate).find(|it| !it.tcp);
+        let target = target.context("the answer has no address")?.address;
         // Otherwise a neighbor could aim clients' packets at anyone. Servers
         // on this very machine may announce its public address.
         let expected =
@@ -277,20 +280,23 @@ impl Forwarder {
         ensure!(!routes.by_name.contains_key(&name), "that name is taken");
         routes.by_name.insert(name, Arc::clone(&route));
         drop(routes);
-        let task = tokio::spawn(route.clone().send_back(Arc::clone(&self.socket)));
+        let task = tokio::spawn(route.clone().send_back(Arc::clone(self)));
         let passage = Passage {
             forwarder: Arc::clone(self),
             route,
             task: task.abort_handle(),
         };
 
+        let Entrance { address, tcp } = self.entrance;
         let lines = answer.split_inclusive('\n').map(|line| {
-            if candidate(line).is_none() {
-                return line.to_string();
+            match candidate(line) {
+                None => return line.to_string(),
+                Some(theirs) if theirs.tcp && !tcp => return String::new(),
+                Some(_) => {}
             }
             let mut fields: Vec<String> = line.split(' ').map(Into::into).collect();
-            fields[4] = self.address.ip().to_string();
-            fields[5] = self.address.port().to_string();
+            fields[4] = address.ip().to_string();
+            fields[5] = address.port().to_string();
             fields.join(" ")
         });
         Ok((lines.collect(), passage))
@@ -301,17 +307,32 @@ impl Forwarder {
         let mut buffer = [0; MAX_DATAGRAM];
         loop {
             // Errors are about earlier packets, which are lost anyway.
-            let Ok((length, client)) = self.socket.recv_from(&mut buffer).await else {
+            let Ok((length, address)) = self.socket.recv_from(&mut buffer).await else {
                 continue;
             };
-            let packet = &buffer[..length];
-            if let Some(route) = self.route(client, packet) {
-                let _ = route.socket.try_send(packet);
-            }
+            self.pass_on(
+                &buffer[..length],
+                Peer {
+                    address,
+                    tcp: false,
+                },
+            );
         }
     }
 
-    fn route(&self, client: SocketAddr, packet: &[u8]) -> Option<Arc<Route>> {
+    async fn receive_streams(&self, mut arrivals: Arrivals) {
+        while let Some((address, packet)) = arrivals.recv().await {
+            self.pass_on(&packet, Peer { address, tcp: true });
+        }
+    }
+
+    fn pass_on(&self, packet: &[u8], client: Peer) {
+        if let Some(route) = self.route(client, packet) {
+            let _ = route.socket.try_send(packet);
+        }
+    }
+
+    fn route(&self, client: Peer, packet: &[u8]) -> Option<Arc<Route>> {
         let mut routes = self.routes.lock().unwrap();
         if let Some(name) = stun_recipient(packet)
             && let Some(route) = routes.by_name.get(name).cloned()
@@ -336,7 +357,7 @@ impl Forwarder {
 
 impl Route {
     /// Passes on what the neighbor sends.
-    async fn send_back(self: Arc<Self>, socket: Arc<UdpSocket>) {
+    async fn send_back(self: Arc<Self>, forwarder: Arc<Forwarder>) {
         let mut buffer = [0; MAX_DATAGRAM];
         loop {
             let Ok(length) = self.socket.recv(&mut buffer).await else {
@@ -345,8 +366,13 @@ impl Route {
                 continue;
             };
             let client = *self.client.lock().unwrap();
-            if let Some(client) = client {
-                let _ = socket.try_send_to(&buffer[..length], client);
+            let packet = &buffer[..length];
+            match client {
+                Some(Peer { address, tcp: true }) => forwarder.streams.send(packet, address),
+                Some(Peer { address, .. }) => {
+                    let _ = forwarder.socket.try_send_to(packet, address);
+                }
+                None => {}
             }
         }
     }
@@ -362,12 +388,15 @@ fn unspecified(address: IpAddr) -> SocketAddr {
 }
 
 /// The address in an SDP line, if that is what the line is for.
-fn candidate(line: &str) -> Option<SocketAddr> {
+fn candidate(line: &str) -> Option<Peer> {
     let fields: Vec<&str> = line.strip_prefix("a=candidate:")?.split(' ').collect();
-    let [_, _, _, _, ip, port, ..] = fields[..] else {
+    let [_, _, kind, _, ip, port, ..] = fields[..] else {
         return None;
     };
-    Some(SocketAddr::new(ip.parse().ok()?, port.parse().ok()?))
+    Some(Peer {
+        address: SocketAddr::new(ip.parse().ok()?, port.parse().ok()?),
+        tcp: kind.eq_ignore_ascii_case("tcp"),
+    })
 }
 
 /// The name of the connection that a STUN binding request is for.
@@ -414,7 +443,16 @@ mod tests {
     #[test]
     fn addresses_are_found_in_answers() {
         let line = "a=candidate:1 1 udp 2130706175 10.0.0.7 8080 typ host\r\n";
-        assert_eq!(candidate(line), Some("10.0.0.7:8080".parse().unwrap()));
+        let address = "10.0.0.7:8080".parse().unwrap();
+        assert_eq!(
+            candidate(line),
+            Some(Peer {
+                address,
+                tcp: false
+            })
+        );
+        let line = "a=candidate:1 1 tcp 2105458943 10.0.0.7 8080 typ host tcptype passive\r\n";
+        assert_eq!(candidate(line), Some(Peer { address, tcp: true }));
         assert_eq!(candidate("a=candidate:1 1 udp"), None);
         assert_eq!(candidate("a=ice-lite"), None);
     }

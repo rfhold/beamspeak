@@ -165,6 +165,12 @@ and never the reverse, as a gateway can act as its users.
 
 ## Decisions
 
+- **Barriers in the tower are not what protects a server.** The server refuses
+  those without access, and the clients of those inside send what they say to that
+  server only. Before, the tower's channel got it too, and with it anyone near.
+- **Voice falls back to TCP** on the port of the same number, as ICE allows, for
+  networks and browsers without UDP. Vanadium is one by default. UDP is preferred
+  wherever it works, since TCP delays everything after a lost packet.
 - **The desktop client is drawn by GPUI Kit, the browser client is HTML.** GPUI
   can also draw in browsers, and did for a while, but as a canvas that screen
   readers cannot see into, with a 6 MB download and a WebGL2 requirement. The

@@ -56,7 +56,7 @@ struct Args {
     #[arg(long, value_name = "IP")]
     voice_address: Option<IpAddr>,
 
-    /// UDP port for voice. [default: the number of the server's TCP port]
+    /// Port for voice, over UDP and, if nothing else uses it, TCP. [default: the number of the server's TCP port]
     #[arg(long, value_name = "PORT")]
     voice_port: Option<u16>,
 
@@ -100,7 +100,7 @@ struct Args {
     #[arg(long = "gateway-to", value_name = "URL")]
     neighbors: Vec<String>,
 
-    /// UDP port for voice to other servers.
+    /// Port for voice to other servers, over UDP and TCP.
     /// [default: the one after the last voice worker's]
     #[arg(long, value_name = "PORT")]
     gateway_port: Option<u16>,
@@ -210,11 +210,11 @@ async fn main() -> Result<()> {
     let server = Server::bind(args.addr, config).await?;
     let addr = server.local_addr()?;
     println!("server: ws://{addr}");
-    for addr in server.voice_addrs() {
-        println!("voice: {addr} (UDP)");
+    for entrance in server.voice_entrances() {
+        println!("voice: {entrance}");
     }
-    if let Some(addr) = server.gateway_addr() {
-        println!("voice to other servers: {addr} (UDP)");
+    if let Some(entrance) = server.gateway_entrance() {
+        println!("voice to other servers: {entrance}");
     }
     if !addr.ip().is_loopback() {
         println!("warning: connections are not encrypted; use a TLS proxy on untrusted networks");

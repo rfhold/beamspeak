@@ -10,10 +10,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use str0m::change::SdpOffer;
 use str0m::crypto::{CryptoProvider, from_feature_flags};
+use str0m::net::TcpType;
 use str0m::{Candidate, Rtc};
 use tokio::sync::mpsc;
 
 use crate::crowd::{Crowd, PlayerId, Rules, Turn};
+use crate::port::{Entrance, Port};
 use crate::worker::{self, Work};
 
 /// How often to decide who hears whom. Also how late the start of a sentence
@@ -30,8 +32,8 @@ pub struct Config {
     /// Where clients reach this machine. It may belong to a router that
     /// forwards the ports.
     pub address: IpAddr,
-    /// The first worker's UDP port. The others take those after it. 0 lets
-    /// the system choose.
+    /// The first worker's port, for UDP and also for TCP if nothing else uses
+    /// that. The others take those after it. 0 lets the system choose.
     pub port: u16,
     /// Threads that move voice. Players are divided among them.
     pub workers: usize,
@@ -41,7 +43,7 @@ pub struct Config {
 /// Runs until dropped.
 pub struct Relay {
     shared: Arc<Shared>,
-    addresses: Vec<SocketAddr>,
+    entrances: Vec<Entrance>,
     crypto: Arc<CryptoProvider>,
 }
 
@@ -78,7 +80,7 @@ impl Relay {
     pub fn start(config: Config) -> Result<Self> {
         ensure!(config.workers > 0, "voice needs a worker");
         ensure!(config.rules.range > 0.0, "voices must carry some distance");
-        let mut addresses = Vec::new();
+        let mut entrances = Vec::new();
         let mut workers = Vec::new();
         let mut waiting = Vec::new();
         for index in 0..config.workers {
@@ -89,12 +91,12 @@ impl Relay {
                     .and_then(|index| first.checked_add(index))
                     .context("too few ports for the workers")?,
             };
-            let socket = worker::bind(SocketAddr::new(config.address, port))
+            let port = Port::bind(SocketAddr::new(config.address, port))
                 .with_context(|| format!("cannot use UDP port {port}"))?;
-            addresses.push(SocketAddr::new(config.address, socket.local_addr()?.port()));
+            entrances.push(port.entrance);
             let (sender, work) = mpsc::channel(BACKLOG);
             workers.push(sender);
-            waiting.push((socket, work));
+            waiting.push((port, work));
         }
         let shared = Arc::new(Shared {
             start: Instant::now(),
@@ -103,12 +105,11 @@ impl Relay {
             routes: RwLock::default(),
             crowd: Mutex::new(Crowd::new(config.rules)),
         });
-        for (index, (socket, work)) in waiting.into_iter().enumerate() {
-            let address = addresses[index];
+        for (index, (port, work)) in waiting.into_iter().enumerate() {
             let shared = Arc::clone(&shared);
             thread::Builder::new()
                 .name(format!("voice-{index}"))
-                .spawn(move || worker::run(index, socket, address, work, &shared))?;
+                .spawn(move || worker::run(index, port, work, &shared))?;
         }
         let director = Arc::downgrade(&shared);
         thread::Builder::new()
@@ -123,14 +124,14 @@ impl Relay {
             })?;
         Ok(Self {
             shared,
-            addresses,
+            entrances,
             crypto: Arc::new(from_feature_flags()),
         })
     }
 
-    /// Where clients send their voice, over UDP.
-    pub fn addresses(&self) -> &[SocketAddr] {
-        &self.addresses
+    /// Where clients send their voice.
+    pub fn entrances(&self) -> &[Entrance] {
+        &self.entrances
     }
 
     /// Connects a player, replacing their previous connection. Takes their
@@ -148,7 +149,12 @@ impl Relay {
             .clear_codecs()
             .enable_opus(true, false)
             .build(Instant::now());
-        rtc.add_local_candidate(Candidate::host(self.addresses[worker], "udp")?);
+        let Entrance { address, tcp } = self.entrances[worker];
+        rtc.add_local_candidate(Candidate::host(address, "udp")?);
+        if tcp {
+            let candidate = Candidate::builder().tcp().host(address);
+            rtc.add_local_candidate(candidate.tcptype(TcpType::Passive).build()?);
+        }
         let answer = rtc.sdp_api().accept_offer(offer)?;
         let seat = Arc::new(Seat {
             talked: AtomicU64::new(0),

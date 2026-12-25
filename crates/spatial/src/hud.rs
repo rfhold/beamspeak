@@ -12,7 +12,7 @@ use crate::arrange::Arranging;
 use crate::look::{AMBER, Fonts, GREEN, MUTED, PANEL, RAISED, RED, TEXT, name_color};
 use crate::start;
 use crate::touch::TouchScreen;
-use crate::world::{Client, Person, Player, Tower, Typing, in_earshot};
+use crate::world::{Access, Client, Person, Player, Tower, Typing, in_earshot};
 
 /// How many floors the panel shows, below and above the user.
 const FLOORS_LISTED: usize = 5;
@@ -345,6 +345,7 @@ fn press_keys(mut events: MessageReader<KeyboardInput>, mut controls: Controls) 
 fn show_place(
     client: NonSend<Client>,
     tower: Res<Tower>,
+    access: Res<Access>,
     player: Single<&Transform, With<Player>>,
     mut place: Single<&mut Text, (With<PlaceText>, Without<StatusText>)>,
     mut status: Single<(&mut Text, &mut TextColor), With<StatusText>>,
@@ -360,6 +361,8 @@ fn show_place(
     } else if !tower.is_known() {
         let text = "There is no tower on this server. Whoever runs it can add one with --tower.";
         (text.into(), AMBER)
+    } else if let Some(problem) = turned_away(&tower, &access, &player) {
+        (problem, RED)
     } else if state.in_voice {
         (state.voice_summary(), MUTED)
     } else {
@@ -367,6 +370,21 @@ fn show_place(
     };
     status.0.set_if_neq(Text(text));
     status.1.set_if_neq(TextColor(color));
+}
+
+/// Why the user cannot go where they seem to be going.
+fn turned_away(tower: &Tower, access: &Access, player: &Transform) -> Option<String> {
+    /// From the edge of the lift, in meters.
+    const NEAR: f32 = 1.5;
+    let x = player.translation.x;
+    let side = if x < 0.0 { Side::Left } else { Side::Right };
+    let floor = tower::nearest_floor(player.translation.y);
+    let slot = Slot { floor, side };
+    if (x.abs() - tower::LIFT_EDGE).abs() > NEAR {
+        return None;
+    }
+    let problem = access.problem(tower, slot)?;
+    Some(format!("{}: {problem}", tower.layout.site(slot)?.name))
 }
 
 fn name_place(tower: &Tower, player: &Transform) -> String {

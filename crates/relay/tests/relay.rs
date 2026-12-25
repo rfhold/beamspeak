@@ -138,6 +138,17 @@ fn a_port_can_change_hands() {
     assert_eq!(world.heard_by(5), [1, 2]);
 }
 
+#[test]
+fn voice_flows_without_udp() {
+    let mut world = World::new(&[0.0, 1.0]);
+    let client = Client::join_over_tcp(&world.relay, 3, SLOTS, world.start);
+    world.clients.push(client);
+    world.place(3, 2.0);
+    world.play(50);
+    assert_eq!(world.heard_by(3), [1, 2]);
+    assert_eq!(world.heard_by(1), [2, 3]);
+}
+
 /// Networks deliver packets in bunches.
 #[test]
 fn bursts_arrive_complete() {

@@ -107,6 +107,10 @@ what passkeys belong to: changing it makes all of them useless.
 | T | Arrange, for owners: drag servers and rooms around |
 | Mouse wheel | Zoom |
 
+A server that does not let you in, such as one that needs an invite, is behind a
+red barrier. In a place that belongs to another server, only people on that
+server hear you. Everyone in the tower can still see that you are there.
+
 On phones, a thumbstick walks, pushing far beyond it runs, and two fingers zoom.
 
 The text clients have a "3D" button that leads there. In the desktop client it
@@ -164,12 +168,16 @@ cargo run -p beamspeak-desktop -- ws://SERVER:8080
   browser users need a TLS proxy in front of both ports.
 - Open the server's TCP port, and the UDP port with the same number for voice.
   Voice goes straight to that UDP port, never through a proxy.
-- A server with a tower or `--gateway-to` needs one more UDP port, by default the
-  next one: 8081 beside 8080. The browser client uses TCP, so both fit.
+- Voice also accepts TCP on that port, for browsers and networks without UDP, such
+  as Vanadium with its default settings. That needs a server that listens
+  elsewhere, as behind a TLS proxy on the same machine. The server prints whether
+  it works.
+- A server with a tower or `--gateway-to` needs one more port, by default the
+  next one: 8081 beside 8080.
 - The server prints the address where it expects voice. If that is not one that
   others can reach, as behind a router, pass `--voice-address IP`.
 - `--voice-workers 4` uses more threads for hundreds of people in voice, and as
-  many UDP ports, counting up.
+  many ports, counting up.
 - `--direct-voice` turns the relay off for small private servers: people in voice
   then connect to each other, see each other's IP addresses, and must each allow
   that when connecting. This may need `--ice-server turn:HOST:3478,USER,PASSWORD`,

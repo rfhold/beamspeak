@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f32::consts::TAU;
 use std::time::Duration;
 
-use beamspeak_core::{Destination, Guest, Member, name_hue};
+use beamspeak_core::{Destination, Guest, Member, Status, name_hue};
 use beamspeak_tower as tower;
-use beamspeak_tower::{Area, HEARING, Layout, Lift};
+use beamspeak_tower::{Area, HEARING, Layout, Lift, Slot};
 use beamspeak_voice::proximity::Pose;
 use bevy::prelude::*;
 
@@ -35,6 +35,27 @@ pub struct Tower {
     age: Duration,
     /// Where the lift is now.
     pub height: f32,
+}
+
+/// How it goes with the servers nearby, by URL.
+#[derive(Resource, Default, PartialEq)]
+pub struct Access(BTreeMap<String, Status>);
+
+impl Access {
+    /// `None` for servers that are too far away to ask.
+    pub fn status(&self, tower: &Tower, slot: Slot) -> Option<&Status> {
+        self.0.get(&tower.layout.site(slot)?.url)
+    }
+
+    /// Why a server does not let the user in, if that is certain.
+    pub fn problem(&self, tower: &Tower, slot: Slot) -> Option<String> {
+        match self.status(tower, slot)? {
+            Status::Online | Status::Connecting => None,
+            Status::Offline(reason) => Some(reason.clone()),
+            Status::Refused(reason) => Some(reason.clone()),
+            Status::SignIn(_) => Some("you have to sign in first".into()),
+        }
+    }
 }
 
 /// What the user is typing, if they are.
@@ -72,13 +93,22 @@ struct Visits(BTreeMap<Destination, f32>);
 
 pub fn plugin(app: &mut App) {
     app.init_resource::<Tower>()
+        .init_resource::<Access>()
         .init_resource::<Typing>()
         .init_resource::<Known>()
         .init_resource::<Visits>()
         .add_systems(Startup, spawn_player)
         .add_systems(
             Update,
-            (follow_tower, walk, visit, update_people, move_people).chain(),
+            (
+                follow_tower,
+                follow_access,
+                walk,
+                visit,
+                update_people,
+                move_people,
+            )
+                .chain(),
         );
 }
 
@@ -164,6 +194,29 @@ fn follow_tower(
     }
 }
 
+/// Those whom a server turns away while they are there end up on the lift.
+fn follow_access(
+    mut client: NonSendMut<Client>,
+    tower: Res<Tower>,
+    mut access: ResMut<Access>,
+    mut player: Single<&mut Transform, With<Player>>,
+) {
+    let latest = client.0.access.borrow_and_update().clone();
+    access.set_if_neq(Access(latest));
+    let here = place(&player).and_then(|slot| access.status(&tower, slot));
+    if let Some(Status::Refused(_) | Status::SignIn(_)) = here {
+        player.translation = Vec3::new(0.0, tower.height, 0.0);
+    }
+}
+
+/// Which server's place someone is in.
+fn place(at: &Transform) -> Option<Slot> {
+    let side = Area::of(at.translation.to_array()).side()?;
+    let floor = tower::nearest_floor(at.translation.y);
+    Some(Slot { floor, side })
+}
+
+#[allow(clippy::too_many_arguments, reason = "all of them matter to walking")]
 fn walk(
     client: NonSend<Client>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -171,6 +224,7 @@ fn walk(
     typing: Res<Typing>,
     stick: Res<Stick>,
     tower: Res<Tower>,
+    access: Res<Access>,
     mut player: Single<&mut Transform, With<Player>>,
 ) {
     if !tower.is_known() {
@@ -186,7 +240,8 @@ fn walk(
     let speed = if running { RUN_SPEED } else { WALK_SPEED };
     let step = direction * speed * time.delta_secs().min(LONGEST_STEP);
     let from = player.translation.to_array();
-    let to = tower::walk(&tower.layout, tower.height, from, step.to_array());
+    let lets_in = |slot| access.status(&tower, slot) == Some(&Status::Online);
+    let to = tower::walk(&tower.layout, lets_in, tower.height, from, step.to_array());
     let moved = Vec3::from_array(to);
     if player.translation != moved {
         player.translation = moved;
@@ -194,7 +249,12 @@ fn walk(
     if player.is_changed() || tower.is_changed() {
         // Left and right are as on the screen, whichever way people face.
         let pose = Pose::at(to);
-        client.0.update(move |client| client.set_pose(pose));
+        let site = place(&player).and_then(|slot| tower.layout.site(slot));
+        let url = site.map(|site| site.url.clone());
+        client.0.update(move |client| {
+            client.set_pose(pose);
+            client.enter(url.as_deref());
+        });
     }
 }
 

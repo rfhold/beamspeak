@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use beamspeak_protocol::IceServer;
-use beamspeak_relay::Relay;
+use beamspeak_relay::{Entrance, Relay};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
@@ -174,14 +174,14 @@ impl Server {
         self.listener.local_addr()
     }
 
-    /// Where voice goes, over UDP. Empty without a relay.
-    pub fn voice_addrs(&self) -> &[SocketAddr] {
-        self.shared.relay.as_ref().map_or(&[], Relay::addresses)
+    /// Where voice goes. Empty without a relay.
+    pub fn voice_entrances(&self) -> &[Entrance] {
+        self.shared.relay.as_ref().map_or(&[], Relay::entrances)
     }
 
-    /// Where voice for other servers goes, over UDP, if this is a gateway.
-    pub fn gateway_addr(&self) -> Option<SocketAddr> {
-        self.shared.gateway.as_ref().map(Gateway::address)
+    /// Where voice for other servers goes, if this is a gateway.
+    pub fn gateway_entrance(&self) -> Option<Entrance> {
+        self.shared.gateway.as_ref().map(Gateway::entrance)
     }
 
     /// Serves until dropped, which disconnects everyone.

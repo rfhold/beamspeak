@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -58,6 +58,8 @@ pub struct Engine {
     pub chat: mpsc::UnboundedReceiver<Chat>,
     /// People on the servers being visited.
     pub guests: watch::Receiver<Vec<Guest>>,
+    /// See [`Client::access`].
+    pub access: watch::Receiver<BTreeMap<String, Status>>,
     /// What the channel shares, whenever it changes.
     pub objects: mpsc::UnboundedReceiver<Object>,
     inputs: Inputs,
@@ -84,6 +86,7 @@ impl Engine {
         let (state_sender, state) = watch::channel(client.state().clone());
         let (chat_sender, chat) = mpsc::unbounded_channel();
         let (guests_sender, guests) = watch::channel(Vec::new());
+        let (access_sender, access) = watch::channel(BTreeMap::new());
         let (objects_sender, objects) = mpsc::unbounded_channel();
         let (inputs, inbox) = mpsc::unbounded_channel();
         let (wanted, wanted_receiver) = std::sync::mpsc::channel();
@@ -118,6 +121,7 @@ impl Engine {
             state: state_sender,
             chat: chat_sender,
             guests: guests_sender,
+            access: access_sender,
             objects: objects_sender,
             inputs: inputs.clone(),
             // Replaced as soon as the driver dials.
@@ -153,6 +157,7 @@ impl Engine {
             state,
             chat,
             guests,
+            access,
             objects,
             inputs,
             thread: Some(thread),
@@ -215,6 +220,7 @@ struct Driver {
     state: watch::Sender<State>,
     chat: mpsc::UnboundedSender<Chat>,
     guests: watch::Sender<Vec<Guest>>,
+    access: watch::Sender<BTreeMap<String, Status>>,
     objects: mpsc::UnboundedSender<Object>,
     inputs: Inputs,
     socket: mpsc::UnboundedSender<Vec<u8>>,
@@ -358,6 +364,12 @@ impl Driver {
         let gains = self.client.gains();
         self.mixer.lock().unwrap().set_gains(gains);
 
+        let access = self.client.access();
+        self.access.send_if_modified(|published| {
+            let changed = *published != access;
+            *published = access;
+            changed
+        });
         let guests = self.client.guests();
         self.guests.send_if_modified(|published| {
             let changed = *published != guests;

@@ -27,9 +27,9 @@ const probe = (...args) => run("target/debug/examples/probe", ["--seconds", "300
 const hears = (target, what, hz = FAKE_MIC_HZ) => {
   const from = target.log.length;
   return until(what, () =>
-    [...target.log.slice(from).matchAll(/heard hz=([\d.]+) left=([\d.]+)/g)]
+    [...target.log.slice(from).matchAll(/heard hz=([\d.]+) left=([\d.]+) right=([\d.]+)/g)]
       .slice(1)
-      .some(([, heard, level]) => Math.abs(heard - hz) < 15 && level > 0.005), 40);
+      .some(([, heard, ...ears]) => Math.abs(heard - hz) < 15 && Math.max(...ears) > 0.005), 40);
 };
 
 const work = mkdtempSync(join(tmpdir(), "beamspeak-"));
@@ -143,6 +143,62 @@ try {
     page.eval(`document.getElementById("status")?.textContent === "Connected"`).catch(() => false));
   assert.equal(await page.eval("location.search"), "");
   step("the text client takes over from the 3D client");
+  await firefox.close();
+
+  // Another tower, with a server that lets the user in and one that does not.
+  const [LOFT, CLUB, VAULT, LOFT_WEB] = [18816, 18826, 18836, 18819];
+  const site = (name, port) => ({ name, url: url(port), rooms: ["general"] });
+  const plan = join(work, "loft.json");
+  writeFileSync(plan, JSON.stringify({
+    floors: [{ left: site("Club", CLUB), right: site("Vault", VAULT) }, { left: site("Loft", LOFT) }],
+  }));
+  const strangers = join(work, "allowlist");
+  writeFileSync(strangers, `${"ab".repeat(32)}\n`);
+  run("target/debug/beamspeak-server", [`127.0.0.1:${CLUB}`]);
+  run("target/debug/beamspeak-server", [`127.0.0.1:${VAULT}`, "--allowlist", strangers]);
+  const loft = run("target/debug/beamspeak-server", [
+    `127.0.0.1:${LOFT}`, "--tower", plan, "--web-dir", "target/web", "--web-addr", `127.0.0.1:${LOFT_WEB}`,
+  ]);
+  await until("servers", () => loft.log.includes("web client"));
+  const member = probe(url(CLUB), "--hz", "0");
+  // Stands in the club, but is only in the tower.
+  const spy = probe(url(LOFT), "--channel", "tower", "--hz", "0", "--at", "-7,2");
+  firefox = await launch(18797, {
+    "media.navigator.streams.fake": true,
+    "media.navigator.audio.fake_frequency": FAKE_MIC_HZ,
+    "media.navigator.permission.disabled": true,
+    "media.autoplay.default": 0,
+    "webgl.force-enabled": true,
+  });
+  page = await firefox.page(`http://127.0.0.1:${LOFT_WEB}/tower.html?server=${encodeURIComponent(url(LOFT))}`);
+  await until("arrival", () => /^joined/m.test(spy.log) && /^joined/m.test(member.log), 60);
+  await page.click("#tower");
+  await page.keys("v");
+  await hears(spy, "microphone on the lift");
+  await page.hold("a");
+  await sleep(1800);
+  await page.release("a");
+  await hears(member, "microphone in the club");
+  await sleep(1000);
+  const quiet = spy.log.length;
+  await page.keys("Enter");
+  await sleep(300);
+  await page.keys("members only", "Enter");
+  await until("remark", () => /^remark .*: members only$/m.test(member.log));
+  await sleep(3000);
+  const overheard = spy.log.slice(quiet);
+  assert.doesNotMatch(overheard, /members only/);
+  const levels = [...overheard.matchAll(/heard hz=[\d.]+ left=([\d.]+) right=([\d.]+)/g)]
+    .slice(1).map(([, ...ears]) => Math.max(...ears));
+  assert.ok(levels.length > 1 && levels.every((level) => level < 0.001), `${levels}`);
+  step("what is said on another server does not reach those who are only in the tower");
+  await page.hold("d");
+  await sleep(8000);
+  await page.release("d");
+  writeFileSync("target/tower-barrier.png", Buffer.from(await page.screenshot(), "base64"));
+  // Beyond the barrier, only the vault would hear the user.
+  await hears(spy, "microphone in front of the barrier");
+  step("a server that does not let the user in is behind a barrier");
   await firefox.close();
 
   // A phone: no mouse, a small screen, and the page's own text field.

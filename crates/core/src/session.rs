@@ -282,13 +282,42 @@ impl Session {
     /// See [`crate::Client::utter`].
     pub(crate) fn utter(&mut self, id: u64, text: &str, spoken: bool) {
         if self.state.is_online() && !text.is_empty() {
-            self.state.remark = Some(self.remark(id, text, spoken, false));
+            self.note(id, text, spoken);
             self.send(Body::UtterancePublish(pb::UtterancePublish {
                 scope: self.state.channel.clone(),
                 utterance_id: id,
                 text: text.into(),
                 spoken,
             }));
+        }
+    }
+
+    /// Shows the user what they said, without telling anyone.
+    pub(crate) fn note(&mut self, id: u64, text: &str, spoken: bool) {
+        self.state.remark = Some(self.remark(id, text, spoken, false));
+    }
+
+    /// Takes over what members of both sessions say only in the other.
+    pub(crate) fn take_over(&mut self, other: &Self) {
+        for theirs in other.state.members.values() {
+            let mut members = self.state.members.values_mut();
+            let Some(member) = members.find(|it| it.user == theirs.user) else {
+                continue;
+            };
+            if member.volume == Some(0.0) {
+                member.speaking |= theirs.speaking;
+            }
+            let known = member.remark.as_ref().map(|remark| remark.id);
+            if let Some(remark) = &theirs.remark
+                && known.is_none_or(|known| known < remark.id)
+            {
+                let left = remark.until.saturating_sub(other.ticks);
+                let until = self.ticks + left;
+                member.remark = Some(Remark {
+                    until,
+                    ..remark.clone()
+                });
+            }
         }
     }
 

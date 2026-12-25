@@ -144,7 +144,9 @@ impl State {
         if self.in_voice {
             return match self.relay.map(|link| link.phase) {
                 Some(LinkPhase::Connecting) => "connecting voice".into(),
-                Some(LinkPhase::Failed) => "no voice connection, trying again".into(),
+                Some(LinkPhase::Failed) => {
+                    "voice is blocked by this network or browser, trying again".into()
+                }
                 Some(LinkPhase::Connected) | None => match &self.caption_problem {
                     Some(problem) => format!("no captions: {problem}"),
                     None => self.audio.clone(),

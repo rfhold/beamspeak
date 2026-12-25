@@ -9,9 +9,10 @@
 //! [`PlayerId`]. Browsers offer it as `RTCRtpReceiver.getContributingSources()`.
 
 mod crowd;
+mod port;
 mod relay;
 mod worker;
 
 pub use crowd::{Crowd, Place, PlayerId, Rules};
+pub use port::{Arrivals, Entrance, Peer, Port, Streams};
 pub use relay::{Config, Relay};
-pub use worker::bind;

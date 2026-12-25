@@ -1,14 +1,14 @@
 //! A player's voice connection without sound. Packets carry who sent them
 //! and when, so that the other end can check.
 
-use std::io::ErrorKind;
-use std::net::{SocketAddr, UdpSocket};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
 use beamspeak_relay::{PlayerId, Relay};
 use str0m::change::SdpAnswer;
 use str0m::media::{Direction, MediaKind, Mid, Pt};
-use str0m::net::{Protocol, Receive};
+use str0m::net::{Protocol, Receive, TcpType};
 use str0m::rtp::{ExtensionValues, RtpWrite, Ssrc};
 use str0m::{Candidate, Event, Input, Output, Rtc};
 
@@ -19,6 +19,8 @@ pub struct Client {
     pub id: PlayerId,
     rtc: Rtc,
     socket: UdpSocket,
+    /// Used instead of the socket, with what has arrived of the next packets.
+    stream: Option<(TcpStream, Vec<u8>)>,
     pub address: SocketAddr,
     microphone: Mid,
     due: Instant,
@@ -44,13 +46,25 @@ impl Client {
     pub fn join(relay: &Relay, id: PlayerId, at: SocketAddr, slots: usize, start: Instant) -> Self {
         let socket = UdpSocket::bind(at).unwrap();
         socket.set_nonblocking(true).unwrap();
+        let candidate = Candidate::host(socket.local_addr().unwrap(), "udp").unwrap();
+        Self::negotiate(relay, id, socket, candidate, slots, start)
+    }
+
+    fn negotiate(
+        relay: &Relay,
+        id: PlayerId,
+        socket: UdpSocket,
+        candidate: Candidate,
+        slots: usize,
+        start: Instant,
+    ) -> Self {
         let address = socket.local_addr().unwrap();
         let mut rtc = Rtc::builder()
             .set_rtp_mode(true)
             .clear_codecs()
             .enable_opus(true, false)
             .build(Instant::now());
-        rtc.add_local_candidate(Candidate::host(address, "udp").unwrap());
+        rtc.add_local_candidate(candidate);
         let mut sdp = rtc.sdp_api();
         let microphone = sdp.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
         for _ in 0..slots {
@@ -64,12 +78,32 @@ impl Client {
             id,
             rtc,
             socket,
+            stream: None,
             address,
             microphone,
             due: Instant::now(),
             sent: 0,
             start,
         }
+    }
+
+    /// Like `join` for a client that cannot use UDP.
+    #[allow(dead_code, reason = "not every user tries this")]
+    pub fn join_over_tcp(relay: &Relay, id: PlayerId, slots: usize, start: Instant) -> Self {
+        let entrance = relay.entrances()[id as usize % relay.entrances().len()];
+        assert!(entrance.tcp);
+        let stream = TcpStream::connect(entrance.address).unwrap();
+        let address = stream.local_addr().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let candidate = Candidate::builder().tcp().host(address);
+        let candidate = candidate.tcptype(TcpType::Active).build().unwrap();
+        // The other socket stays unused.
+        let idle = UdpSocket::bind("127.0.0.1:0").unwrap();
+        idle.set_nonblocking(true).unwrap();
+        let mut client = Self::negotiate(relay, id, idle, candidate, slots, start);
+        client.address = address;
+        client.stream = Some((stream, Vec::new()));
+        client
     }
 
     pub fn is_connected(&self) -> bool {
@@ -110,6 +144,17 @@ impl Client {
     /// Takes in what has arrived and sends what is waiting.
     pub fn run(&mut self, mut hear: impl FnMut(Heard)) {
         self.drain(&mut hear);
+        for (packet, source) in self.arrived() {
+            let receive = Receive {
+                proto: Protocol::Tcp,
+                source,
+                destination: self.address,
+                contents: packet[..].try_into().unwrap(),
+            };
+            let input = Input::Receive(Instant::now(), receive);
+            self.rtc.handle_input(input).unwrap();
+            self.drain(&mut hear);
+        }
         let mut buffer = [0; 2000];
         loop {
             let (length, source) = match self.socket.recv_from(&mut buffer) {
@@ -134,12 +179,36 @@ impl Client {
         }
     }
 
+    /// Whole packets from the stream.
+    fn arrived(&mut self) -> Vec<(Vec<u8>, SocketAddr)> {
+        let Some((stream, waiting)) = &mut self.stream else {
+            return Vec::new();
+        };
+        let source = stream.peer_addr().unwrap();
+        // Ends with an error, as there is no more for now.
+        let _ = stream.read_to_end(waiting);
+        let mut packets = Vec::new();
+        while let Some((length, rest)) = waiting.split_first_chunk::<2>()
+            && let Some(packet) = rest.get(..u16::from_be_bytes(*length).into())
+        {
+            packets.push((packet.to_vec(), source));
+            waiting.drain(..2 + packets.last().unwrap().0.len());
+        }
+        packets
+    }
+
     fn drain(&mut self, hear: &mut impl FnMut(Heard)) {
         while self.rtc.is_alive() {
             match self.rtc.poll_output().unwrap() {
                 Output::Timeout(due) => {
                     self.due = due;
                     return;
+                }
+                Output::Transmit(packet) if packet.proto == Protocol::Tcp => {
+                    let (stream, _) = self.stream.as_mut().unwrap();
+                    let length = packet.contents.len() as u16;
+                    let framed = [&length.to_be_bytes(), &packet.contents[..]].concat();
+                    stream.write_all(&framed).unwrap();
                 }
                 Output::Transmit(packet) => {
                     let _ = self.socket.send_to(&packet.contents, packet.destination);

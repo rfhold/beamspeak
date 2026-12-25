@@ -23,7 +23,7 @@ interface Site { name: string; url: string; rooms: string[] }
 
 interface Server {
   name: string;
-  /** TCP behind Caddy, and UDP for voice. The next one is for voice to other servers. */
+  /** Behind Caddy, and for voice on the public address. The next one is for voice to other servers. */
   port: number;
   /** The tower it starts with. Its owner rearranges it from the 3D client. */
   tower: { left?: Site; right?: Site }[];
@@ -83,7 +83,8 @@ const firewall = new hcloud.Firewall("beamspeak", {
     inbound("tcp", "443", everyone, "Browser client and connections"),
     // Caddy tells browsers to use HTTP/3, and they stall if that is blocked.
     inbound("udp", "443", everyone, "HTTP/3"),
-    ...servers.map(it => inbound("udp", `${it.port}-${it.port + 1}`, everyone, `Voice for ${it.name}`)),
+    ...servers.flatMap(it => ["udp", "tcp"].map(protocol =>
+      inbound(protocol, `${it.port}-${it.port + 1}`, everyone, `Voice for ${it.name}`))),
     inbound("icmp", undefined, everyone, "ICMP"),
   ],
 }, { additionalSecretOutputs: ["rules"] });
