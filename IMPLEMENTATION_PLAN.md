@@ -81,8 +81,15 @@ is a SQLite file, or a bucket in NATS JetStream for several machines.
 - **Kept messages name their author** as they were called then, since they may be
   gone.
 - **The files of earlier versions are only read**, once, into a new store.
-- **A lease says who is active.** Its holder stops a few seconds before anyone
-  else can get it. Nothing uses it yet.
+- **A lease says who is active**, if the store is shared. Its holder stops a few
+  seconds before anyone else can get it, and passes it on when asked to stop.
+  Even if two were active, revisions and numbers keep them from overwriting each
+  other.
+- **A standby does not listen**, so a proxy finds the active one by trying. It
+  reads the store only once it is its turn, since members and layouts then stay in
+  memory.
+- **Clients notice silence**, after 15 seconds, and try each address of the name
+  for 2. Scripts in browsers cannot see pings, so servers send a `Heartbeat`.
 
 ## Voice relay
 
@@ -250,6 +257,7 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 | The store, alike on SQLite and three NATS servers | `scripts/test-nats.sh` |
 | No confirmed write is lost when the leading NATS server is killed | `scripts/test-failover.sh` |
 | Kept messages: pages, limits, catching up, who may change what | `crates/server/src/history.rs`, `crates/server/tests/server.rs`, `crates/core/src/session.rs`, `tests/browser/accounts.mjs`, `crates/desktop/tests/window.rs` |
+| Taking over from a killed server and NATS server, and from one that stops: reconnecting, voice, every message that was seen is kept once and in order | `scripts/test-standby.sh` |
 | An invite link and an alias in Firefox | `scripts/test-browser.sh` |
 | Accounts in Firefox with a pretend security key: web and native sign-in, several devices, signing out, recovery, removal, blocking | `tests/browser/accounts.mjs` |
 | Loss, reordering, jitter (simulated), mixing | `crates/voice` |
@@ -279,8 +287,10 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
   players running on it too: 2,000 players, 8 voices each, 800,000 packets/s on
   8 workers. Real networks, packet loss and long runs are untested.
 - Passkeys were tested only with a pretend security key in Firefox.
-- NATS was tested with three processes on one computer, so neither power loss
-  nor real networks.
+- NATS and standbys were tested with processes on one computer, so neither power
+  loss nor real networks. Which address a browser tries, and for how long, is up
+  to the browser.
+- A message sent just as the server dies can be lost without a notice.
 - The account service does not limit how often someone may ask.
 - No measurements of latency or capacity of the mesh.
 - No security review.

@@ -373,6 +373,14 @@ try {
   await pageHears(page, 440);
   step("voice and an unsent message survive a server restart");
 
+  // Its connections stay open, as they do when a machine loses power.
+  server.child.kill("SIGSTOP");
+  await until("silence to be noticed", async () => (await page.text("status")) === "Reconnecting", 25);
+  server.child.kill("SIGCONT");
+  await online(page, 30);
+  await pageHears(page, 440);
+  step("a server that falls silent is given up on");
+
   await page.keys("F2");
   await probeHears(first, silence, "silence after leaving voice");
   assert.equal(await page.count("#playback audio"), 0);

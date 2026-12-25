@@ -43,8 +43,14 @@ message Envelope {
     KeepEvent keep_event = 43;
     HistoryRequest history_request = 44;
     History history = 45;
+    Heartbeat heartbeat = 46;
   }
 }
+
+// Sent by the server every few seconds, with no answer expected. Browsers do
+// not tell scripts about WebSocket pings, so this is how they notice that a
+// server has gone without a goodbye.
+message Heartbeat {}
 
 message ClientHello {
   repeated uint32 supported_versions = 1;

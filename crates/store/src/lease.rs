@@ -1,9 +1,11 @@
 //! Makes sure that only one of several processes does the work.
 
-use std::time::Duration;
+use std::future::pending;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
-use tokio::time::{Instant, sleep, timeout_at};
+use anyhow::{Result, bail};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use crate::{ABSENT, Store};
 
@@ -85,6 +87,61 @@ impl Lease {
 
     /// Lets the next one start without waiting.
     pub async fn release(self) {
-        let _ = self.store.delete(&self.key, self.revision).await;
+        // The last renewal may have worked without this side hearing of it.
+        if let Ok(Some(current)) = self.store.get(&self.key).await
+            && current.value == self.holder.as_bytes()
+        {
+            let _ = self.store.delete(&self.key, current.revision).await;
+        }
+    }
+}
+
+/// This process's turn to work with a store. Others that share it stand by.
+pub struct Turn(Option<Lease>);
+
+impl Turn {
+    /// Waits for it. There is nothing to wait for if the store is not shared.
+    pub async fn wait(store: Option<&Store>) -> Self {
+        let Some(store) = store.filter(|store| store.is_shared()) else {
+            return Self(None);
+        };
+        let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
+        let since = SystemTime::now().duration_since(UNIX_EPOCH);
+        let since = since.unwrap_or_default().as_nanos();
+        let holder = format!("{} {} {since}", host.trim(), std::process::id());
+        let mut lease = std::pin::pin!(Lease::acquire(store.clone(), "lease", &holder));
+        let lease = match timeout(Duration::from_secs(1), &mut lease).await {
+            Ok(lease) => lease,
+            Err(_) => {
+                println!("standing by, as another process is active");
+                lease.await
+            }
+        };
+        println!("active");
+        Self(Some(lease))
+    }
+
+    /// Returns once the work must end: without an error if someone asked this
+    /// process to stop.
+    pub async fn over(&mut self) -> Result<()> {
+        let mut terminate = signal(SignalKind::terminate())?;
+        let lost = async {
+            match &mut self.0 {
+                Some(lease) => lease.keep().await,
+                None => pending().await,
+            }
+        };
+        tokio::select! {
+            () = lost => bail!("lost the store to another process"),
+            _ = terminate.recv() => Ok(()),
+            result = tokio::signal::ctrl_c() => Ok(result?),
+        }
+    }
+
+    /// Lets the next one start. Call this after the work has ended.
+    pub async fn end(self) {
+        if let Some(lease) = self.0 {
+            lease.release().await;
+        }
     }
 }

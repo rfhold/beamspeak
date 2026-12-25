@@ -12,6 +12,7 @@ speech-model = ["dep:transcribe-cpp"]
 anyhow.workspace = true
 async-trait = "0.1"
 beamspeak-core.workspace = true
+beamspeak-protocol.workspace = true
 beamspeak-voice = { workspace = true, features = ["opus"] }
 clap.workspace = true
 cpal = "0.18"

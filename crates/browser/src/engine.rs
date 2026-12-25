@@ -20,6 +20,10 @@ use crate::microphone::{self, Microphone};
 use crate::sign_in::{self, SignIn};
 use crate::socket::{Socket, SocketEvent};
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Servers send something more often than this.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
 pub struct Config {
     /// The server, or an invite link to it.
     pub url: String,
@@ -87,6 +91,8 @@ impl Engine {
             microphones: microphones_sender,
             socket: None,
             connection: 0,
+            heard: 0.0,
+            opened: false,
             links: BTreeMap::new(),
             context: None,
             device: String::new(),
@@ -96,7 +102,10 @@ impl Engine {
         })));
         driver.dial()?;
         let tick = driver.clone();
-        let tick = Interval::new(TICK.as_millis() as u32, move || tick.update(Driver::tick));
+        let tick = Interval::new(TICK.as_millis() as u32, move || {
+            tick.update(Driver::tick);
+            tick.check_connection();
+        });
         Ok(Self {
             state,
             voice,
@@ -165,6 +174,9 @@ struct Driver {
     socket: Option<Socket>,
     /// Counts connections, so that news from an earlier one can be ignored.
     connection: u64,
+    /// When it last showed that it works, in milliseconds.
+    heard: f64,
+    opened: bool,
     links: BTreeMap<u64, Link>,
     /// Analyses voices to tell who is talking. Present while in voice.
     context: Option<AudioContext>,
@@ -224,15 +236,38 @@ impl Handle {
         let handle = self.clone();
         let report = move |event| handle.socket_event(connection, event);
         driver.socket = Some(Socket::open(&driver.url, report)?);
+        driver.heard = js_sys::Date::now();
+        driver.opened = false;
         Ok(())
+    }
+
+    /// Browsers can take minutes to notice that a server is gone.
+    fn check_connection(&self) {
+        let driver = self.0.borrow();
+        let limit = if driver.opened {
+            IDLE_TIMEOUT
+        } else {
+            CONNECT_TIMEOUT
+        };
+        let quiet = js_sys::Date::now() - driver.heard;
+        let connection = driver.connection;
+        let is_dead = driver.socket.is_some() && quiet > limit.as_millis() as f64;
+        drop(driver);
+        if is_dead {
+            self.socket_event(connection, SocketEvent::Closed);
+        }
     }
 
     fn socket_event(&self, connection: u64, event: SocketEvent) {
         if self.0.borrow().connection != connection {
             return;
         }
+        self.0.borrow_mut().heard = js_sys::Date::now();
         match event {
-            SocketEvent::Opened => self.update(|driver| driver.client.opened()),
+            SocketEvent::Opened => self.update(|driver| {
+                driver.opened = true;
+                driver.client.opened();
+            }),
             SocketEvent::Received(message) => {
                 self.update(|driver| driver.client.received(&message));
             }

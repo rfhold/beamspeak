@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use beamspeak_protocol::IceServer;
 use beamspeak_relay::Rules;
 use beamspeak_server::{Config, Members, Object, OnChange, Server, Trust, gateway};
-use beamspeak_store::Store;
+use beamspeak_store::{Store, Turn};
 use beamspeak_tower::{CHANNEL, HEARING, LAYOUT, LIFT, Layout, Lift};
 use clap::{Parser, value_parser};
 use ed25519_dalek::VerifyingKey;
@@ -155,6 +155,21 @@ fn parse_ice_server(text: &str) -> Result<IceServer, &'static str> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    let store = match &args.store {
+        Some(place) => Some(Store::open(place).await?),
+        None => None,
+    };
+    let mut turn = Turn::wait(store.as_ref()).await;
+    let result = tokio::select! {
+        result = serve(args, store) => result,
+        result = turn.over() => result,
+    };
+    turn.end().await;
+    result
+}
+
+/// Does everything, until dropped.
+async fn serve(args: Args, store: Option<Store>) -> Result<()> {
     let keys = match &args.allowlist {
         Some(path) => load_allowlist(path).with_context(|| path.display().to_string())?,
         None => HashSet::new(),
@@ -167,10 +182,6 @@ async fn main() -> Result<()> {
     } else {
         let issuers = args.issuers;
         Trust::Only { keys, issuers }
-    };
-    let store = match &args.store {
-        Some(place) => Some(Store::open(place).await?),
-        None => None,
     };
     let members = match (&args.members, &store) {
         (Some(file), Some(store)) => {
@@ -267,10 +278,8 @@ async fn main() -> Result<()> {
     if let Some(dir) = args.web_dir {
         serve_web(dir, args.web_addr).await?;
     }
-    tokio::select! {
-        () = server.run() => Ok(()),
-        result = tokio::signal::ctrl_c() => Ok(result?),
-    }
+    server.run().await;
+    Ok(())
 }
 
 /// The address this machine uses on its network. Browsers refuse loopback for

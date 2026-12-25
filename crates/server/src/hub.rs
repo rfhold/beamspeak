@@ -76,7 +76,7 @@ impl Outbox {
     }
 }
 
-fn encode(request_id: u64, body: Body) -> Frame {
+pub fn encode(request_id: u64, body: Body) -> Frame {
     let bytes = Envelope::new(request_id, body).encode_to_vec();
     Frame::Binary(bytes.into())
 }

@@ -52,8 +52,12 @@ have the `request_id` 0.
 
 A scope is any name up to 128 bytes; clients use one per channel. After
 `Subscribe`, the server reports everyone already there with `PresenceEvent`,
-`VoiceEvent` and `SpatialEvent`, and then every change. Nothing is stored: text
-reaches those present and is gone.
+`VoiceEvent` and `SpatialEvent`, and then every change. Text reaches those
+present, and is gone unless the scope keeps it.
+
+The server sends a `Heartbeat` every 5 seconds. A client that hears nothing for 15
+should connect again, trying every address that the server's name has: another
+machine may have taken over.
 
 ## Voice
 

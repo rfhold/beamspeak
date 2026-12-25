@@ -2,17 +2,20 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
+use beamspeak_protocol as pb;
 use futures_util::{SinkExt, StreamExt};
+use tokio::net::{TcpStream, lookup_host};
 use tokio::sync::mpsc;
 use tokio::time::{interval, timeout};
+use tokio_tungstenite::client_async_tls;
 use tokio_tungstenite::tungstenite::Message as Frame;
-use tokio_tungstenite::{MaybeTlsStream, connect_async};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const PING_INTERVAL: Duration = Duration::from_secs(10);
+const ADDRESS_TIMEOUT: Duration = Duration::from_secs(2);
+const PING_INTERVAL: Duration = Duration::from_secs(5);
 /// The connection is dead if not even pings are answered for this long.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub enum SocketEvent {
     Opened,
@@ -42,11 +45,12 @@ async fn connect(
     // Dependencies enable several TLS backends, so rustls needs to be told.
     // This fails harmlessly if one was already chosen.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let connecting = timeout(CONNECT_TIMEOUT, connect_async(url));
-    let (socket, _) = connecting.await.context("the server did not respond")??;
-    if let MaybeTlsStream::Plain(tcp) = socket.get_ref() {
-        tcp.set_nodelay(true)?;
-    }
+    let connecting = timeout(CONNECT_TIMEOUT, async {
+        let tcp = dial(url).await?;
+        Ok(client_async_tls(url, tcp).await?)
+    });
+    let connected: Result<_> = connecting.await.context("the server did not respond")?;
+    let (socket, _) = connected?;
     report(SocketEvent::Opened);
 
     let (mut sink, mut stream) = socket.split();
@@ -72,4 +76,22 @@ async fn connect(
         result = write => result,
         result = read => result,
     }
+}
+
+/// Tries every address that the name has, as some may be of machines that are
+/// gone.
+async fn dial(url: &str) -> Result<TcpStream> {
+    let address = pb::address(url).context("that address is not usable")?;
+    let mut problem = anyhow!("the server has no address");
+    for address in lookup_host(&address).await? {
+        match timeout(ADDRESS_TIMEOUT, TcpStream::connect(address)).await {
+            Ok(Ok(tcp)) => {
+                tcp.set_nodelay(true)?;
+                return Ok(tcp);
+            }
+            Ok(Err(err)) => problem = err.into(),
+            Err(_) => problem = anyhow!("the server did not respond"),
+        }
+    }
+    Err(problem)
 }

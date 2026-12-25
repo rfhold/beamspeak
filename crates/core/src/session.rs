@@ -26,7 +26,7 @@ const MAX_VOICES: usize = 32;
 const HISTORY_RETRY: u64 = 100;
 
 const MIN_BACKOFF: Duration = Duration::from_millis(250);
-const MAX_BACKOFF: Duration = Duration::from_secs(10);
+const MAX_BACKOFF: Duration = Duration::from_secs(4);
 
 /// How long someone's messages stay under one heading.
 const GROUP_MS: i64 = 5 * 60 * 1000;

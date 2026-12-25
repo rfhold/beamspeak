@@ -16,18 +16,21 @@ use beamspeak_protocol as pb;
 use beamspeak_protocol::{Body, Envelope, Message, Signal};
 use beamspeak_relay::{Arrivals, Entrance, Peer, Port, Streams};
 use futures_util::{SinkExt, StreamExt};
-use tokio::net::UdpSocket;
+use tokio::net::{TcpStream, UdpSocket, lookup_host};
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 use tokio::time::{interval, timeout};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Bytes, Message as Frame};
-use tokio_tungstenite::{MaybeTlsStream, connect_async_with_config};
+use tokio_tungstenite::{MaybeTlsStream, client_async_tls_with_config};
 
-use crate::connection::{IDLE_TIMEOUT, MAX_MESSAGE_BYTES, PING_INTERVAL};
+use crate::connection::{MAX_MESSAGE_BYTES, PING_INTERVAL};
 use crate::hub::Outbox;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const ADDRESS_TIMEOUT: Duration = Duration::from_secs(2);
+/// Shorter than for clients, as another machine may have taken over.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Messages waiting for the other server.
 const BACKLOG: usize = 64;
 /// More than any network carries in one piece.
@@ -163,11 +166,12 @@ async fn converse(
     let limits = WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_MESSAGE_BYTES));
-    let connecting = timeout(
-        CONNECT_TIMEOUT,
-        connect_async_with_config(url, Some(limits), true),
-    );
-    let (socket, _) = connecting.await.context("the server did not respond")??;
+    let connecting = timeout(CONNECT_TIMEOUT, async {
+        let tcp = dial(url).await?;
+        Ok(client_async_tls_with_config(url, tcp, Some(limits), None).await?)
+    });
+    let connected: Result<_> = connecting.await.context("the server did not respond")?;
+    let (socket, _) = connected?;
     let peer = match socket.get_ref() {
         MaybeTlsStream::Plain(tcp) => tcp.peer_addr()?,
         MaybeTlsStream::Rustls(tls) => tls.get_ref().0.peer_addr()?,
@@ -220,6 +224,24 @@ async fn converse(
         result = write => result,
         result = read => result,
     }
+}
+
+/// Tries every address that the name has, as some may be of machines that are
+/// gone.
+async fn dial(url: &str) -> Result<TcpStream> {
+    let address = pb::address(url).context("that address is not usable")?;
+    let mut problem = anyhow!("the server has no address");
+    for address in lookup_host(&address).await? {
+        match timeout(ADDRESS_TIMEOUT, TcpStream::connect(address)).await {
+            Ok(Ok(tcp)) => {
+                tcp.set_nodelay(true)?;
+                return Ok(tcp);
+            }
+            Ok(Err(err)) => problem = err.into(),
+            Err(_) => problem = anyhow!("the server did not respond"),
+        }
+    }
+    Err(problem)
 }
 
 /// Moves voice packets between clients and neighbors.

@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use beamspeak_accounts::{Account, Config, Store, app, hex, load_issuer};
+use beamspeak_store::Turn;
 use clap::{Args, Parser, Subcommand};
 
 /// Accounts with passkeys, for the users of BeamSpeak servers
@@ -105,13 +106,21 @@ async fn main() -> Result<()> {
                 servers: args.servers,
                 issuer: issuer()?,
             };
-            let app = app(config, store().await?)?;
-            let listener = tokio::net::TcpListener::bind(args.addr).await?;
-            println!("accounts: http://{}", listener.local_addr()?);
-            tokio::select! {
-                result = async { axum::serve(listener, app).await } => result?,
-                result = tokio::signal::ctrl_c() => result?,
-            }
+            let store = store().await?;
+            // Sign-ins that are under way are only in memory.
+            let mut turn = Turn::wait(Some(store.values())).await;
+            let serve = async {
+                let app = app(config, store.clone())?;
+                let listener = tokio::net::TcpListener::bind(args.addr).await?;
+                println!("accounts: http://{}", listener.local_addr()?);
+                Ok(axum::serve(listener, app).await?)
+            };
+            let result = tokio::select! {
+                result = serve => result,
+                result = turn.over() => result,
+            };
+            turn.end().await;
+            result?;
         }
         Command::List => {
             for Account { id, name, blocked } in store().await?.accounts().await? {

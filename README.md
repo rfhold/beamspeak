@@ -151,6 +151,30 @@ Each server has its own members, channels and voice. A game world is a program o
 its own with its own positions, so people hear each other nearby only within one
 world. Voice in a channel does not depend on the world that someone plays in.
 
+## Surviving the loss of a machine
+
+One machine with a SQLite file is enough for most. To keep going when a machine
+dies, run the same server on three, with NATS JetStream on each of them:
+
+```sh
+beamspeak-server 127.0.0.1:8080 --public-url wss://voice.example \
+  --store nats://10.0.0.1:4222,10.0.0.2:4222,10.0.0.3:4222/voice --members
+```
+
+- One of them is active. The others stand by and do not listen until they take
+  over: about 20 seconds after the active one vanishes, or at once if it is
+  stopped. Clients reconnect by themselves, and voice comes back with them.
+- Give each server, and the account service, a bucket of its own, which is the
+  last part of the address. Create none by hand.
+- The name in `--public-url` needs the address of every machine in DNS, and the
+  proxy on each has to lead to whichever server listens.
+- NATS needs two of its three servers, and `sync_interval: always` so that a
+  power cut loses nothing. Nobody else may reach it: it holds everything.
+- Three copies are no backup, as a mistake reaches all of them.
+
+What someone sends in the very moment of the loss can be gone. They do not see it
+in the channel then.
+
 ## The tower
 
 | Key | |

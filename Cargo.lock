@@ -1155,6 +1155,7 @@ dependencies = [
  "async-trait",
  "beamspeak-core",
  "beamspeak-pass",
+ "beamspeak-protocol",
  "beamspeak-relay",
  "beamspeak-server",
  "beamspeak-voice",

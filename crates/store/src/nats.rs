@@ -7,12 +7,16 @@ use async_nats::jetstream::stream::LastRawMessageErrorKind;
 use async_nats::jetstream::{self, Context as JetStream};
 use async_nats::{HeaderMap, ServerAddr, header};
 use futures_util::TryStreamExt;
+use tokio::time::{Instant, sleep};
 
 use crate::{ABSENT, Entry};
 
 /// How long to remember that something was deleted, for those who missed it.
 const MARKER_LIFETIME: Duration = Duration::from_secs(60 * 60);
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// NATS servers that have just started need a while to agree on a leader.
+const PATIENCE: Duration = Duration::from_secs(30);
+const RETRY: Duration = Duration::from_millis(500);
 
 pub struct Nats {
     jetstream: JetStream,
@@ -34,11 +38,17 @@ impl Nats {
             limit_markers: Some(MARKER_LIFETIME),
             ..Default::default()
         };
-        let bucket = match jetstream.get_key_value(bucket).await {
-            Ok(bucket) => bucket,
-            Err(_) => jetstream.create_key_value(config).await?,
-        };
-        Ok(Self { jetstream, bucket })
+        let end = Instant::now() + PATIENCE;
+        loop {
+            if let Ok(bucket) = jetstream.get_key_value(bucket).await {
+                return Ok(Self { jetstream, bucket });
+            }
+            match jetstream.create_key_value(config.clone()).await {
+                Ok(bucket) => return Ok(Self { jetstream, bucket }),
+                Err(err) if Instant::now() > end => return Err(err.into()),
+                Err(_) => sleep(RETRY).await,
+            }
+        }
     }
 
     /// Asks the stream's leader. Other copies may lag behind, and the usual

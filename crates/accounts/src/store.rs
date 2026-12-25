@@ -124,6 +124,10 @@ impl StoredPasskey {
 }
 
 impl Store {
+    pub fn values(&self) -> &Values {
+        &self.0
+    }
+
     /// At a place as in [`beamspeak_store::Store::open`]. Takes over the
     /// accounts in the database at `old`, if there is one, the first time.
     pub async fn open(place: &str, old: &Path) -> Result<Self> {

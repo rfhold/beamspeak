@@ -15,7 +15,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
-use tokio::time::{Instant, interval, sleep, timeout};
+use tokio::time::{Instant, interval, interval_at, sleep, timeout};
 use tokio_tungstenite::tungstenite::Message as Frame;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{WebSocketStream, accept_async_with_config};
@@ -24,14 +24,14 @@ use uuid::Uuid;
 use crate::Shared;
 use crate::gateway::Tunnel;
 use crate::history::{self, Keep};
-use crate::hub::{Hub, Member, Outbox, Queues};
+use crate::hub::{Hub, Member, Outbox, Queues, encode};
 
 /// How long someone who was removed can stay at most.
 const MEMBER_CHECK: Duration = Duration::from_secs(2);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Tells clients who have nothing to say from those who are gone.
-pub const PING_INTERVAL: Duration = Duration::from_secs(10);
-pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const PING_INTERVAL: Duration = Duration::from_secs(5);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 const WRITE_BATCH: usize = 64;
@@ -95,7 +95,7 @@ pub async fn serve(tcp: TcpStream, shared: Arc<Shared>) {
 }
 
 async fn write(mut sink: SplitSink<Socket, Frame>, mut queues: Queues) {
-    let mut ping = interval(PING_INTERVAL);
+    let mut ping = interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
     let mut waiting = Vec::new();
     loop {
         tokio::select! {
@@ -108,7 +108,10 @@ async fn write(mut sink: SplitSink<Socket, Frame>, mut queues: Queues) {
                 }
             },
             Some(batch) = queues.tunnels.recv() => waiting.push(batch),
-            _ = ping.tick() => waiting.push(vec![Frame::Ping(Default::default())]),
+            _ = ping.tick() => waiting.push(vec![
+                Frame::Ping(Default::default()),
+                encode(0, Body::Heartbeat(pb::Heartbeat {})),
+            ]),
         }
         while waiting.len() < WRITE_BATCH
             && let Ok(batch) = queues.main.try_recv()

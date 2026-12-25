@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 
-pub use lease::Lease;
+pub use lease::{Lease, Turn};
 
 /// The revision of what does not exist.
 pub const ABSENT: u64 = 0;
