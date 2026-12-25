@@ -3,6 +3,7 @@
 //! stands for itself.
 
 mod bodies;
+mod events;
 mod place;
 mod tools;
 
@@ -46,8 +47,8 @@ const MAX_BODY: usize = 256 * 1024;
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SUBSCRIPTIONS: usize = 64;
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
-/// For what never changes while the server runs.
-const HOUR_MS: u64 = 60 * 60 * 1000;
+/// For what changes only with the server's version.
+const MINUTE_MS: u64 = 60 * 1000;
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -283,6 +284,9 @@ async fn endpoint(
         if method == "subscriptions/listen" {
             return subscribe(agent, &id, &params, expiry(&token)).await;
         }
+        if method == "events/stream" {
+            return events::stream(agent, &id, &params, expiry(&token)).await;
+        }
         let result = agent.answer(method, &params).await?;
         Ok(Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response())
     };
@@ -335,7 +339,7 @@ fn check_request(headers: &HeaderMap, method: &str, params: &Value) -> Result<()
         return fail(bad, HEADER_MISMATCH, message);
     }
     let name = match method {
-        "tools/call" | "prompts/get" => &params["name"],
+        "tools/call" | "prompts/get" | "events/stream" => &params["name"],
         "resources/read" => &params["uri"],
         _ => return Ok(()),
     };
@@ -439,7 +443,7 @@ impl Agent {
     async fn answer(&self, method: &str, params: &Value) -> Answer {
         let lists = matches!(
             method,
-            "tools/list" | "resources/list" | "resources/templates/list"
+            "tools/list" | "resources/list" | "resources/templates/list" | "events/list"
         );
         if lists && params.get("cursor").is_some_and(|it| !it.is_null()) {
             return invalid("there are no more pages");
@@ -448,19 +452,23 @@ impl Agent {
             "server/discover" => json!({
                 "supportedVersions": [VERSION],
                 "capabilities": {
-                    "tools": {},
+                    // Only with a new version of the server, but clients that
+                    // listen for it look again after it has restarted.
+                    "tools": { "listChanged": true },
                     "resources": { "subscribe": true, "listChanged": true },
+                    "extensions": { events::EXTENSION: {} },
                 },
                 "instructions": self.instructions(),
-                "ttlMs": HOUR_MS,
+                "ttlMs": MINUTE_MS,
                 "cacheScope": "private",
             }),
             "tools/list" => json!({
                 "tools": tools::list(),
-                "ttlMs": HOUR_MS,
+                "ttlMs": MINUTE_MS,
                 "cacheScope": "public",
             }),
             "tools/call" => self.call(params).await?,
+            "events/list" => json!({ "events": self.events() }),
             "resources/list" => json!({
                 "resources": self.resources().await?,
                 "ttlMs": 0,
@@ -478,7 +486,7 @@ impl Agent {
                 };
                 json!({
                     "resourceTemplates": TEMPLATES.iter().map(describe).collect::<Vec<_>>(),
-                    "ttlMs": HOUR_MS,
+                    "ttlMs": MINUTE_MS,
                     "cacheScope": "public",
                 })
             }
@@ -528,7 +536,8 @@ async fn subscribe(
     let Some(asked) = asked.as_object() else {
         return invalid("notifications says what to listen to");
     };
-    let lists = asked.get("resourcesListChanged") == Some(&Value::Bool(true));
+    let asks = |list: &str| asked.get(list) == Some(&Value::Bool(true));
+    let lists = asks("resourcesListChanged");
     let uris = match asked.get("resourceSubscriptions") {
         None => Vec::new(),
         Some(uris) => {
@@ -564,6 +573,9 @@ async fn subscribe(
     if lists {
         honored["resourcesListChanged"] = true.into();
     }
+    if asks("toolsListChanged") {
+        honored["toolsListChanged"] = true.into();
+    }
     if !wanted.is_empty() {
         let uris: Vec<_> = wanted.iter().map(|(uri, _)| uri).collect();
         honored["resourceSubscriptions"] = json!(uris);
@@ -577,13 +589,42 @@ async fn subscribe(
         lists,
     };
     tokio::spawn(stream.run(listening, honored, expires));
+    Ok(respond(receiver, Some(KEEP_ALIVE)))
+}
+
+/// Sends events as they come, with comments in between if nothing else shows
+/// that the server is still there.
+fn respond(receiver: mpsc::Receiver<Event>, keep_alive: Option<Duration>) -> Response {
     let events = futures_util::stream::unfold(receiver, |mut receiver| async {
         let event: Event = receiver.recv().await?;
         Some((Ok::<_, std::convert::Infallible>(event), receiver))
     });
-    let events = Sse::new(events).keep_alive(KeepAlive::new().interval(KEEP_ALIVE));
+    let events = Sse::new(events);
     // Or some proxies hold everything back.
-    Ok(([("x-accel-buffering", "no")], events).into_response())
+    let headers = [("x-accel-buffering", "no")];
+    match keep_alive {
+        Some(every) => {
+            let events = events.keep_alive(KeepAlive::new().interval(every));
+            (headers, events).into_response()
+        }
+        None => (headers, events).into_response(),
+    }
+}
+
+/// Part of the stream that the request with this id has opened.
+fn notification(id: &Value, method: &str, mut params: Value) -> Event {
+    params["_meta"]["io.modelcontextprotocol/subscriptionId"] = id.clone();
+    let method = format!("notifications/{method}");
+    let message = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+    Event::default().data(message.to_string())
+}
+
+/// The end of that stream.
+fn end(id: &Value) -> Event {
+    let mut value = result(json!({}));
+    value["_meta"]["io.modelcontextprotocol/subscriptionId"] = id.clone();
+    let end = json!({ "jsonrpc": "2.0", "id": id, "result": value });
+    Event::default().data(end.to_string())
 }
 
 struct Stream {
@@ -638,13 +679,7 @@ impl Stream {
                 return;
             }
         }
-        let mut value = result(json!({}));
-        value["_meta"]["io.modelcontextprotocol/subscriptionId"] = self.id.clone();
-        let end = json!({ "jsonrpc": "2.0", "id": self.id, "result": value });
-        let _ = self
-            .sender
-            .send(Event::default().data(end.to_string()))
-            .await;
+        let _ = self.sender.send(end(&self.id)).await;
     }
 
     async fn tell_list(&self) -> bool {
@@ -695,11 +730,8 @@ impl Stream {
     }
 
     /// Whether the agent is still there.
-    async fn notify(&self, method: &str, mut params: Value) -> bool {
-        params["_meta"]["io.modelcontextprotocol/subscriptionId"] = self.id.clone();
-        let method = format!("notifications/{method}");
-        let message = json!({ "jsonrpc": "2.0", "method": method, "params": params });
-        let event = Event::default().data(message.to_string());
+    async fn notify(&self, method: &str, params: Value) -> bool {
+        let event = notification(&self.id, method, params);
         self.sender.send(event).await.is_ok()
     }
 }

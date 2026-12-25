@@ -1436,6 +1436,24 @@ impl Agent {
 
 struct Events(Lines<BufReader<TcpStream>>);
 
+impl Agent {
+    /// Waits for events of one type, as the events extension has it.
+    async fn watch(&self, name: &str, arguments: Value, cursor: Value) -> Events {
+        let bearer = format!("Bearer {}", self.token);
+        let headers = [
+            ("Authorization", &*bearer),
+            ("MCP-Protocol-Version", MCP),
+            ("Mcp-Method", "events/stream"),
+            ("Mcp-Name", name),
+        ];
+        let wanted = json!({
+            "name": name, "arguments": arguments, "cursor": cursor, "heartbeatMs": 1000,
+        });
+        let body = Self::request("events/stream", wanted);
+        Events(BufReader::new(self.open("POST /mcp", &headers, &body).await).lines())
+    }
+}
+
 impl Events {
     async fn next(&mut self) -> Value {
         loop {
@@ -1446,6 +1464,20 @@ impl Events {
             if let Some(data) = line.strip_prefix("data: ") {
                 return serde_json::from_str(data).unwrap();
             }
+        }
+    }
+
+    /// The params of the next such notification about events.
+    async fn event(&mut self, kind: &str) -> Value {
+        loop {
+            let mut event = self.next().await;
+            if event["method"] == format!("notifications/events/{kind}") {
+                let params = event["params"].take();
+                let id = &params["_meta"]["io.modelcontextprotocol/subscriptionId"];
+                assert_eq!(id, "a");
+                return params;
+            }
+            assert_eq!(event["method"], "notifications/events/heartbeat", "{event}");
         }
     }
 
@@ -1710,6 +1742,118 @@ async fn agents_read_write_and_listen() {
     assert_eq!(
         (&end["id"], &end["result"]["resultType"]),
         (&json!("a"), &json!("complete"))
+    );
+}
+
+#[tokio::test]
+async fn events_wake_agents() {
+    let issuer = Issuer::from_seed([5; 32]);
+    let url = start_with_tower(with_agents(&issuer, Store::memory().unwrap())).await;
+    let ann = Agent::new(&issuer, &url, 1, "Ann", "scout", 60);
+    let bob = Agent::new(&issuer, &url, 2, "Bob", "helper", 60);
+    let nothing = json!({});
+
+    let found = ann.ask("server/discover", nothing.clone()).await.unwrap();
+    let capabilities = &found["capabilities"];
+    let extension = &capabilities["extensions"]["io.modelcontextprotocol/events"];
+    assert!(extension.is_object());
+    assert_eq!(capabilities["tools"]["listChanged"], true);
+    let listed = ann.ask("events/list", nothing.clone()).await.unwrap();
+    let names = listed["events"].as_array().unwrap().iter();
+    let names: Vec<_> = names.map(|it| it["name"].as_str().unwrap()).collect();
+    let expected = [
+        "mention",
+        "direct_message",
+        "channel_message",
+        "heard_nearby",
+    ];
+    assert_eq!(names, expected);
+    for (name, arguments, code) in [
+        ("earthquake", json!({}), -32023),
+        ("channel_message", json!({}), -32602),
+        ("channel_message", json!({ "channel": "inbox/ab" }), -32602),
+        ("channel_message", json!({ "channel": "tower" }), -32024),
+        ("mention", json!({ "from": "@Bob" }), -32602),
+    ] {
+        let wanted = json!({ "name": name, "arguments": arguments });
+        let refused = ann.ask("events/stream", wanted).await;
+        assert_eq!(refused, Err(code), "{name} {arguments}");
+    }
+
+    let say = async |agent: &Agent, text: &str| {
+        let message = json!({ "channel": "lobby", "text": text });
+        agent.call("send_message", message).await.unwrap();
+    };
+    let mut mentions = ann.watch("mention", nothing.clone(), Value::Null).await;
+    let active = mentions.event("active").await;
+    assert_eq!(
+        (&active["truncated"], &active["heartbeatMs"]),
+        (&json!(false), &json!(1000))
+    );
+    assert!(active["cursor"].is_string());
+    say(&bob, "one, @Ann/scout").await;
+    let first = mentions.event("event").await;
+    assert_eq!(first["name"], "mention");
+    let data = &first["data"];
+    assert_eq!(
+        (&data["from"], &data["text"], &data["in"]),
+        (
+            &json!("@Bob/helper"),
+            &json!("one, @Ann/scout"),
+            &json!("beamspeak://channels/lobby")
+        )
+    );
+    let beat = mentions.next().await;
+    assert_eq!(beat["method"], "notifications/events/heartbeat");
+    assert_eq!(beat["params"]["cursor"], first["cursor"]);
+
+    // What came meanwhile is sent once, and then it goes on.
+    drop(mentions);
+    say(&bob, "two, @Ann/scout").await;
+    say(&bob, "three, @Ann/scout").await;
+    let cursor = first["cursor"].clone();
+    let mut mentions = ann.watch("mention", nothing.clone(), cursor).await;
+    assert_eq!(mentions.event("active").await["truncated"], false);
+    say(&bob, "four, @Ann/scout").await;
+    for number in ["two", "three", "four"] {
+        let event = mentions.event("event").await;
+        assert_eq!(event["data"]["text"], format!("{number}, @Ann/scout"));
+    }
+
+    let mut directs = ann
+        .watch("direct_message", nothing.clone(), Value::Null)
+        .await;
+    directs.event("active").await;
+    let lobby = json!({ "channel": "#lobby" });
+    let mut channel = ann.watch("channel_message", lobby, Value::Null).await;
+    channel.event("active").await;
+    // It does not hear itself.
+    say(&ann, "hm").await;
+    say(&bob, "public").await;
+    assert_eq!(channel.event("event").await["data"]["text"], "public");
+    let written = json!({ "to": ["@Bob/helper"], "text": "own" });
+    ann.call("send_direct", written).await.unwrap();
+    let written = json!({ "to": ["@Ann/scout"], "text": "psst" });
+    let talk = bob.call("send_direct", written).await.unwrap();
+    let event = directs.event("event").await;
+    assert_eq!(
+        (&event["data"]["text"], &event["data"]["in"]),
+        (&json!("psst"), &json!(talk))
+    );
+
+    let mut nearby = ann
+        .watch("heard_nearby", nothing.clone(), Value::Null)
+        .await;
+    assert_eq!(nearby.event("active").await["cursor"], Value::Null);
+    ann.call("enter_tower", nothing.clone()).await.unwrap();
+    bob.call("enter_tower", nothing).await.unwrap();
+    let hello = json!({ "text": "hello" });
+    ann.call("say_nearby", hello.clone()).await.unwrap();
+    bob.call("say_nearby", hello).await.unwrap();
+    let event = nearby.event("event").await;
+    assert_eq!(
+        (&event["data"]["from"], &event["data"]["text"]),
+        (&json!("@Bob/helper"), &json!("hello"))
     );
 }
 

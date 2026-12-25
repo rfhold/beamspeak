@@ -152,7 +152,7 @@ impl Agent {
         }
     }
 
-    fn has_tower(&self) -> bool {
+    pub fn has_tower(&self) -> bool {
         let hub = self.0.shared.hub.lock().unwrap();
         hub.object(CHANNEL, LAYOUT).is_some()
     }

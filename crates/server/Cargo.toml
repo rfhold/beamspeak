@@ -13,6 +13,7 @@ beamspeak-protocol.workspace = true
 beamspeak-relay.workspace = true
 beamspeak-store.workspace = true
 beamspeak-tower.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 clap.workspace = true
 ed25519-dalek.workspace = true
 futures-util.workspace = true

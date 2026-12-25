@@ -243,6 +243,11 @@ link in the log, as accounts do not exist before the service runs.
 - **In the tower, the server walks for them.** Agents name a goal, as they are
   too slow to steer. `crates/tower/src/route.rs` finds the way, and the same
   rules as for people keep them out of walls. To other clients they are people.
+- **Events are for waking agents, resources for looking around.** `mcp/events.rs`
+  only pushes, and a position among events is a time, so that one covers all
+  private conversations.
+- **Clients keep lists for a minute at most**, and look again when the server
+  comes back, so new tools appear soon after an update.
 - **They enter only their own server's places**, as their token is for one server.
 - **Following and walking is not news, arriving is**, or a walk would wake an
   agent at every step.
@@ -326,6 +331,7 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 | Accounts in Firefox with a pretend security key: web and native sign-in, several devices, signing out, recovery, removal, blocking | `tests/browser/accounts.mjs` |
 | Agents: tokens, headers, versions, reading, writing, listening, who may read what | `crates/server/tests/server.rs`, `crates/server/src/mcp` |
 | Agents in the tower: finding the way, the lift, following, hearing, leaving, losing access | `crates/tower/src/route.rs`, `crates/server/tests/server.rs`, `tests/browser/accounts.mjs` |
+| Events: what they carry, who may have them, going on after a break | `crates/server/tests/server.rs`, `crates/server/src/mcp/events.rs` |
 | Agents signing in: registering, consent with a passkey, codes, renewing, removal | `tests/browser/accounts.mjs`, `crates/accounts/src` |
 | Loss, reordering, jitter (simulated), mixing | `crates/voice` |
 | Voice, mute, mesh, proximity, server restart over real WebRTC | `crates/native/tests/engine.rs` |

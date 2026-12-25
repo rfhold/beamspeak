@@ -1218,6 +1218,7 @@ dependencies = [
  "beamspeak-relay",
  "beamspeak-store",
  "beamspeak-tower",
+ "chrono",
  "clap",
  "ed25519-dalek 3.0.0",
  "futures-util",
