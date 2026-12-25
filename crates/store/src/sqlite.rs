@@ -2,8 +2,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+use anyhow::{Result, ensure};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::{ABSENT, Entry};
 
@@ -36,15 +36,19 @@ impl Sqlite {
 
     pub fn get(&self, key: &str) -> Result<Option<Entry>> {
         let connection = self.0.lock().unwrap();
-        let query = "SELECT value, revision FROM entries
+        let now = now();
+        let query = "SELECT value, revision, expires FROM entries
                      WHERE key = ?1 AND (expires IS NULL OR expires > ?2)";
         let read = |row: &rusqlite::Row| {
             Ok(Entry {
                 value: row.get(0)?,
                 revision: row.get::<_, i64>(1)? as u64,
+                lifetime: row
+                    .get::<_, Option<i64>>(2)?
+                    .map(|expires| Duration::from_millis((expires - now) as u64)),
             })
         };
-        let found = connection.query_row(query, params![key, now()], read);
+        let found = connection.query_row(query, params![key, now], read);
         Ok(found.optional()?)
     }
 
@@ -52,7 +56,8 @@ impl Sqlite {
         let connection = self.0.lock().unwrap();
         // "/" comes right after "." in ASCII.
         let mut query = connection.prepare_cached(
-            "SELECT key FROM entries WHERE key > ?1 || '.' AND key < ?1 || '/'
+            "SELECT key FROM entries
+             WHERE (?1 = '' OR key > ?1 || '.' AND key < ?1 || '/')
              AND (expires IS NULL OR expires > ?2) ORDER BY key",
         )?;
         let keys = query.query_map(params![prefix, now()], |row| row.get(0))?;
@@ -67,26 +72,21 @@ impl Sqlite {
         lifetime: Option<Duration>,
     ) -> Result<Option<u64>> {
         let mut connection = self.0.lock().unwrap();
-        let now = now();
-        let change =
-            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        change.execute("DELETE FROM entries WHERE expires <= ?1", [now])?;
-        let query = "SELECT revision FROM entries WHERE key = ?1";
-        let current = change.query_row(query, [key], |row| row.get::<_, i64>(0));
-        if current.optional()?.unwrap_or(ABSENT as i64) != revision as i64 {
-            return Ok(None);
-        }
-        change.execute("INSERT INTO revisions DEFAULT VALUES", [])?;
-        let revision = change.last_insert_rowid();
-        change.execute("DELETE FROM revisions WHERE last < ?1", [revision])?;
-        let expires = lifetime.map(|it| now + it.as_millis() as i64);
-        change.execute(
-            "INSERT OR REPLACE INTO entries (key, value, revision, expires)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![key, value, revision, expires],
-        )?;
+        let change = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let revision = put(&change, key, value, revision, lifetime)?;
         change.commit()?;
-        Ok(Some(revision as u64))
+        Ok(revision)
+    }
+
+    /// All or nothing.
+    pub fn add(&self, entries: &[(String, Entry)]) -> Result<()> {
+        let mut connection = self.0.lock().unwrap();
+        let change = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (key, entry) in entries {
+            let added = put(&change, key, &entry.value, ABSENT, entry.lifetime)?;
+            ensure!(added.is_some(), "{key} is already there");
+        }
+        Ok(change.commit()?)
     }
 
     pub fn delete(&self, key: &str, revision: u64) -> Result<bool> {
@@ -98,6 +98,32 @@ impl Sqlite {
         )?;
         Ok(deleted == 1)
     }
+}
+
+fn put(
+    change: &Transaction,
+    key: &str,
+    value: &[u8],
+    revision: u64,
+    lifetime: Option<Duration>,
+) -> Result<Option<u64>> {
+    let now = now();
+    change.execute("DELETE FROM entries WHERE expires <= ?1", [now])?;
+    let query = "SELECT revision FROM entries WHERE key = ?1";
+    let current = change.query_row(query, [key], |row| row.get::<_, i64>(0));
+    if current.optional()?.unwrap_or(ABSENT as i64) != revision as i64 {
+        return Ok(None);
+    }
+    change.execute("INSERT INTO revisions DEFAULT VALUES", [])?;
+    let revision = change.last_insert_rowid();
+    change.execute("DELETE FROM revisions WHERE last < ?1", [revision])?;
+    let expires = lifetime.map(|it| now + it.as_millis() as i64);
+    change.execute(
+        "INSERT OR REPLACE INTO entries (key, value, revision, expires)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![key, value, revision, expires],
+    )?;
+    Ok(Some(revision as u64))
 }
 
 fn now() -> i64 {

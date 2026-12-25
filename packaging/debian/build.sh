@@ -5,7 +5,7 @@ umask 022
 source "$(dirname -- "${BASH_SOURCE[0]}")/../common.sh"
 cd -- "$root"
 arch=$(dpkg --print-architecture)
-cargo build --locked --release -p beamspeak-desktop -p beamspeak-spatial -p beamspeak-server -p beamspeak-accounts
+cargo build --locked --release -p beamspeak-desktop -p beamspeak-spatial -p beamspeak-server -p beamspeak-accounts -p beamspeak-store
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 

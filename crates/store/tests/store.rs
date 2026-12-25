@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use beamspeak_store::{ABSENT, Lease, Store};
+use beamspeak_store::{ABSENT, Lease, Store, copy};
 use tokio::time::{sleep, timeout};
 
 fn unique() -> String {
@@ -153,5 +153,53 @@ async fn places_are_files_or_buckets() {
         let again = Store::open(&place).await.unwrap();
         assert_eq!(again.get("a").await.unwrap().unwrap().value, b"1");
         assert!(again.is_shared());
+    }
+}
+
+#[tokio::test]
+async fn copies_have_everything_but_the_lease() {
+    let day = Duration::from_secs(24 * 60 * 60);
+    for from in all().await {
+        for to in all().await {
+            assert!(copy(&from, &to).await.is_err(), "nothing to copy");
+            from.set("lease", b"someone").await.unwrap();
+            for index in 0..1200 {
+                let key = format!("log.{index:04}");
+                from.set(&key, key.as_bytes()).await.unwrap();
+            }
+            let gone = from.get("log.0007").await.unwrap().unwrap();
+            from.delete("log.0007", gone.revision).await.unwrap();
+            from.put("brief", b"x", ABSENT, Some(day)).await.unwrap();
+            assert_eq!(copy(&from, &to).await.unwrap(), 1200);
+            let keys = to.keys("").await.unwrap();
+            assert_eq!(keys.len(), 1200);
+            assert_eq!((&*keys[0], &*keys[8]), ("brief", "log.0008"));
+            let brief = to.get("brief").await.unwrap().unwrap();
+            let left = brief.lifetime.unwrap();
+            assert!(
+                left <= day && left > day - Duration::from_secs(60),
+                "{left:?}"
+            );
+            assert_eq!(to.get("log.0008").await.unwrap().unwrap().lifetime, None);
+            assert!(copy(&from, &to).await.is_err(), "it is not empty");
+            for key in from.keys("").await.unwrap() {
+                if let Some(entry) = from.get(&key).await.unwrap() {
+                    from.delete(&key, entry.revision).await.unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn lifetimes_also_apply_where_something_was_deleted() {
+    for store in all().await {
+        let first = store.put("a", b"1", ABSENT, None).await.unwrap().unwrap();
+        assert!(store.delete("a", first).await.unwrap());
+        let brief = Some(Duration::from_secs(2));
+        store.put("a", b"2", ABSENT, brief).await.unwrap().unwrap();
+        assert!(store.get("a").await.unwrap().unwrap().lifetime.is_some());
+        sleep(Duration::from_secs(4)).await;
+        assert_eq!(store.get("a").await.unwrap(), None);
     }
 }

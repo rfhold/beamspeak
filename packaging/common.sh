@@ -25,7 +25,8 @@ install_client() {
 
 # install_server BINARIES STAGE
 install_server() {
-    install -Dm755 -t "$2/usr/bin" "$1/beamspeak-server" "$1/beamspeak-accounts"
+    install -Dm755 -t "$2/usr/bin" "$1/beamspeak-server" "$1/beamspeak-accounts" "$1/beamspeak-store" \
+        "$root/packaging/assets/beamspeak-backup"
     install -Dm644 -t "$2/usr/lib/systemd/system" "$root"/packaging/assets/*.service
     mkdir -p "$2/usr/share/beamspeak"
     cp -r --no-preserve=mode "$root/target/web" "$2/usr/share/beamspeak/web"

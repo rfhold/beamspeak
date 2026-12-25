@@ -1,0 +1,42 @@
+#!/bin/sh
+# beamspeak-backup save     writes a copy of every store to standard output
+# beamspeak-backup restore  reads one, into stores that are still empty
+#
+# /etc/beamspeak/stores names them, one per line: NAME PLACE, where the place is
+# as for --store. Restore before starting the servers.
+set -eu
+umask 077
+stores=${BEAMSPEAK_STORES:-/etc/beamspeak/stores}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+case ${1:-} in
+save)
+    [ ! -t 1 ] || { echo "redirect this to a file" >&2; exit 1; }
+    while read -r name place; do
+        [ -n "$name" ] || continue
+        echo "$name" >&2
+        beamspeak-store "$place" "$work/$name.sqlite" </dev/null
+    done <"$stores"
+    cd "$work"
+    # Also shows that nothing is missing.
+    sha256sum -- *.sqlite >SHA256SUMS
+    tar -cf - -- *
+    ;;
+restore)
+    tar -xf - -C "$work"
+    (cd "$work" && sha256sum --quiet -c SHA256SUMS)
+    while read -r name place; do
+        [ -z "$name" ] || [ -f "$work/$name.sqlite" ] || { echo "no $name in this backup" >&2; exit 1; }
+    done <"$stores"
+    while read -r name place; do
+        [ -n "$name" ] || continue
+        echo "$name" >&2
+        case $place in *://*) ;; *) mkdir -p "$(dirname "$place")" ;; esac
+        beamspeak-store "$work/$name.sqlite" "$place" </dev/null
+    done <"$stores"
+    ;;
+*)
+    sed -n '2,6s/^# \{0,1\}//p' "$0" >&2
+    exit 1
+    ;;
+esac

@@ -175,6 +175,30 @@ beamspeak-server 127.0.0.1:8080 --public-url wss://voice.example \
 What someone sends in the very moment of the loss can be gone. They do not see it
 in the channel then.
 
+## Backups
+
+`beamspeak-store FROM TO` copies everything from one store into another that is
+still empty, even while the first is in use. Either can be a file or on NATS, so
+it makes backups, restores them, and moves a server from one machine to three.
+
+For all stores of a machine at once, list them in `/etc/beamspeak/stores`, one
+per line with a name and the place:
+
+```sh
+beamspeak-backup save >backup.tar
+beamspeak-backup restore <backup.tar   # before starting the servers
+```
+
+`scripts/fetch-backup.sh HOST FOLDER` is for a scheduled job at home. It fetches
+a backup over SSH, checks it, and deletes those older than 30 days. Its key can
+be limited to this one command, as described there, and nothing at home has to be
+reachable. Have something tell you when the job fails or no longer runs.
+
+Backups contain every message that is kept, in readable form. Messages that were
+deleted since stay in old backups until those are deleted too, and come back if
+you restore one. The key that signs passes is not included: keep `issuer.key`
+yourself, as without it servers no longer know the account service.
+
 ## The tower
 
 | Key | |

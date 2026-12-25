@@ -85,6 +85,8 @@ is a SQLite file, or a bucket in NATS JetStream for several machines.
   seconds before anyone else can get it, and passes it on when asked to stop.
   Even if two were active, revisions and numbers keep them from overwriting each
   other.
+- **A backup is another store**, a SQLite file, so that copying it back is all
+  there is to restoring. The lease stays behind.
 - **A standby does not listen**, so a proxy finds the active one by trying. It
   reads the store only once it is its turn, since members and layouts then stay in
   memory.
@@ -258,6 +260,7 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 | No confirmed write is lost when the leading NATS server is killed | `scripts/test-failover.sh` |
 | Kept messages: pages, limits, catching up, who may change what | `crates/server/src/history.rs`, `crates/server/tests/server.rs`, `crates/core/src/session.rs`, `tests/browser/accounts.mjs`, `crates/desktop/tests/window.rs` |
 | Taking over from a killed server and NATS server, and from one that stops: reconnecting, voice, every message that was seen is kept once and in order | `scripts/test-standby.sh` |
+| Backups: fetching, restoring onto NATS, refusing broken ones and stores in use | `scripts/test-backup.sh`, `crates/store/tests/store.rs` |
 | An invite link and an alias in Firefox | `scripts/test-browser.sh` |
 | Accounts in Firefox with a pretend security key: web and native sign-in, several devices, signing out, recovery, removal, blocking | `tests/browser/accounts.mjs` |
 | Loss, reordering, jitter (simulated), mixing | `crates/voice` |

@@ -1,8 +1,9 @@
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use async_nats::jetstream::context::PublishErrorKind;
-use async_nats::jetstream::kv::{self, CreateErrorKind};
+use async_nats::jetstream::kv;
+use async_nats::jetstream::message::StreamMessage;
 use async_nats::jetstream::stream::LastRawMessageErrorKind;
 use async_nats::jetstream::{self, Context as JetStream};
 use async_nats::{HeaderMap, ServerAddr, header};
@@ -51,28 +52,38 @@ impl Nats {
         }
     }
 
-    /// Asks the stream's leader. Other copies may lag behind, and the usual
-    /// way to read a bucket asks any of them.
     pub async fn get(&self, key: &str) -> Result<Option<Entry>> {
-        let subject = self.subject(key);
-        let stream = &self.bucket.stream;
-        let message = match stream.get_last_raw_message_by_subject(&subject).await {
-            Ok(message) => message,
-            Err(err) if err.kind() == LastRawMessageErrorKind::NoMessageFound => return Ok(None),
-            Err(err) => return Err(err.into()),
-        };
-        let headers = &message.headers;
-        // Set by whoever deleted it, or by NATS when it expired.
-        let gone =
-            headers.get("KV-Operation").is_some() || headers.get("Nats-Marker-Reason").is_some();
-        Ok((!gone).then(|| Entry {
-            value: message.payload.to_vec(),
-            revision: message.sequence,
+        let message = self.latest(key).await?;
+        Ok(message.filter(|it| !is_marker(it)).map(|message| {
+            let lifetime = message.headers.get(header::NATS_MESSAGE_TTL);
+            let lifetime = lifetime.and_then(|it| it.as_str().parse().ok());
+            let age = SystemTime::now().duration_since(message.time.into());
+            let age = age.unwrap_or_default();
+            Entry {
+                value: message.payload.to_vec(),
+                revision: message.sequence,
+                lifetime: lifetime.map(|it| Duration::from_secs(it).saturating_sub(age)),
+            }
         }))
     }
 
+    /// Asks the stream's leader. Other copies may lag behind, and the usual
+    /// way to read a bucket asks any of them.
+    async fn latest(&self, key: &str) -> Result<Option<StreamMessage>> {
+        let subject = self.subject(key);
+        let stream = &self.bucket.stream;
+        match stream.get_last_raw_message_by_subject(&subject).await {
+            Ok(message) => Ok(Some(message)),
+            Err(err) if err.kind() == LastRawMessageErrorKind::NoMessageFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     pub async fn keys(&self, prefix: &str) -> Result<Vec<String>> {
-        let filter = self.subject(&format!("{prefix}.>"));
+        let filter = match prefix {
+            "" => self.subject(">"),
+            _ => self.subject(&format!("{prefix}.>")),
+        };
         let subjects = self.bucket.stream.info_with_subjects(filter).await?;
         let subjects: Vec<(String, usize)> = subjects.try_collect().await?;
         let start = self.bucket.prefix.len();
@@ -89,18 +100,27 @@ impl Nats {
         revision: u64,
         lifetime: Option<Duration>,
     ) -> Result<Option<u64>> {
-        let value = value.to_vec().into();
-        if revision == ABSENT {
-            let created = match lifetime {
-                Some(lifetime) => self.bucket.create_with_ttl(key, value, lifetime).await,
-                None => self.bucket.create(key, value).await,
-            };
-            return match created {
-                Ok(revision) => Ok(Some(revision)),
-                Err(err) if err.kind() == CreateErrorKind::AlreadyExists => Ok(None),
-                Err(err) => Err(err.into()),
-            };
+        let done = self.publish(key, value, revision, lifetime).await?;
+        if done.is_some() || revision != ABSENT {
+            return Ok(done);
         }
+        // What was deleted may have left a marker. The library can replace those
+        // as well, but forgets the lifetime then.
+        match self.latest(key).await? {
+            Some(message) if is_marker(&message) => {
+                self.publish(key, value, message.sequence, lifetime).await
+            }
+            _ => Ok(None),
+        }
+    }
+
+    async fn publish(
+        &self,
+        key: &str,
+        value: &[u8],
+        revision: u64,
+        lifetime: Option<Duration>,
+    ) -> Result<Option<u64>> {
         let mut headers = HeaderMap::new();
         headers.insert(
             header::NATS_EXPECTED_LAST_SUBJECT_SEQUENCE,
@@ -109,7 +129,7 @@ impl Nats {
         if let Some(lifetime) = lifetime {
             headers.insert(header::NATS_MESSAGE_TTL, lifetime.as_secs().to_string());
         }
-        let subject = self.subject(key);
+        let (subject, value) = (self.subject(key), value.to_vec().into());
         let sent = self.jetstream.publish_with_headers(subject, headers, value);
         match sent.await?.await {
             Ok(ack) => Ok(Some(ack.sequence)),
@@ -144,4 +164,10 @@ impl Nats {
     fn subject(&self, key: &str) -> String {
         format!("{}{key}", self.bucket.prefix)
     }
+}
+
+/// Whether this only says that something was deleted or has expired.
+fn is_marker(message: &StreamMessage) -> bool {
+    let headers = &message.headers;
+    headers.get("KV-Operation").is_some() || headers.get("Nats-Marker-Reason").is_some()
 }

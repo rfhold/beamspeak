@@ -17,6 +17,9 @@ const MARGIN: Duration = Duration::from_secs(3);
 const RENEWAL: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_millis(500);
 
+/// Its key in every store.
+pub const LEASE: &str = "lease";
+
 /// The right to work, for as long as it is kept.
 pub struct Lease {
     store: Store,
@@ -109,7 +112,7 @@ impl Turn {
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
         let since = since.unwrap_or_default().as_nanos();
         let holder = format!("{} {} {since}", host.trim(), std::process::id());
-        let mut lease = std::pin::pin!(Lease::acquire(store.clone(), "lease", &holder));
+        let mut lease = std::pin::pin!(Lease::acquire(store.clone(), LEASE, &holder));
         let lease = match timeout(Duration::from_secs(1), &mut lease).await {
             Ok(lease) => lease,
             Err(_) => {

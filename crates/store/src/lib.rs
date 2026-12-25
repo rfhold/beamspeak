@@ -4,6 +4,7 @@
 //! Every change says which revision it replaces, so nobody overwrites what
 //! they have not seen.
 
+mod copy;
 mod lease;
 mod nats;
 mod sqlite;
@@ -12,7 +13,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use futures_util::{StreamExt, TryStreamExt, stream};
 
+pub use copy::copy;
 pub use lease::{Lease, Turn};
 
 /// The revision of what does not exist.
@@ -21,10 +24,15 @@ pub const ABSENT: u64 = 0;
 /// How often to try a change that others get ahead of.
 pub const ATTEMPTS: usize = 10;
 
+/// How much to ask of NATS at once.
+const PARALLEL: usize = 32;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub value: Vec<u8>,
     pub revision: u64,
+    /// How long it still lasts, if it does not last for good.
+    pub lifetime: Option<Duration>,
 }
 
 #[derive(Clone)]
@@ -79,9 +87,12 @@ impl Store {
     }
 
     /// The keys below `prefix`, such as `a.b` and `a.c.d` for `a`, in order.
+    /// Without a prefix, all of them.
     /// Some may have just been deleted.
     pub async fn keys(&self, prefix: &str) -> Result<Vec<String>> {
-        check(prefix)?;
+        if !prefix.is_empty() {
+            check(prefix)?;
+        }
         match &self.0 {
             Backend::Sqlite(it) => it.keys(prefix),
             Backend::Nats(it) => it.keys(prefix).await,
@@ -103,6 +114,22 @@ impl Store {
         match &self.0 {
             Backend::Sqlite(it) => it.put(key, value, revision, lifetime),
             Backend::Nats(it) => it.put(key, value, revision, lifetime).await,
+        }
+    }
+
+    /// Adds many values at once. Fails if any of them is already there.
+    pub(crate) async fn add(&self, entries: &[(String, Entry)]) -> Result<()> {
+        match &self.0 {
+            Backend::Sqlite(it) => it.add(entries),
+            Backend::Nats(_) => {
+                let work = stream::iter(entries).map(Ok);
+                work.try_for_each_concurrent(PARALLEL, async |(key, entry)| {
+                    let put = self.put(key, &entry.value, ABSENT, entry.lifetime);
+                    ensure!(put.await?.is_some(), "{key} is already there");
+                    Ok(())
+                })
+                .await
+            }
         }
     }
 
