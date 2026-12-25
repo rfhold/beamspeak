@@ -13,7 +13,6 @@ use ureq::http::{HeaderName, Response};
 use ureq::{Agent, Body};
 
 use crate::captions::{Recognizer, Utterance};
-use crate::cli::user_directory;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_TOKEN: HeaderName = HeaderName::from_static("x-hex-stream-token");
@@ -47,10 +46,8 @@ struct Access {
 impl Access {
     /// Read again for every utterance, since it changes when Hex restarts.
     fn find() -> Result<Self> {
-        let data = user_directory("XDG_DATA_HOME", ".local/share");
-        let path = data
-            .context("no home directory")?
-            .join("hex/local-api.json");
+        let data = dirs::data_dir().context("no home directory")?;
+        let path = data.join("hex/local-api.json");
         let json = std::fs::read(path).context("Hex is not running")?;
         serde_json::from_slice(&json).context("cannot tell how to reach Hex")
     }

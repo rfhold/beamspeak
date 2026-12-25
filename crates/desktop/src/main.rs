@@ -1,4 +1,6 @@
 //! Text and voice channels in a window.
+// Without a console window.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod mic_check;
 
@@ -79,7 +81,8 @@ fn main() -> Result<()> {
 /// The program next to this one, as named by the packages or by Cargo.
 fn client_in_3d() -> Option<PathBuf> {
     let program = std::env::current_exe().ok()?;
-    let candidates = ["beamspeak-tower", "beamspeak-spatial"].map(|it| program.with_file_name(it));
+    let candidates = ["beamspeak-tower", "beamspeak-spatial"]
+        .map(|it| program.with_file_name(format!("{it}{}", std::env::consts::EXE_SUFFIX)));
     candidates.into_iter().find(|path| path.is_file())
 }
 

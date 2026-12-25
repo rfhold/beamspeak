@@ -1,37 +1,57 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 022
+unset FORGEJO_ACCESS_TOKEN token
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 cd -- "$root"
-mkdir -p "$out"
 
-case "${1:-}" in
-    arch)
-        need makepkg cargo
-        cargo build --locked --release -p beamspeak-desktop -p beamspeak-spatial
-        work=$(mktemp -d "$out/.arch.XXXXXX")
-        trap 'rm -rf -- "$work"' EXIT
-        install_client target/release "$work/stage"
-        cp packaging/arch/PKGBUILD "$work/"
-        cd "$work"
-        BEAMSPEAK_VERSION=$version BEAMSPEAK_RELEASE=$release BEAMSPEAK_STAGE="$work/stage" \
-            BUILDDIR="$work" PKGDEST="$out" SRCDEST="$work" LOGDEST="$work" PKGEXT=.pkg.tar.zst \
-            makepkg --force --nocolor --nosign ;;
-    debian)
-        # In a container, so that it links to the libraries of Debian 13.
-        need docker
+# in_container NAME COMMAND... uses packaging/NAME/Dockerfile, and target/NAME
+# for what it builds.
+in_container() {
+    local name=$1 user
+    shift
+    need docker
+    docker build -q -t "beamspeak-$name" "packaging/$name" >/dev/null
+    mkdir -p "target/$name/cargo"
+    # So that the files belong to whoever runs this. Rootless Docker already
+    # turns root into them.
+    user=$(id -u):$(id -g)
+    [[ $(docker info --format '{{.SecurityOptions}}') != *name=rootless* ]] || user=0:0
+    docker run --rm --user "$user" -v "$root:/src" -w /src \
+        -e HOME=/tmp -e CARGO_HOME="/src/target/$name/cargo" -e CARGO_TARGET_DIR="/src/target/$name/target" \
+        "beamspeak-$name" "$@" >&2
+}
+
+arch() {
+    local work=$1
+    need makepkg cargo
+    cargo build --locked --release -p beamspeak-desktop -p beamspeak-spatial
+    install_client target/release "$work/stage"
+    cp packaging/arch/PKGBUILD "$work/"
+    cd "$work"
+    BEAMSPEAK_VERSION=$release_version BEAMSPEAK_BUILD=$release_build BEAMSPEAK_STAGE="$work/stage" \
+        BUILDDIR="$work" PKGDEST="$work" SRCDEST="$work" LOGDEST="$work" PKGEXT=.pkg.tar.zst \
+        makepkg --force --nocolor --nosign >&2
+    cd "$root"
+}
+
+# In a container, so that it links to the libraries of Debian 13.
+debian() { in_container debian packaging/debian/build.sh "$1" client "${2#"$root"/}/$3"; }
+windows() { in_container windows packaging/windows/build.sh "$1" "${2#"$root"/}/$3"; }
+
+case "$#:${1:-}" in
+    1:arch) package_release linux-arch-amd64 arch ;;
+    1:debian) for it in amd64 arm64; do package_release "linux-deb-$it" debian "$it"; done ;;
+    1:windows) for it in amd64 arm64; do package_release "windows-$it" windows "$it"; done ;;
+    1:macos) package_release macos packaging/macos/build.sh ;;
+    1:server)
+        # Only for `just deploy`, so it is not published.
         [[ -f target/web/index.html ]] || die "run just web first, as the server package has the browser client"
-        docker build -q -t beamspeak-debian packaging/debian >/dev/null
-        mkdir -p target/debian/cargo
-        # So that the files belong to whoever runs this. Rootless Docker already
-        # turns root into them.
-        user=$(id -u):$(id -g)
-        [[ $(docker info --format '{{.SecurityOptions}}') != *name=rootless* ]] || user=0:0
-        docker run --rm --user "$user" -v "$root:/src" -w /src \
-            -e HOME=/tmp -e CARGO_HOME=/src/target/debian/cargo \
-            -e CARGO_TARGET_DIR=/src/target/debian/target \
-            beamspeak-debian packaging/debian/build.sh ;;
-    macos) die "there is no macOS package yet" ;;
-    *) die "usage: just package arch|debian|macos" ;;
+        release_identity
+        file="target/packages/beamspeak-server_$release_version-${release_build}_amd64.deb"
+        mkdir -p target/packages
+        in_container debian packaging/debian/build.sh amd64 server "$file"
+        echo "$file" ;;
+    1:ios | 1:android) die "there is no app for $1 yet" ;;
+    *) die "usage: just package arch|debian|windows|macos|server" ;;
 esac
-ls -1 "$out"

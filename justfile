@@ -5,19 +5,24 @@ check:
     cargo fmt --all --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
     cargo test --workspace --locked
+    packaging/tests/publish.sh
 
 web:
     scripts/build-web.sh
 
-# Build packages into target/packages: arch, debian or macos.
+# Build packages into target/packages: arch, debian, windows or macos. `server` is for `just deploy`.
 package platform:
     packaging/package.sh {{ quote(platform) }}
 
-# Upload the client's packages to Forgejo: linux, or later macos.
-publish platform mode="":
-    packaging/publish.sh {{ quote(platform) }} {{ quote(mode) }}
+# Upload packages to Forgejo: linux, windows or macos.
+publish platform *mode:
+    packaging/{{ if platform == "linux" { "publish-linux.sh" } else { "publish-archive.sh " + quote(platform) } }} {{ mode }}
 
-# Install the server package from `just package debian` on the machine.
+# Upload the packages for all platforms, with a list of them.
+publish-archive *mode:
+    packaging/publish-archive.sh all {{ mode }}
+
+# Install the server package from `just package server` on the machine.
 deploy *args:
     cd infra/pulumi && bun install --frozen-lockfile && pulumi up --stack prod {{ args }}
 

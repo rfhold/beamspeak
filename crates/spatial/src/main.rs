@@ -1,5 +1,7 @@
 //! Ride the lift of a [tower](beamspeak_tower) full of servers and hear
 //! whoever is near. Runs in a window and in browsers.
+// Without a console window.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod arrange;
 mod building;

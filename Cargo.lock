@@ -1164,6 +1164,7 @@ dependencies = [
  "beamspeak-voice",
  "clap",
  "cpal 0.18.2",
+ "dirs 6.0.0",
  "futures-util",
  "if-addrs",
  "open",

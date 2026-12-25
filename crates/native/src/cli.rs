@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -121,14 +120,7 @@ impl ClientArgs {
 }
 
 fn default_path() -> Option<PathBuf> {
-    Some(user_directory("XDG_CONFIG_HOME", ".config")?.join("beamspeak/identity.key"))
-}
-
-/// The directory in this environment variable, or else this one in the user's
-/// home.
-pub(crate) fn user_directory(variable: &str, default: &str) -> Option<PathBuf> {
-    let absolute = |name| Some(PathBuf::from(std::env::var_os(name)?)).filter(|p| p.is_absolute());
-    absolute(variable).or_else(|| Some(absolute("HOME")?.join(default)))
+    Some(dirs::config_dir()?.join("beamspeak/identity.key"))
 }
 
 fn load_or_create(path: &Path) -> Result<Identity> {
@@ -143,8 +135,10 @@ fn load_or_create(path: &Path) -> Result<Identity> {
                 fs::create_dir_all(directory)?;
             }
             let mut options = fs::OpenOptions::new();
-            // Readable by the user alone.
-            options.write(true).create_new(true).mode(0o600);
+            options.write(true).create_new(true);
+            // Readable by the user alone, as everything in this place is on Windows.
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
             options.open(path)?.write_all(&identity.seed())?;
             Ok(identity)
         }
@@ -154,8 +148,6 @@ fn load_or_create(path: &Path) -> Result<Identity> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
 
     #[test]
@@ -165,8 +157,12 @@ mod tests {
         let created = load_or_create(&path).unwrap();
         let loaded = load_or_create(&path).unwrap();
         assert_eq!(created.public_key(), loaded.public_key());
-        let mode = fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
 
         fs::write(&path, "damaged").unwrap();
         assert!(load_or_create(&path).is_err());

@@ -25,9 +25,9 @@ const backupKeys = config.getObject<string[]>("backupKeys") ?? [];
 const restore = process.env.BEAMSPEAK_RESTORE;
 const adminCidrs = config.requireSecretObject<string[]>("adminCidrs");
 
-// From `just package debian`.
+// From `just package server`.
 const packageFile = resolve(__dirname, "../../target/packages", config.require("serverPackage"));
-if (!existsSync(packageFile)) throw new Error(`Missing ${packageFile}; run just package debian`);
+if (!existsSync(packageFile)) throw new Error(`Missing ${packageFile}; run just package server`);
 const serverPackage = new pulumi.asset.FileAsset(packageFile);
 
 interface Site { name: string; url: string; rooms: string[] }

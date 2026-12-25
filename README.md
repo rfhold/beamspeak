@@ -353,15 +353,64 @@ cargo run -p beamspeak-desktop -- ws://SERVER:8080
 These need [just](https://just.systems):
 
 ```sh
-just package arch      # the desktop and 3D clients, into target/packages
-just web
-just package debian    # the clients, and the server with its browser client; needs Docker
-just publish linux     # uploads the clients to Forgejo; needs FORGEJO_ACCESS_TOKEN
-just deploy            # installs the server package on the machine behind beamspeak.io
+just package arch      # on Arch
+just package debian    # for x64 and ARM; needs Docker
+just package windows   # for x64 and ARM; needs Docker
+just package macos     # on a Mac, for both kinds
+just publish linux     # to the feeds for Debian and Arch
+just publish windows   # as files to download; also macos
+just publish-archive   # the files for all platforms, with a list of them
 ```
 
-The packages install the clients as `beamspeak` and `beamspeak-tower`. macOS has
-a place in these commands but no package yet.
+They have the desktop and the 3D client, called `beamspeak` and
+`beamspeak-tower`. Packages go to `target/packages/v<version>-<build>/`, each
+with a manifest that says from which commit it is. To publish the same version
+again, raise `build` in `packaging/release.env`; for a new one, change `version`
+there and in `Cargo.toml`.
+
+- Packages are only made from a clean Git tree. To try something, set
+  `BEAMSPEAK_PACKAGE_LOCAL=1`: these go to `target/packages/local/` and cannot be
+  published.
+- Publishing needs `FORGEJO_ACCESS_TOKEN`, with permission to write packages, but
+  not with `--dry-run`, which only checks the packages and says where they would
+  go.
+- The macOS app is signed and notarized. This needs Xcode, CMake and jq, the name of a
+  "Developer ID Application" certificate in `BEAMSPEAK_MACOS_SIGN_IDENTITY`, and a
+  profile of `xcrun notarytool store-credentials` in
+  `BEAMSPEAK_MACOS_NOTARY_PROFILE`. Local ones need neither, and run only on the
+  Mac that made them.
+- The programs for Windows are not signed, so Windows warns about them. They
+  need no installation.
+- There are no apps for iOS and Android yet, only the web app.
+
+To get updates on Debian, save the
+[key](https://git.holdenitdown.net/api/packages/rfhold/debian/repository.key) as
+`/etc/apt/keyrings/rfhold-debian.asc`, and add this source:
+
+```text
+deb [signed-by=/etc/apt/keyrings/rfhold-debian.asc] https://git.holdenitdown.net/api/packages/rfhold/debian trixie main
+```
+
+On Arch, import the
+[key](https://git.holdenitdown.net/api/packages/rfhold/arch/repository.key) with
+`pacman-key --add` and `--lsign-key`, and add this to `/etc/pacman.conf`:
+
+```ini
+[rfhold.beamspeak.git.holdenitdown.net]
+SigLevel = Required
+Server = https://git.holdenitdown.net/api/packages/rfhold/arch/beamspeak/$arch
+```
+
+Check that the fingerprints are `079DAB356BC9ADAC153D0CA391CC5E7E0C22DBF9` for
+Debian and `CCB4720047B4EC562427C25900CE9E4919AD3CB3` for Arch.
+
+### The servers
+
+```sh
+just web               # the browser client
+just package server    # with the browser client and the account service; needs Docker
+just deploy            # installs that on the machine behind beamspeak.io
+```
 
 `infra/pulumi` describes a Hetzner machine, or three, the DNS records and what
 runs there: all servers and the account service, each as a user of its own, and

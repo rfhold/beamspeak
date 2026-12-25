@@ -1,6 +1,6 @@
 pkgname=beamspeak
 pkgver=${BEAMSPEAK_VERSION:?run just package arch}
-pkgrel=${BEAMSPEAK_RELEASE:?}
+pkgrel=${BEAMSPEAK_BUILD:?}
 pkgdesc='Text chat and voice, in a window or a 3D tower'
 arch=(x86_64)
 license=('MIT OR Apache-2.0')
