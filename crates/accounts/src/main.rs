@@ -123,12 +123,15 @@ async fn main() -> Result<()> {
             result?;
         }
         Command::List => {
-            for Account { id, name, blocked } in store().await?.accounts().await? {
-                println!(
-                    "{} {name}{}",
-                    hex(&id),
-                    if blocked { " (blocked)" } else { "" }
-                );
+            for account in store().await?.accounts().await? {
+                let Account { id, name, .. } = &account;
+                let blocked = if account.blocked { " (blocked)" } else { "" };
+                let named = if account.named {
+                    ""
+                } else {
+                    " (has to choose a name)"
+                };
+                println!("{} {name}{named}{blocked}", hex(id));
             }
         }
         Command::Recover { account, url } => {

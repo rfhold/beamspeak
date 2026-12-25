@@ -76,6 +76,9 @@ try {
   const page = await firefox.page(web(PRIVATE_WEB));
   await connect(page, claim);
   await shows(page, "start");
+  await page.eval(`void (document.getElementById("name").value = "Ann B")`);
+  await press(page, "create");
+  await trouble(page, "2 to 32 letters");
   await page.eval(`void (document.getElementById("name").value = "Ann")`);
   await press(page, "create");
   await status(page, "Connected");
@@ -133,6 +136,14 @@ try {
   await press(browser, "login");
   await shows(browser, "account");
   assert.equal(await browser.text("who"), "Ann");
+  for (const name of ["Anna", "Ann"]) {
+    await press(browser, "change-name");
+    await shows(browser, "naming");
+    await browser.eval(`void (document.getElementById("new-name").value = "${name}")`);
+    await browser.eval(`document.getElementById("rename").requestSubmit()`);
+    await shows(browser, "account");
+    await until("the new name", async () => (await browser.text("who")) === name);
+  }
   assert.equal(await browser.count("#devices li"), 3);
   await browser.eval(`void (window.confirm = () => true)`);
   await browser.eval(`void [...document.querySelectorAll("#devices li button")].forEach((it, i) => i === 1 && it.click())`);
@@ -317,6 +328,9 @@ try {
   await ready(guest);
   await connect(guest, invite);
   await shows(guest, "start");
+  await guest.eval(`void (document.getElementById("name").value = "ann")`);
+  await press(guest, "create");
+  await trouble(guest, "taken");
   await guest.eval(`void (document.getElementById("name").value = "Bob")`);
   await press(guest, "create");
   await status(guest, "Connected");

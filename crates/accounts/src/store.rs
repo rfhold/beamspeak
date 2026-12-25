@@ -2,6 +2,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
+use beamspeak_protocol::is_name;
 use beamspeak_store::{ABSENT, ATTEMPTS, Store as Values};
 use serde::{Deserialize, Serialize};
 use webauthn_rs::prelude::{Passkey, Uuid};
@@ -12,8 +13,8 @@ use crate::import;
 const MAX_DEVICES: usize = 50;
 
 /// Everything about an account is one value, so that it changes all at once.
-/// Other values lead there from its passkeys, devices and recovery codes. They
-/// count only if the account agrees.
+/// Other values lead there from its name, passkeys, devices and recovery codes.
+/// They count only if the account agrees.
 #[derive(Clone)]
 pub struct Store(Values);
 
@@ -21,6 +22,8 @@ pub struct Store(Values);
 pub struct Account {
     pub id: [u8; 32],
     pub name: String,
+    /// Whether nobody else can have the name. If not, they have to choose one.
+    pub named: bool,
     pub blocked: bool,
 }
 
@@ -28,6 +31,8 @@ pub struct Account {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Record {
     pub name: String,
+    #[serde(default)]
+    pub named: bool,
     pub blocked: bool,
     pub passkeys: Vec<StoredPasskey>,
     pub devices: Vec<Device>,
@@ -89,6 +94,16 @@ fn passkey_key(id: &[u8]) -> String {
     format!("passkey.{}", hex(id))
 }
 
+/// Not a name for anyone, as people would take it for something else.
+const RESERVED: [&str; 5] = ["admin", "beamspeak", "channel", "everyone", "here"];
+
+/// Fails if nobody can have this name.
+fn name_key(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    let good = is_name(name) && !RESERVED.contains(&lower.as_str());
+    good.then(|| format!("name.{lower}"))
+}
+
 fn device_key(key: &[u8]) -> String {
     format!("device.{}", hex(key))
 }
@@ -98,6 +113,7 @@ impl Record {
         Account {
             id,
             name: self.name.clone(),
+            named: self.named,
             blocked: self.blocked,
         }
     }
@@ -150,7 +166,30 @@ impl Store {
             store.0.set(done, b"").await?;
             println!("took over {} accounts", accounts.len());
         }
+        store.claim_names().await?;
         Ok(store)
+    }
+
+    /// Names used not to be unique. The oldest account keeps its name, and
+    /// everyone else with the same one has to choose another.
+    async fn claim_names(&self) -> Result<()> {
+        let done = "claimed.names";
+        if self.0.get(done).await?.is_some() {
+            return Ok(());
+        }
+        let mut accounts = Vec::new();
+        for account in self.accounts().await? {
+            let first = self.passkeys(&account.id).await?;
+            accounts.push((first.first().map(|it| it.added), account));
+        }
+        accounts.sort_by_key(|(added, account)| (added.unwrap_or(i64::MAX), account.id));
+        for (_, account) in accounts {
+            if !self.rename(&account.id, &account.name).await? {
+                println!("{} has to choose another name", account.name);
+            }
+        }
+        self.0.set(done, b"").await?;
+        Ok(())
     }
 
     async fn load(&self, id: &[u8; 32]) -> Result<Option<(Record, u64)>> {
@@ -233,6 +272,39 @@ impl Store {
         let added = self.0.put(&account_key(id), &value, ABSENT, None).await?;
         ensure!(added.is_some(), "there is such an account");
         Ok(())
+    }
+
+    pub async fn is_free(&self, name: &str) -> Result<bool> {
+        let Some(key) = name_key(name) else {
+            return Ok(false);
+        };
+        Ok(self.0.get(&key).await?.is_none())
+    }
+
+    /// Returns whether they can have this name.
+    pub async fn rename(&self, id: &[u8; 32], name: &str) -> Result<bool> {
+        let Some(key) = name_key(name) else {
+            return Ok(false);
+        };
+        let value = hex(id);
+        let taken = self.0.put(&key, value.as_bytes(), ABSENT, None).await?;
+        if taken.is_none() {
+            // It may be theirs, but for the case of its letters.
+            let current = self.0.get(&key).await?;
+            if current.is_none_or(|it| it.value != value.as_bytes()) {
+                return Ok(false);
+            }
+        }
+        let renamed = self.change(id, |record| {
+            let old = std::mem::replace(&mut record.name, name.into());
+            let was_named = std::mem::replace(&mut record.named, true);
+            Some(was_named.then_some(old))
+        });
+        let old = renamed.await?.context("there is no such account")?;
+        if let Some(old) = old.and_then(|old| name_key(&old)).filter(|old| *old != key) {
+            self.unlead(&old, id).await?;
+        }
+        Ok(true)
     }
 
     /// Never takes a passkey from another account.
@@ -453,6 +525,36 @@ mod tests {
         assert!(store.spend_recovery(&ann, &code).await.unwrap());
         assert!(!store.spend_recovery(&ann, &code).await.unwrap());
         assert_eq!(store.recovery(&code, now).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_name_belongs_to_one_account() {
+        let (store, ann, bob) = store().await;
+        store.claim_names().await.unwrap();
+        assert!(!store.is_free("ann").await.unwrap());
+        assert!(!store.rename(&bob, "ANN").await.unwrap());
+        assert!(!store.rename(&bob, "a b").await.unwrap());
+        assert!(!store.rename(&bob, "Everyone").await.unwrap());
+        assert!(store.rename(&ann, "ANN").await.unwrap());
+        assert!(store.rename(&ann, "Anna").await.unwrap());
+        assert!(store.is_free("Ann").await.unwrap());
+        assert!(store.rename(&bob, "Ann").await.unwrap());
+        assert!(store.is_free("bob").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn of_two_with_one_name_the_first_keeps_it() {
+        let (store, ann, bob) = store().await;
+        let twin = |record: &mut Record| {
+            record.name = "ann".into();
+            Some(())
+        };
+        store.change(&bob, twin).await.unwrap();
+        store.claim_names().await.unwrap();
+        assert!(store.account(&ann).await.unwrap().unwrap().named);
+        assert!(!store.account(&bob).await.unwrap().unwrap().named);
+        assert!(store.rename(&bob, "Bob").await.unwrap());
+        assert!(store.account(&bob).await.unwrap().unwrap().named);
     }
 
     #[tokio::test]

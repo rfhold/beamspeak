@@ -88,7 +88,8 @@ cargo run -p beamspeak-server -- --web-dir target/web \
 ```
 
 Connecting then includes signing in, once per device. The desktop and 3D
-clients open the browser for that. On the service's page, users can add passkeys,
+clients open the browser for that. Each account has a name that no other has,
+whatever the case of its letters. On the service's page, users can change it, add passkeys,
 sign out devices, and get a link and QR code for using their account on another
 device, such as a phone.
 
@@ -357,7 +358,8 @@ servers and Caddy, and the names lead to all three.
   programs built on `crates/native` can show passes from other services.
 - Logins are bound to the address the user connected to, so a malicious server
   cannot pass them on to another.
-- Names prove nothing. Anyone can choose any name, or make a key that starts with
+- What people say they are called proves nothing, unlike the name of an account.
+  Anyone can choose any alias, or make a key that starts with
   the same 8 digits as another.
 - Whoever gets hold of an unused invite link can use it, and whoever sees the
   server's log before you can become the owner.

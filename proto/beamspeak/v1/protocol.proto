@@ -103,6 +103,9 @@ message Pass {
   // Who holds the key: 32 bytes that are the same for all of their keys.
   // Empty if the key is all there is to them.
   bytes account = 4;
+  // The name that only this account has at the service, whatever the case of its
+  // letters. Empty if it has none yet.
+  string name = 5;
 }
 
 message SignedPass {

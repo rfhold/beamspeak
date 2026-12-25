@@ -16,11 +16,19 @@
     <button id="login" class="primary">Sign in with a passkey</button>
     <hr id="or">
     <form id="new">
-      <label for="name" id="name-label">New here? Choose a name.</label>
-      <input id="name" maxlength="32" autocomplete="username webauthn" placeholder="What others call you">
+      <label for="name" id="name-label">New here? Choose a name that nobody else has.</label>
+      <input id="name" maxlength="32" autocomplete="username webauthn" placeholder="Letters, digits, - and _">
       <button id="create">Create an account</button>
     </form>
     <p class="hint">Your account is a passkey: your fingerprint, face, PIN or security key. There is no password, and nothing personal is stored here.</p>
+  </section>
+
+  <section id="naming" hidden>
+    <form id="rename">
+      <label for="new-name">Choose a name that nobody else has, so that others can mention you.</label>
+      <input id="new-name" maxlength="32" autocomplete="off" placeholder="Letters, digits, - and _">
+      <button class="primary">Use this name</button>
+    </form>
   </section>
 
   <section id="done" hidden>
@@ -28,7 +36,7 @@
   </section>
 
   <section id="account" hidden>
-    <p>Signed in as <strong id="who"></strong></p>
+    <p class="row"><span>Signed in as <strong id="who"></strong></span> <button id="change-name">Change name</button></p>
     <p class="hint">Account id <code id="id"></code></p>
     <ul id="servers"></ul>
     <button id="add-device" class="primary">Use BeamSpeak on another device</button>

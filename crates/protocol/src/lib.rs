@@ -75,6 +75,17 @@ pub fn clean_alias(text: &str) -> String {
     short.trim_end().into()
 }
 
+/// Whether an account or an agent can have this name. Unlike an alias it is
+/// typed by others, to mention someone.
+pub fn is_name(text: &str) -> bool {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
+    let ends = |byte: Option<&u8>| byte.is_some_and(u8::is_ascii_alphanumeric);
+    (2..=MAX_ALIAS_CHARS).contains(&text.len())
+        && text.bytes().all(plain)
+        && ends(text.as_bytes().first())
+        && ends(text.as_bytes().last())
+}
+
 /// The part of a server's URL that logins are bound to: `host:port`.
 ///
 /// Turns down anything unusual, so that this cannot see another host in a URL
@@ -157,5 +168,16 @@ mod tests {
             login_payload("ab", "", b"c", b"key"),
             login_payload("a", "b", b"c", b"key")
         );
+    }
+
+    #[test]
+    fn names_are_easy_to_type() {
+        for good in ["rfhold", "Ann", "a1", "claude-code", "x_9"] {
+            assert!(is_name(good), "{good}");
+        }
+        let long = "a".repeat(33);
+        for bad in ["", "a", "a b", "a.b", "a@b", "-ab", "ab-", "Zoë", &long] {
+            assert!(!is_name(bad), "{bad}");
+        }
     }
 }

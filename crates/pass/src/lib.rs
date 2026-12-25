@@ -27,18 +27,20 @@ impl Issuer {
     }
 
     /// Lets whoever holds `key` into the servers at these URLs. Invalid URLs
-    /// are left out. People with several keys have an `account`.
+    /// are left out. People with several keys have an `account`, with a name
+    /// that is empty until they have chosen one.
     pub fn issue(
         &self,
         key: [u8; 32],
-        account: Option<[u8; 32]>,
+        account: Option<([u8; 32], &str)>,
         urls: &[&str],
         expires: SystemTime,
     ) -> Vec<u8> {
         let since = expires.duration_since(UNIX_EPOCH).unwrap_or_default();
         let pass = pb::Pass {
             public_key: key.to_vec().into(),
-            account: account.map(Vec::from).unwrap_or_default().into(),
+            account: account.map(|it| it.0.to_vec()).unwrap_or_default().into(),
+            name: account.map(|it| it.1.into()).unwrap_or_default(),
             servers: urls.iter().filter_map(|url| pb::address(url)).collect(),
             expires_ms: since.as_millis() as u64,
         };
@@ -76,10 +78,12 @@ impl fmt::Display for Problem {
 impl std::error::Error for Problem {}
 
 /// What a good pass says.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Holder {
     /// Their account, or else their key.
     pub user: [u8; 32],
+    /// What nobody else's account is called, if they have chosen it.
+    pub name: Option<String>,
     pub expires: SystemTime,
 }
 
@@ -113,7 +117,12 @@ pub fn check(
     } else if expires <= now {
         Err(Problem::Expired)
     } else {
-        Ok(Holder { user, expires })
+        let name = Some(pass.name).filter(|name| pb::is_name(name));
+        Ok(Holder {
+            user,
+            name,
+            expires,
+        })
     }
 }
 
@@ -130,14 +139,21 @@ mod tests {
         let trusted = [Issuer::from_seed([6; 32]).public_key(), issuer.public_key()];
         let now = UNIX_EPOCH + Duration::from_secs(1000);
         let expires = now + Duration::from_secs(60);
-        let account = Some([9; 32]);
+        let account = Some(([9; 32], "Ann"));
         let pass = issuer.issue(USER, account, &["wss://World1.example/"], expires);
 
         let check = |pass: &[u8], user, address, now| check(pass, &trusted, user, address, now);
-        let holder = |user| Ok(Holder { user, expires });
-        assert_eq!(check(&pass, &USER, HERE, now), holder([9; 32]));
+        let holder = |user, name: Option<&str>| {
+            let name = name.map(String::from);
+            Ok(Holder {
+                user,
+                name,
+                expires,
+            })
+        };
+        assert_eq!(check(&pass, &USER, HERE, now), holder([9; 32], Some("Ann")));
         let plain = issuer.issue(USER, None, &["wss://world1.example"], expires);
-        assert_eq!(check(&plain, &USER, HERE, now), holder(USER));
+        assert_eq!(check(&plain, &USER, HERE, now), holder(USER, None));
         let expired = check(&pass, &USER, HERE, expires);
         assert_eq!(expired, Err(Problem::Expired));
         let stolen = check(&pass, &[2; 32], HERE, now);

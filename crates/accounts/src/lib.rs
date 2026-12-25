@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use beamspeak_pass::Issuer;
-use beamspeak_protocol::clean_alias;
+use beamspeak_protocol::{clean_alias, is_name};
 use qrcode::{QrCode, render::svg};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -127,6 +127,7 @@ pub fn app(config: Config, store: Store) -> Result<Router> {
         .route("/api/register/finish", post(finish_registration))
         .route("/api/login", post(login))
         .route("/api/login/finish", post(finish_login))
+        .route("/api/name", post(name))
         .route("/api/account", post(account))
         .route("/api/devices/add", post(add_device))
         .route("/api/passkeys/remove", post(remove_passkey))
@@ -206,9 +207,11 @@ impl Service {
         account.ok_or_else(|| Failure(StatusCode::UNAUTHORIZED, "sign in again".into()))
     }
 
-    fn open_session(&self, account: [u8; 32]) -> Answer {
-        let session = self.sessions.lock().unwrap().insert(account)?;
-        Ok(Json(json!({ "session": session })))
+    async fn open_session(&self, id: [u8; 32]) -> Answer {
+        let account = self.store.account(&id).await?;
+        let named = account.is_some_and(|it| it.named);
+        let session = self.sessions.lock().unwrap().insert(id)?;
+        Ok(Json(json!({ "session": session, "named": named })))
     }
 
     /// Whether a code may go to this address: a program on the user's own
@@ -317,19 +320,17 @@ async fn finish_registration(
         return Err(bad("this link was already used"));
     }
     if registration.is_new {
-        let name = clean_alias(&request.name);
-        let name = if name.is_empty() { NAMELESS } else { &name };
-        service
-            .store
-            .add_account(&registration.account, name, &passkey)
-            .await?;
+        let id = &registration.account;
+        service.store.add_account(id, NAMELESS, &passkey).await?;
+        // Whoever was just too late with the name chooses another.
+        service.store.rename(id, &request.name).await?;
     } else {
         service
             .store
             .add_passkey(&registration.account, &passkey)
             .await?;
     }
-    service.open_session(registration.account)
+    service.open_session(registration.account).await
 }
 
 async fn login(State(service): Shared) -> Answer {
@@ -359,7 +360,33 @@ async fn finish_login(
     if passkey.update_credential(&result) == Some(true) {
         service.store.update_passkey(&account, &passkey).await?;
     }
-    service.open_session(account)
+    service.open_session(account).await
+}
+
+#[derive(Deserialize)]
+struct Name {
+    /// Only asks whether the name is free if missing.
+    session: Option<String>,
+    name: String,
+}
+
+async fn name(State(service): Shared, Json(request): Json<Name>) -> Answer {
+    if !is_name(&request.name) {
+        return Err(bad(
+            "a name has 2 to 32 letters, digits, - and _, and starts and ends with a letter or digit",
+        ));
+    }
+    let free = match &request.session {
+        Some(session) => {
+            let account = service.account(session).await?;
+            service.store.rename(&account.id, &request.name).await?
+        }
+        None => service.store.is_free(&request.name).await?,
+    };
+    if !free {
+        return Err(bad(&format!("the name {} is taken", request.name)));
+    }
+    Ok(Json(json!({})))
 }
 
 #[derive(Deserialize)]
@@ -502,9 +529,9 @@ async fn issue(service: &Service, body: &[u8]) -> Answer {
     }
     let servers: Vec<&str> = service.servers.iter().map(String::as_str).collect();
     let expires = SystemTime::now() + PASS_LIFETIME;
-    let pass = service
-        .issuer
-        .issue(key, Some(account.id), &servers, expires);
+    let unique = if account.named { &*account.name } else { "" };
+    let holder = Some((account.id, unique));
+    let pass = service.issuer.issue(key, holder, &servers, expires);
     let name = Some(account.name).filter(|name| name != NAMELESS);
     let name = name.unwrap_or_default();
     Ok(Json(json!({ "pass": hex(&pass), "name": name })))

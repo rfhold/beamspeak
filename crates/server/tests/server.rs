@@ -986,7 +986,7 @@ async fn devices_of_one_account_are_one_user() {
     .await;
     let pass = |identity: &Identity, account| {
         let expires = SystemTime::now() + Duration::from_secs(60);
-        issuer.issue(identity.public_key(), Some(account), &[&url], expires)
+        issuer.issue(identity.public_key(), Some((account, "")), &[&url], expires)
     };
     for device in [Identity::generate().unwrap(), Identity::generate().unwrap()] {
         let mut client = Client::connect(&url).await;

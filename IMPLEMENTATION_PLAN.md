@@ -191,6 +191,10 @@ link in the log, as accounts do not exist before the service runs.
   such as a server, can look that up.
 - **Clients check what servers ask for**: the service must have an `https`
   address, and its pass must name the server, or the server does not get it.
+- **Names are unique and easy to type**, so that people can mention each other.
+  Passes carry them. Accounts from before that keep their name if it was free and
+  suitable; the others choose one when they next use their passkey, and get
+  passes without a name until then.
 - **Passkeys belong to beamspeak.io**, the parent of all hosts, but only
   id.beamspeak.io can use them, because the service checks where they were used.
 

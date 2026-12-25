@@ -5,6 +5,8 @@ history.replaceState(null, "", location.pathname);
 const recovery = wanted.get("recover") ?? undefined;
 const linking = wanted.has("key");
 let session;
+// Whether the account has a name that is only theirs.
+let named = true;
 
 const NO_PASSKEY =
   `No passkey was used. If yours is on another device, open ${location.host} there, sign in, ` +
@@ -68,7 +70,7 @@ async function logIn() {
     loggingIn.ask();
     throw explain(error, NO_PASSKEY);
   });
-  ({ session } = await call("login/finish", { ceremony, credential: credential.toJSON() }));
+  ({ session, named } = await call("login/finish", { ceremony, credential: credential.toJSON() }));
 }
 
 async function register(name = "") {
@@ -80,10 +82,11 @@ async function register(name = "") {
     throw explain(error, NOT_MADE);
   });
   const request = { ceremony, name, credential: credential.toJSON() };
-  ({ session } = await call("register/finish", request));
+  ({ session, named } = await call("register/finish", request));
 }
 
 async function goOn() {
+  if (!named) return chooseName("");
   if (!linking) return showAccount();
   const { go } = await call("approve", {
     session,
@@ -93,6 +96,12 @@ async function goOn() {
   });
   show("done");
   location.replace(go);
+}
+
+function chooseName(current) {
+  get("new-name").value = current;
+  show("naming");
+  get("new-name").focus();
 }
 
 async function showAccount() {
@@ -154,14 +163,39 @@ function listen(element, event, action) {
   });
 }
 
+// Says early whether a name is free, so that the click on the button needs no
+// answer from the service before the passkey dialog.
+let checked;
+async function check(name) {
+  await call("name", { name });
+  checked = name;
+}
+let typing;
+get("name").addEventListener("input", () => {
+  clearTimeout(typing);
+  typing = setTimeout(async () => {
+    const name = get("name").value.trim();
+    const problem = name.length < 2 ? "" : await check(name).then(() => "", (error) => error.message);
+    if (name === get("name").value.trim()) get("problem").textContent = problem;
+  }, 300);
+});
+
 listen(get("login"), "click", async () => {
   await logIn();
   await goOn();
 });
 listen(get("new"), "submit", async () => {
-  await register(recovery ? "" : get("name").value.trim());
+  const name = get("name").value.trim();
+  if (!recovery && name !== checked) await check(name);
+  await register(recovery ? "" : name);
   await goOn();
 });
+listen(get("rename"), "submit", async () => {
+  await call("name", { session, name: get("new-name").value.trim() });
+  named = true;
+  await goOn();
+});
+listen(get("change-name"), "click", () => chooseName(get("who").textContent));
 listen(get("add"), "click", async () => {
   await register();
   await showAccount();
@@ -190,7 +224,9 @@ if (linking) {
     get("login").classList.remove("primary");
     get("create").classList.add("primary");
   }
-  get("name").value = wanted.get("name") ?? "";
+  const name = (wanted.get("name") ?? "").replace(/[^A-Za-z0-9_-]/g, "");
+  get("name").value = name;
+  if (name) check(name).catch(() => {});
 }
 if (recovery) {
   get("purpose").textContent = "Make a passkey on this device to use your account here.";
