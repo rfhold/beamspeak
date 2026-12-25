@@ -12,8 +12,12 @@ use beamspeak_store::{ABSENT, ATTEMPTS, Store};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use tokio::sync::OwnedMutexGuard;
 
+use crate::people::is_private;
+
 /// The longest messages have to fit into one [`pb::History`].
 const PAGE: u64 = 40;
+/// 30 days, for what is written to people who may be away.
+const PRIVATE_SECONDS: u64 = 30 * 24 * 60 * 60;
 /// How much to ask of the store at once.
 const PARALLEL: usize = 32;
 /// Forget about channels that nobody uses once there are this many.
@@ -169,7 +173,7 @@ impl Channel {
         let place = format!("keep.{key}");
         let keep = store.get(&place).await?;
         let keep = keep.map(|it| Keep::read(&it.value)).transpose()?;
-        let (keep, unfinished) = keep.unwrap_or_default();
+        let (keep, unfinished) = keep.unwrap_or_else(|| (Keep::usual(scope), false));
         let names = store.keys(&format!("log.{key}")).await?;
         let number = |name: Option<&String>| name?.rsplit('.').next()?.parse::<u64>().ok();
         let numbers = match (number(names.first()), number(names.last())) {
@@ -254,6 +258,13 @@ impl Channel {
 }
 
 impl Keep {
+    /// Until someone decides.
+    fn usual(scope: &str) -> Self {
+        let on = is_private(scope);
+        let seconds = if on { PRIVATE_SECONDS } else { 0 };
+        Self { on, seconds }
+    }
+
     fn lifetime(self) -> Option<Duration> {
         (self.seconds > 0).then(|| Duration::from_secs(self.seconds))
     }

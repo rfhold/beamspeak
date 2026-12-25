@@ -25,6 +25,8 @@ use crate::Shared;
 use crate::gateway::Tunnel;
 use crate::history::{self, Keep};
 use crate::hub::{Hub, Member, Outbox, Queues, encode};
+use crate::people::{Directory, People, Principal, is_inbox, is_private};
+use crate::trust::Admitted;
 
 /// How long someone who was removed can stay at most.
 const MEMBER_CHECK: Duration = Duration::from_secs(2);
@@ -38,6 +40,10 @@ const WRITE_BATCH: usize = 64;
 const MAX_NAME_BYTES: usize = 128;
 const MAX_SCOPES: usize = 64;
 const MAX_TUNNELS: usize = 24;
+/// In one conversation.
+const MAX_PEOPLE: usize = 10;
+/// How many people one message can mention.
+const MAX_MENTIONS: usize = 20;
 const MAX_OBJECT_BYTES: usize = 64 * 1024;
 /// From a minute to ten years.
 const KEEP_SECONDS: RangeInclusive<u64> = 60..=10 * 366 * 24 * 60 * 60;
@@ -227,10 +233,26 @@ async fn login(
         return refuse("untrusted_gateway", message);
     }
     let key = public_key.to_bytes();
-    let (user, expires) = shared
+    let Admitted {
+        user,
+        name,
+        expires,
+    } = shared
         .config
         .admit(&key, &proof.address, &proof.pass, &proof.invite)
         .await?;
+    let mut handle = String::new();
+    if let (Some(name), Some(directory)) = (name, &shared.directory) {
+        // Without it, they can still talk to whoever is there.
+        match directory.meet(&user, &name).await {
+            Ok(()) => handle = name,
+            Err(err) => eprintln!("cannot remember {name}: {err:#}"),
+        }
+    }
+    let inbox = match handle.is_empty() {
+        true => String::new(),
+        false => Principal::person(user).inbox(),
+    };
 
     let id = Uuid::new_v4().to_string();
     let ready = pb::SessionReady {
@@ -240,10 +262,13 @@ async fn login(
         relayed_voices: shared.voices,
         can_invite: shared.config.members.is_some() && shared.config.is_owner(&user),
         user: user.to_vec().into(),
+        handle: handle.clone(),
+        inbox,
     };
     outbox.send(request_id, Body::SessionReady(ready));
     let voice_id = shared.last_voice_id.fetch_add(1, Ordering::Relaxed) + 1;
-    let member = Member::new(id, user, voice_id, outbox.clone());
+    let mut member = Member::new(id, user, voice_id, outbox.clone());
+    member.handle = handle;
     let is_owner = shared.config.is_owner(&user);
     shared.hub.lock().unwrap().connect(&member, is_owner);
     Ok(Some(Client {
@@ -343,11 +368,11 @@ impl Client {
             }
             Body::PassRenewal(pb::PassRenewal { pass }) => {
                 let config = &self.shared.config;
-                let (user, expires) = config.admit(&self.key, &self.address, &pass, "").await?;
-                if user != self.member.user {
+                let admitted = config.admit(&self.key, &self.address, &pass, "").await?;
+                if admitted.user != self.member.user {
                     return refuse("other_user", "that pass belongs to another account");
                 }
-                self.expires = expires;
+                self.expires = admitted.expires;
             }
             Body::InviteCreate(_) => self.invite().await?,
             Body::InviteCancel(pb::InviteCancel { code }) => self.cancel_invite(&code).await?,
@@ -369,6 +394,8 @@ impl Client {
             }
             Body::Subscribe(pb::Subscribe { scope, .. }) => self.enter(scope).await?,
             Body::TextPublish(pb::TextPublish { scope, text }) => self.say(&scope, text).await?,
+            Body::DirectOpen(pb::DirectOpen { people }) => self.open_direct(&people).await?,
+            Body::DirectsRequest(_) => self.list_directs().await?,
             Body::KeepPublish(update) => self.keep(update).await?,
             Body::HistoryRequest(request) => self.show_history(request).await?,
             Body::RtcSignal(signal) if self.shared.relay.is_some() => {
@@ -465,6 +492,10 @@ impl Client {
         if self.scopes.len() == MAX_SCOPES {
             return refuse("too_many_scopes", "leave another scope first");
         }
+        let is_private = is_private(&scope);
+        if is_private && !self.people(&scope).await?.contains(&self.principal()) {
+            return refuse("not_allowed", "that is private");
+        }
         // Held to the end, so that no message comes before the event. Without
         // the store, they can at least talk.
         let mut history = self.history(&scope).await.unwrap_or_default();
@@ -474,7 +505,7 @@ impl Client {
         shared.hub.lock().unwrap().join(&scope, member, is_owner);
         if let Some(history) = &mut history {
             let event = pb::KeepEvent {
-                writable: is_owner,
+                writable: is_owner || is_private,
                 ..describe_keep(&scope, history)
             };
             self.member.outbox.send(0, Body::KeepEvent(event));
@@ -485,6 +516,9 @@ impl Client {
 
     async fn say(&self, scope: &str, text: String) -> Result<(), Refusal> {
         check_text(&text)?;
+        if is_inbox(scope) {
+            return refuse("not_allowed", "mention someone, or write to them");
+        }
         let hub = &self.shared.hub;
         // Before the store has to do anything for them.
         let is_there = self.scopes.contains(scope);
@@ -494,33 +528,166 @@ impl Client {
         };
         let id = &self.member.id;
         let event = hub.lock().unwrap().message(scope, id, text, now_ms())?;
+        // Those whom it reaches elsewhere may not know the sender either.
+        let event = pb::TextEvent {
+            user: self.member.user.to_vec().into(),
+            alias: self.member.alias.clone(),
+            ..event
+        };
+        let people = match is_private(scope) {
+            true => Some(self.people(scope).await?),
+            false => None,
+        };
+        let copy = event.clone();
         let keeps = history.as_mut().is_some_and(|it| it.keep().on);
         let news = match history.as_mut().filter(|_| keeps) {
             // Locked until everyone has it, so that numbers arrive in order.
-            Some(history) => {
-                let event = pb::TextEvent {
-                    user: self.member.user.to_vec().into(),
-                    alias: self.member.alias.clone(),
-                    ..event
-                };
-                or_unsaved(history.add(event).await)?
-            }
+            Some(history) => or_unsaved(history.add(event).await)?,
             None => vec![event],
         };
-        let hub = hub.lock().unwrap();
-        news.into_iter().for_each(|event| hub.say(event));
+        {
+            let hub = hub.lock().unwrap();
+            for event in news {
+                match &people {
+                    Some(people) => hub.tell_people(people, Body::TextEvent(event)),
+                    None => hub.say(event),
+                }
+            }
+        }
+        drop(history);
+        self.mention(copy, people).await;
+        Ok(())
+    }
+
+    /// Copies a message to those it mentions. It has been said already, so
+    /// failures are only for the log.
+    async fn mention(&self, event: pb::TextEvent, people: Option<People>) {
+        let (Some(directory), Some(histories)) = (&self.shared.directory, &self.shared.histories)
+        else {
+            return;
+        };
+        let handles = pb::mentions(&event.text).into_iter().take(MAX_MENTIONS);
+        for handle in handles {
+            let copied = async {
+                let Some(principal) = directory.find(handle).await? else {
+                    return Ok(());
+                };
+                let may_read = match &people {
+                    Some(people) => people.contains(&principal),
+                    None => self.shared.config.is_welcome(&principal.user),
+                };
+                if !may_read || principal == self.principal() {
+                    return Ok(());
+                }
+                let copy = pb::TextEvent {
+                    scope: principal.inbox(),
+                    origin: event.scope.clone(),
+                    ..event.clone()
+                };
+                let mut inbox = histories.open(&copy.scope, now_ms()).await?;
+                let news = match inbox.keep().on {
+                    true => inbox.add(copy).await?,
+                    false => vec![copy],
+                };
+                let hub = self.shared.hub.lock().unwrap();
+                for copy in news {
+                    hub.tell_people(std::slice::from_ref(&principal), Body::TextEvent(copy));
+                }
+                anyhow::Ok(())
+            };
+            if let Err(err) = copied.await {
+                eprintln!("cannot copy a message to {handle}: {err:#}");
+            }
+        }
+    }
+
+    fn principal(&self) -> Principal {
+        Principal::person(self.member.user)
+    }
+
+    fn directory(&self) -> Result<&Directory, Refusal> {
+        match &self.shared.directory {
+            None => refuse("no_store", "this server has nowhere to keep conversations"),
+            Some(_) if self.member.handle.is_empty() => {
+                refuse("no_handle", "you need an account with a name for that")
+            }
+            Some(directory) => Ok(directory),
+        }
+    }
+
+    /// Who may enter a private scope.
+    async fn people(&self, scope: &str) -> Result<People, Refusal> {
+        or_unsaved(self.directory()?.people(scope).await)
+    }
+
+    async fn open_direct(&self, handles: &[String]) -> Result<(), Refusal> {
+        let directory = self.directory()?;
+        if handles.len() >= MAX_PEOPLE {
+            let message = format!("a conversation has room for {MAX_PEOPLE} people");
+            return refuse("too_many_people", message);
+        }
+        let mut people = vec![self.principal()];
+        for handle in handles {
+            let found = or_unsaved(directory.find(handle).await)?;
+            let found = found.filter(|it| self.shared.config.is_welcome(&it.user));
+            let Some(found) = found else {
+                let message = format!("nobody here goes by @{handle}");
+                return refuse("unknown_person", message);
+            };
+            people.push(found);
+        }
+        if people.iter().all(|it| *it == people[0]) {
+            return refuse("nobody_else", "name someone to write to");
+        }
+        let (scope, people, is_new) = or_unsaved(directory.open(people).await)?;
+        let direct = Body::Direct(self.describe_direct(&scope).await?);
+        if is_new {
+            let hub = self.shared.hub.lock().unwrap();
+            hub.tell_people(&people, direct);
+        } else {
+            self.member.outbox.send(0, direct);
+        }
+        Ok(())
+    }
+
+    async fn describe_direct(&self, scope: &str) -> Result<pb::Direct, Refusal> {
+        let directory = self.directory()?;
+        let mut people = Vec::new();
+        for principal in &*self.people(scope).await? {
+            people.push(pb::Person {
+                user: principal.user.to_vec().into(),
+                handle: or_unsaved(directory.handle(principal).await)?,
+            });
+        }
+        let scope = scope.into();
+        Ok(pb::Direct { scope, people })
+    }
+
+    async fn list_directs(&self) -> Result<(), Refusal> {
+        let mut directs = Vec::new();
+        for scope in or_unsaved(self.directory()?.talks(&self.principal()).await)? {
+            let direct = self.describe_direct(&scope).await?;
+            // Opening one may have failed halfway.
+            if !direct.people.is_empty() {
+                directs.push(direct);
+            }
+        }
+        let list = Body::DirectList(pb::DirectList { directs });
+        self.member.outbox.send(0, list);
         Ok(())
     }
 
     async fn keep(&self, update: pb::KeepPublish) -> Result<(), Refusal> {
-        if !self.shared.config.is_owner(&self.member.user) {
-            return refuse("not_allowed", "only the server's owners may do that");
-        }
         let pb::KeepPublish {
             scope,
             keep,
             seconds,
         } = update;
+        // Whoever is in a private one may decide.
+        let is_private = is_private(&scope);
+        if !is_private && !self.shared.config.is_owner(&self.member.user) {
+            return refuse("not_allowed", "only the server's owners may do that");
+        }
         if !self.scopes.contains(&scope) {
             return refuse("not_subscribed", "enter that channel first");
         }
@@ -537,7 +704,7 @@ impl Client {
             let keep = Keep { on: keep, seconds };
             let result = history.set_keep(keep, now_ms()).await;
             let event = describe_keep(&scope, &mut history);
-            let is_owner = |user: &[u8; 32]| shared.config.is_owner(user);
+            let is_owner = |user: &[u8; 32]| is_private || shared.config.is_owner(user);
             shared.hub.lock().unwrap().tell_keep(&event, is_owner);
             result
         });

@@ -1,0 +1,252 @@
+//! Who can be mentioned and written to, and the conversations among them.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result, ensure};
+use beamspeak_store::Store;
+use sha2::{Digest, Sha256};
+
+use crate::hex;
+
+const DIRECT: &str = "direct/";
+const INBOX: &str = "inbox/";
+/// How many conversations to remember without asking the store.
+const MAX_KNOWN: usize = 1000;
+
+/// Someone with a handle: a person, or an agent of theirs.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Principal {
+    pub user: [u8; 32],
+    /// In lower case.
+    pub agent: Option<String>,
+}
+
+/// Everyone in a conversation, in order.
+pub type People = Arc<Vec<Principal>>;
+
+/// Whether only some people may enter this scope.
+pub fn is_private(scope: &str) -> bool {
+    scope.starts_with(DIRECT) || is_inbox(scope)
+}
+
+pub fn is_inbox(scope: &str) -> bool {
+    scope.starts_with(INBOX)
+}
+
+impl Principal {
+    pub fn person(user: [u8; 32]) -> Self {
+        Self { user, agent: None }
+    }
+
+    /// Where messages go that mention them.
+    pub fn inbox(&self) -> String {
+        format!("{INBOX}{}", self.key())
+    }
+
+    /// As a part of keys and scopes.
+    fn key(&self) -> String {
+        match &self.agent {
+            None => hex(&self.user),
+            Some(agent) => format!("{}-{agent}", hex(&self.user)),
+        }
+    }
+
+    fn parse(key: &str) -> Option<Self> {
+        let (user, agent) = match key.split_once('-') {
+            Some((user, agent)) => (user, Some(agent.to_string())),
+            None => (key, None),
+        };
+        let user = parse_user(user)?;
+        Some(Self { user, agent })
+    }
+}
+
+fn parse_user(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.is_ascii() {
+        return None;
+    }
+    let mut user = [0; 32];
+    for (index, byte) in user.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[2 * index..2 * index + 2], 16).ok()?;
+    }
+    Some(user)
+}
+
+/// What the server remembers about people, even while they are away.
+pub struct Directory {
+    store: Store,
+    /// By scope. Who is in one never changes.
+    known: Mutex<HashMap<String, People>>,
+}
+
+impl Directory {
+    pub fn new(store: Store) -> Self {
+        let known = Mutex::default();
+        Self { store, known }
+    }
+
+    /// Remembers the name that a user has now.
+    pub async fn meet(&self, user: &[u8; 32], name: &str) -> Result<()> {
+        let person = format!("person.{}", hex(user));
+        let handle = format!("handle.{}", name.to_ascii_lowercase());
+        for (key, value) in [(person, name.to_string()), (handle, hex(user))] {
+            if self.text(&key).await?.as_ref() != Some(&value) {
+                self.store.set(&key, value.as_bytes()).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn text(&self, key: &str) -> Result<Option<String>> {
+        let entry = self.store.get(key).await?;
+        let text = entry.map(|it| String::from_utf8(it.value));
+        text.transpose()
+            .with_context(|| format!("{key} is damaged"))
+    }
+
+    /// Whom a handle belongs to, if they were ever here.
+    pub async fn find(&self, handle: &str) -> Result<Option<Principal>> {
+        let (agent, name) = match handle.split_once('@') {
+            Some((agent, name)) => (Some(agent.to_ascii_lowercase()), name),
+            None => (None, handle),
+        };
+        let names = [Some(name), agent.as_deref()];
+        if !names.into_iter().flatten().all(beamspeak_protocol::is_name) {
+            return Ok(None);
+        }
+        let key = format!("handle.{}", name.to_ascii_lowercase());
+        let Some(user) = self.text(&key).await?.as_deref().and_then(parse_user) else {
+            return Ok(None);
+        };
+        // Someone else may have had it before.
+        let current = self.name(&user).await?;
+        if !current.is_some_and(|it| it.eq_ignore_ascii_case(name)) {
+            return Ok(None);
+        }
+        let principal = Principal { user, agent };
+        if principal.agent.is_some() {
+            let key = format!("agent.{}", principal.key());
+            if self.store.get(&key).await?.is_none() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(principal))
+    }
+
+    async fn name(&self, user: &[u8; 32]) -> Result<Option<String>> {
+        self.text(&format!("person.{}", hex(user))).await
+    }
+
+    /// What they are called now.
+    pub async fn handle(&self, principal: &Principal) -> Result<String> {
+        let name = self.name(&principal.user).await?.unwrap_or_default();
+        Ok(match &principal.agent {
+            Some(agent) => format!("{agent}@{name}"),
+            None => name,
+        })
+    }
+
+    /// The conversation of these people, and whether it is new.
+    pub async fn open(&self, mut people: Vec<Principal>) -> Result<(String, People, bool)> {
+        people.sort();
+        people.dedup();
+        let keys: Vec<_> = people.iter().map(Principal::key).collect();
+        let list = keys.join(" ");
+        let id = hex(&Sha256::digest(&list));
+        let scope = format!("{DIRECT}{id}");
+        let place = format!("direct.{id}");
+        let is_new = self.store.get(&place).await?.is_none();
+        if is_new {
+            // The conversation itself comes last, so that a failure before that
+            // is made good next time.
+            for key in &keys {
+                self.store.set(&format!("talk.{key}.{id}"), b"").await?;
+            }
+            self.store.set(&place, list.as_bytes()).await?;
+        }
+        Ok((scope, Arc::new(people), is_new))
+    }
+
+    /// Who may enter a private scope. Nobody if there is no such.
+    pub async fn people(&self, scope: &str) -> Result<People> {
+        if let Some(key) = scope.strip_prefix(INBOX) {
+            return Ok(Arc::new(Principal::parse(key).into_iter().collect()));
+        }
+        if let Some(people) = self.known.lock().unwrap().get(scope) {
+            return Ok(Arc::clone(people));
+        }
+        let id = scope.strip_prefix(DIRECT).unwrap_or_default();
+        if parse_user(id).is_none() {
+            return Ok(People::default());
+        }
+        let Some(list) = self.text(&format!("direct.{id}")).await? else {
+            return Ok(People::default());
+        };
+        let people: Option<Vec<_>> = list.split(' ').map(Principal::parse).collect();
+        let people = Arc::new(people.with_context(|| format!("{scope} is damaged"))?);
+        ensure!(!people.is_empty(), "{scope} is empty");
+        let mut known = self.known.lock().unwrap();
+        if known.len() >= MAX_KNOWN {
+            known.clear();
+        }
+        known.insert(scope.into(), Arc::clone(&people));
+        Ok(people)
+    }
+
+    /// The scopes of someone's conversations.
+    pub async fn talks(&self, principal: &Principal) -> Result<Vec<String>> {
+        let keys = self
+            .store
+            .keys(&format!("talk.{}", principal.key()))
+            .await?;
+        let id = |key: &String| Some(format!("{DIRECT}{}", key.rsplit('.').next()?));
+        Ok(keys.iter().filter_map(id).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn handles_follow_names() {
+        let directory = Directory::new(Store::memory().unwrap());
+        let (ann, bob) = (Principal::person([1; 32]), Principal::person([2; 32]));
+        directory.meet(&ann.user, "Ann").await.unwrap();
+        assert_eq!(directory.find("ANN").await.unwrap(), Some(ann.clone()));
+        assert_eq!(directory.find("bob").await.unwrap(), None);
+        assert_eq!(directory.find("claude@ann").await.unwrap(), None);
+        assert_eq!(directory.find("a.b").await.unwrap(), None);
+        directory.meet(&ann.user, "Anna").await.unwrap();
+        assert_eq!(directory.find("ann").await.unwrap(), None);
+        directory.meet(&bob.user, "ann").await.unwrap();
+        assert_eq!(directory.find("Ann").await.unwrap(), Some(bob));
+        assert_eq!(directory.handle(&ann).await.unwrap(), "Anna");
+    }
+
+    #[tokio::test]
+    async fn the_same_people_have_one_conversation() {
+        let store = Store::memory().unwrap();
+        let directory = Directory::new(store.clone());
+        let ann = Principal::person([1; 32]);
+        let agent = Principal {
+            agent: Some("claude-code".into()),
+            ..ann.clone()
+        };
+        let pair = vec![ann.clone(), agent.clone()];
+        let (scope, _, is_new) = directory.open(pair).await.unwrap();
+        assert!(is_new && is_private(&scope));
+        let again = vec![agent.clone(), ann.clone(), agent.clone()];
+        let (same, _, is_new) = directory.open(again).await.unwrap();
+        assert!(!is_new && same == scope);
+
+        let later = Directory::new(store);
+        assert_eq!(*later.people(&scope).await.unwrap(), [ann, agent.clone()]);
+        assert_eq!(later.talks(&agent).await.unwrap(), [scope]);
+        assert_eq!(*later.people(&agent.inbox()).await.unwrap(), [agent]);
+        for nobody in ["direct/", "direct/x", "inbox/", "inbox/é"] {
+            assert!(later.people(nobody).await.unwrap().is_empty());
+        }
+    }
+}

@@ -19,6 +19,15 @@ pub enum Trust {
     },
 }
 
+/// Whoever may log in.
+pub(crate) struct Admitted {
+    pub user: [u8; 32],
+    /// That of their account, for which the issuer of their pass vouches.
+    pub name: Option<String>,
+    /// When their pass does.
+    pub expires: Option<SystemTime>,
+}
+
 impl Trust {
     /// Who holds this key, if they may use this server, known to them as
     /// `address`. And until when, if their pass limits that.
@@ -27,10 +36,15 @@ impl Trust {
         key: &[u8; 32],
         address: &str,
         pass: &[u8],
-    ) -> Result<([u8; 32], Option<SystemTime>), Refusal> {
+    ) -> Result<Admitted, Refusal> {
+        let by_key = Admitted {
+            user: *key,
+            name: None,
+            expires: None,
+        };
         let issuers = match self {
-            Self::Anyone => return Ok((*key, None)),
-            Self::Only { keys, .. } if keys.contains(key) => return Ok((*key, None)),
+            Self::Anyone => return Ok(by_key),
+            Self::Only { keys, .. } if keys.contains(key) => return Ok(by_key),
             Self::Only { issuers, .. } => issuers,
         };
         if issuers.is_empty() {
@@ -40,7 +54,11 @@ impl Trust {
             return refuse("pass_required", "this server needs a pass");
         }
         match beamspeak_pass::check(pass, issuers, key, address, SystemTime::now()) {
-            Ok(holder) => Ok((holder.user, Some(holder.expires))),
+            Ok(holder) => Ok(Admitted {
+                user: holder.user,
+                name: holder.name,
+                expires: Some(holder.expires),
+            }),
             Err(Problem::Expired) => refuse("pass_expired", Problem::Expired.to_string()),
             Err(problem) => refuse("invalid_pass", problem.to_string()),
         }

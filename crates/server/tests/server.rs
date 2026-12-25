@@ -1122,3 +1122,153 @@ async fn channels_keep_messages_if_an_owner_says_so() {
     let refused = late.request(Body::HistoryRequest(elsewhere)).await;
     assert_eq!(refused.unwrap_err(), "not_subscribed");
 }
+
+#[tokio::test]
+async fn people_write_to_each_other_and_mention_each_other() {
+    let issuer = Issuer::from_seed([5; 32]);
+    let store = Store::memory().unwrap();
+    let config = || Config {
+        trust: Trust::Only {
+            keys: HashSet::new(),
+            issuers: vec![issuer.public_key()],
+        },
+        store: Some(store.clone()),
+        ..Default::default()
+    };
+    let url = start(config()).await;
+    let login = async |url: &str, account: u8, name: &str| {
+        let identity = Identity::generate().unwrap();
+        let expires = SystemTime::now() + Duration::from_secs(60);
+        let holder = Some(([account; 32], name));
+        let pass = issuer.issue(identity.public_key(), holder, &[url], expires);
+        let mut client = Client::connect(url).await;
+        let hello = client.hello(&identity).await;
+        client
+            .send(proof_with_pass(url, &identity, &hello, &pass))
+            .await;
+        let Some(Body::SessionReady(ready)) = client.next().await else {
+            panic!("not let in");
+        };
+        (client, ready)
+    };
+    let open = |people: &[&str]| {
+        let people = people.iter().map(|it| it.to_string()).collect();
+        Body::DirectOpen(pb::DirectOpen { people })
+    };
+    let acked = async |client: &mut Client| {
+        client
+            .until(|body| matches!(body, Body::Ack(_)).then_some(()))
+            .await;
+    };
+    let direct = async |client: &mut Client| {
+        client
+            .until(|body| match body {
+                Body::Direct(direct) => Some(direct),
+                _ => None,
+            })
+            .await
+    };
+    let history = async |client: &mut Client, scope: &str| {
+        let scope = scope.into();
+        let request = pb::HistoryRequest {
+            scope,
+            ..Default::default()
+        };
+        client.send(Body::HistoryRequest(request)).await;
+        let messages = client
+            .until(|body| match body {
+                Body::History(history) => Some(history.messages),
+                _ => None,
+            })
+            .await;
+        acked(client).await;
+        messages
+    };
+
+    let (mut ann, ready) = login(&url, 1, "Ann").await;
+    assert_eq!(ready.handle, "Ann");
+    let (mut bob, bob_ready) = login(&url, 2, "Bob").await;
+    let (mut eve, _) = login(&url, 3, "Eve").await;
+    let (mut nameless, ready) = login(&url, 4, "").await;
+    assert!(ready.handle.is_empty() && ready.inbox.is_empty());
+    let refused = nameless.request(open(&["Ann"])).await.unwrap_err();
+    assert_eq!(refused, "no_handle");
+    for (people, code) in [
+        (&["Zoe"][..], "unknown_person"),
+        (&["claude@Bob"], "unknown_person"),
+        (&["Ann"], "nobody_else"),
+        (&["Bob"; 10], "too_many_people"),
+    ] {
+        assert_eq!(ann.request(open(people)).await.unwrap_err(), code);
+    }
+
+    ann.send(open(&["bob"])).await;
+    let talk = direct(&mut ann).await;
+    acked(&mut ann).await;
+    let handles: Vec<_> = talk.people.iter().map(|it| &*it.handle).collect();
+    assert_eq!(handles, ["Ann", "Bob"]);
+    assert_eq!(direct(&mut bob).await, talk);
+    let scope = &*talk.scope;
+    ann.request(subscribe(scope)).await.unwrap();
+    assert_eq!(
+        eve.request(subscribe(scope)).await.unwrap_err(),
+        "not_allowed"
+    );
+    assert_eq!(
+        eve.request(text(scope, "hi")).await.unwrap_err(),
+        "not_in_scope"
+    );
+    assert_eq!(
+        eve.request(subscribe(&bob_ready.inbox)).await.unwrap_err(),
+        "not_allowed"
+    );
+    assert_eq!(
+        eve.request(subscribe("direct/x")).await.unwrap_err(),
+        "not_allowed"
+    );
+
+    // It reaches Bob although he has not entered. Eve does not hear of it even
+    // though it mentions her.
+    ann.request(text(scope, "psst, not @Eve")).await.unwrap();
+    let heard = bob.text().await;
+    assert_eq!((&*heard.scope, &*heard.handle), (scope, "Ann"));
+    assert!(heard.number > 0 && heard.expires_ms > 0);
+
+    ann.request(subscribe("lobby")).await.unwrap();
+    ann.request(text("lobby", "@bob and @eve, and @Ann, look"))
+        .await
+        .unwrap();
+    let copy = bob.text().await;
+    assert_eq!((&copy.scope, &*copy.origin), (&bob_ready.inbox, "lobby"));
+    assert_eq!(eve.text().await.origin, "lobby");
+
+    // All of it is there later, for those whom it concerns.
+    let url = start(config()).await;
+    let (mut bob, _) = login(&url, 2, "Bobby").await;
+    bob.send(Body::DirectsRequest(pb::DirectsRequest {})).await;
+    let list = bob
+        .until(|body| match body {
+            Body::DirectList(list) => Some(list.directs),
+            _ => None,
+        })
+        .await;
+    acked(&mut bob).await;
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].people[1].handle, "Bobby");
+    bob.request(subscribe(scope)).await.unwrap();
+    assert_eq!(history(&mut bob, scope).await, [heard]);
+    bob.request(subscribe(&bob_ready.inbox)).await.unwrap();
+    assert_eq!(history(&mut bob, &bob_ready.inbox).await, [copy]);
+    assert_eq!(
+        bob.request(text(&bob_ready.inbox, "me")).await.unwrap_err(),
+        "not_allowed"
+    );
+
+    // Either of them decides how long it is kept.
+    let forget = pb::KeepPublish {
+        scope: scope.into(),
+        ..Default::default()
+    };
+    bob.request(Body::KeepPublish(forget)).await.unwrap();
+    assert!(history(&mut bob, scope).await.is_empty());
+}

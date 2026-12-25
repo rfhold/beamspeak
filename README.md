@@ -109,7 +109,11 @@ A shorter limit also deletes older messages, and "Not kept" deletes all of them.
 A longer one applies only to messages from then on. Captions and what people say
 nearby in the 3D client are never kept.
 
-Whoever runs the server can read what it keeps.
+On servers with accounts and a store, `@NAME` in a message leaves a copy with
+that person, and people can write to each other in private, up to ten at once.
+Both are kept for 30 days unless those whom it concerns choose otherwise.
+
+Whoever runs the server can read what it keeps, private or not.
 
 ## Several servers
 

@@ -80,6 +80,11 @@ is a SQLite file, or a bucket in NATS JetStream for several machines.
   done, so that it is finished after a crash.
 - **Kept messages name their author** as they were called then, since they may be
   gone.
+- **Private conversations are channels** whose name starts with `direct/`, and
+  what mentions someone is in one that starts with `inbox/`. Only the server
+  makes them, and it lets in only those whom they belong to. The same people
+  always get the same one. What is said there reaches them wherever they are.
+- **A mention is a copy**, made only for people who could have read the original.
 - **The files of earlier versions are only read**, once, into a new store.
 - **A lease says who is active**, if the store is shared. Its holder stops a few
   seconds before anyone else can get it, and passes it on when asked to stop.
@@ -263,6 +268,7 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 | The store, alike on SQLite and three NATS servers | `scripts/test-nats.sh` |
 | No confirmed write is lost when the leading NATS server is killed | `scripts/test-failover.sh` |
 | Kept messages: pages, limits, catching up, who may change what | `crates/server/src/history.rs`, `crates/server/tests/server.rs`, `crates/core/src/session.rs`, `tests/browser/accounts.mjs`, `crates/desktop/tests/window.rs` |
+| Private conversations and mentions: who may read them, and that they last | `crates/server/src/people.rs`, `crates/server/tests/server.rs` |
 | Taking over from a killed server and NATS server, and from one that stops: reconnecting, voice, every message that was seen is kept once and in order | `scripts/test-standby.sh` |
 | Backups: fetching, restoring onto NATS, refusing broken ones and stores in use | `scripts/test-backup.sh`, `crates/store/tests/store.rs` |
 | An invite link and an alias in Firefox | `scripts/test-browser.sh` |

@@ -86,6 +86,42 @@ pub fn is_name(text: &str) -> bool {
         && ends(text.as_bytes().last())
 }
 
+/// The handles that a text mentions, without the `@` in front: `NAME` for a
+/// person, `AGENT@NAME` for an agent of theirs.
+pub fn mentions(text: &str) -> Vec<&str> {
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    // Up to the end of the name that starts at `from`.
+    let name = |from: usize| {
+        let rest = &text[from..];
+        let word = &rest[..rest.find(|c| !part(c)).unwrap_or(rest.len())];
+        let word = word.trim_end_matches(['-', '_']);
+        is_name(word).then_some(from + word.len())
+    };
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(at) = text[from..].find('@') {
+        let start = from + at + 1;
+        from = start;
+        // Not in the middle of an email address.
+        if text[..start - 1].ends_with(|c: char| c.is_alphanumeric() || c == '@') {
+            continue;
+        }
+        let Some(mut end) = name(start) else {
+            continue;
+        };
+        if text[end..].starts_with('@')
+            && let Some(owner) = name(end + 1)
+        {
+            end = owner;
+        }
+        from = end;
+        if !found.contains(&&text[start..end]) {
+            found.push(&text[start..end]);
+        }
+    }
+    found
+}
+
 /// The part of a server's URL that logins are bound to: `host:port`.
 ///
 /// Turns down anything unusual, so that this cannot see another host in a URL
@@ -178,6 +214,20 @@ mod tests {
         let long = "a".repeat(33);
         for bad in ["", "a", "a b", "a.b", "a@b", "-ab", "ab-", "Zoë", &long] {
             assert!(!is_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn mentions_are_found_in_text() {
+        for (text, expected) in [
+            ("@rfhold: look", vec!["rfhold"]),
+            ("ask @claude@rfhold, or @Ann.", vec!["claude@rfhold", "Ann"]),
+            ("(@ann) @ann", vec!["ann"]),
+            ("mail me@example.com", vec![]),
+            ("@ @a @@ann é@ann", vec![]),
+            ("@ann-- and @ann@", vec!["ann"]),
+        ] {
+            assert_eq!(mentions(text), expected, "{text}");
         }
     }
 }

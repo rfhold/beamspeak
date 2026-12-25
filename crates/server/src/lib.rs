@@ -12,6 +12,7 @@ pub mod gateway;
 mod history;
 mod hub;
 mod members;
+mod people;
 mod trust;
 
 use std::collections::HashSet;
@@ -32,6 +33,8 @@ use gateway::Gateway;
 use history::Histories;
 use hub::Hub;
 pub use members::Members;
+use people::Directory;
+use trust::Admitted;
 pub use trust::Trust;
 
 #[derive(Clone, Default)]
@@ -114,25 +117,26 @@ impl Config {
         }
     }
 
-    /// Who holds this key, if they may use this server. And until when, if that
-    /// is limited. This may use up their invite.
+    /// Who holds this key, if they may use this server. This may use up their
+    /// invite.
     async fn admit(
         &self,
         key: &[u8; 32],
         address: &str,
         pass: &[u8],
         invite: &str,
-    ) -> Result<([u8; 32], Option<SystemTime>), Refusal> {
-        let (user, expires) = self.trust.admit(key, address, pass)?;
-        if !self.is_welcome(&user) {
+    ) -> Result<Admitted, Refusal> {
+        let admitted = self.trust.admit(key, address, pass)?;
+        let user = &admitted.user;
+        if !self.is_welcome(user) {
             let Some(members) = self.members.as_ref().filter(|_| !invite.is_empty()) else {
                 return refuse("invite_required", "you need an invite to this server");
             };
-            if let Err(err) = members.redeem(invite, &user, SystemTime::now()).await {
+            if let Err(err) = members.redeem(invite, user, SystemTime::now()).await {
                 return refuse("invalid_invite", err.to_string());
             }
         }
-        Ok((user, expires))
+        Ok(admitted)
     }
 
     fn is_welcome(&self, user: &[u8; 32]) -> bool {
@@ -170,6 +174,8 @@ struct Shared {
     /// same order.
     saving: tokio::sync::Mutex<()>,
     histories: Option<Histories>,
+    /// Only with a store, as people are written to while they are away.
+    directory: Option<Directory>,
 }
 
 impl Shared {
@@ -239,6 +245,7 @@ impl Server {
             last_voice_id: AtomicU32::new(0),
             saving: Default::default(),
             histories: config.store.clone().map(Histories::new),
+            directory: config.store.clone().map(Directory::new),
             config,
             hub: Mutex::new(hub),
         };

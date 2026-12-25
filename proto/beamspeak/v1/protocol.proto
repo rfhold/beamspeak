@@ -44,6 +44,10 @@ message Envelope {
     HistoryRequest history_request = 44;
     History history = 45;
     Heartbeat heartbeat = 46;
+    DirectOpen direct_open = 47;
+    Direct direct = 48;
+    DirectsRequest directs_request = 49;
+    DirectList direct_list = 50;
   }
 }
 
@@ -135,6 +139,42 @@ message SessionReady {
   bool can_invite = 5;
   // Who the server takes the recipient for, as in PresenceEvent.
   bytes user = 6;
+  // As in Person. Empty for those who cannot be mentioned or written to.
+  string handle = 7;
+  // The scope with messages that mention the recipient. Only they can enter it.
+  // Empty without a handle.
+  string inbox = 8;
+}
+
+// Someone who can be mentioned as "@" and their handle.
+message Person {
+  // As in PresenceEvent.
+  bytes user = 1;
+  // The name of their account, or AGENT@NAME for an agent of theirs. The server
+  // vouches for it.
+  string handle = 2;
+}
+
+// Asks for the conversation of the sender with these people, by handle. There
+// is one for each set of people. Answered with a Direct.
+message DirectOpen {
+  repeated string people = 1;
+}
+
+// A conversation that only these people can enter, read and change. Messages
+// reach them wherever they are.
+message Direct {
+  string scope = 1;
+  // Including the recipient.
+  repeated Person people = 2;
+}
+
+// Asks for all conversations of the sender. Answered with one DirectList. Later
+// ones follow as they are opened.
+message DirectsRequest {}
+
+message DirectList {
+  repeated Direct directs = 1;
 }
 
 // What others should call the sender. Lasts as long as the connection.
@@ -223,14 +263,19 @@ message TextEvent {
   // after the one before. Zero if this one is not kept.
   uint64 number = 6;
   // Who wrote it and their alias then, as in PresenceEvent, since they may be
-  // gone. Only for messages that are kept.
+  // gone. Only for messages that are kept, or that reach people elsewhere.
   bytes user = 7;
   string alias = 8;
   // When it will be deleted, in Unix time in milliseconds. Zero for never.
   int64 expires_ms = 9;
+  // As in Person, for those who have one.
+  string handle = 10;
+  // The scope where it was said, if this is a copy for someone it mentions.
+  string origin = 11;
 }
 
-// Decides which messages a scope keeps, for owners of the server.
+// Decides which messages a scope keeps, for owners of the server, or for those
+// whom a conversation or inbox belongs to.
 message KeepPublish {
   string scope = 1;
   // Without this, messages reach only those who are there, and any that were
@@ -355,6 +400,8 @@ message PresenceEvent {
   bytes user = 4;
   // As in Profile.
   string alias = 5;
+  // As in Person, for those who have one.
+  string handle = 6;
 }
 
 // Has this server connect to another one on the client's behalf, so that the

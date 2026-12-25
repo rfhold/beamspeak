@@ -13,6 +13,7 @@ use tokio_tungstenite::tungstenite::Message as Frame;
 use uuid::Uuid;
 
 use crate::connection::{Refusal, refuse};
+use crate::people::Principal;
 
 const OUTBOX_CAPACITY: usize = 1024;
 const TUNNEL_CAPACITY: usize = 64;
@@ -88,6 +89,8 @@ pub struct Member {
     pub outbox: Outbox,
     /// Their account, or else their key.
     pub user: [u8; 32],
+    /// What others can mention them by. Empty for none.
+    pub handle: String,
     /// The relay's number for them.
     pub voice_id: PlayerId,
     /// What others should call them. May be empty.
@@ -104,6 +107,7 @@ impl Member {
             id,
             outbox,
             user,
+            handle: String::new(),
             voice_id,
             alias: String::new(),
             stream_id: None,
@@ -124,6 +128,7 @@ impl Member {
             present,
             user: self.user.to_vec().into(),
             alias: self.alias.clone(),
+            handle: self.handle.clone(),
         })
     }
 
@@ -171,6 +176,8 @@ pub struct Hub {
 
 struct Client {
     user: [u8; 32],
+    /// Whether others can write to them.
+    has_handle: bool,
     outbox: Outbox,
 }
 
@@ -198,6 +205,7 @@ impl Hub {
         }
         let client = Client {
             user: member.user,
+            has_handle: !member.handle.is_empty(),
             outbox: member.outbox.clone(),
         };
         self.clients.insert(member.id.clone(), client);
@@ -359,8 +367,9 @@ impl Hub {
         text: String,
         now_ms: i64,
     ) -> Result<pb::TextEvent, Refusal> {
-        self.member(name, id)?;
+        let handle = self.member(name, id)?.handle.clone();
         Ok(pb::TextEvent {
+            handle,
             scope: name.into(),
             event_id: Uuid::new_v4().to_string(),
             participant_id: id.into(),
@@ -373,6 +382,16 @@ impl Hub {
     pub fn say(&self, event: pb::TextEvent) {
         if let Some(scope) = self.scopes.get(&event.scope) {
             scope.tell_all(Body::TextEvent(event));
+        }
+    }
+
+    /// Tells these people, in whichever scopes they are.
+    pub fn tell_people(&self, people: &[Principal], body: Body) {
+        let frame = encode(0, body);
+        for client in self.clients.values().filter(|it| it.has_handle) {
+            if people.contains(&Principal::person(client.user)) {
+                client.outbox.push(frame.clone());
+            }
         }
     }
 

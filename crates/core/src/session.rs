@@ -2168,6 +2168,7 @@ mod tests {
             present,
             user: vec![key; 32].into(),
             alias: alias.into(),
+            ..Default::default()
         };
         session.presence(present("b", 0xbb, "Bob", true));
         session.presence(present("c", 0xcc, "ann", true));
