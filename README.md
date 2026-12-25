@@ -269,7 +269,8 @@ though not what is on it. Calls and the tower do not exclude each other: if you
 are in voice, people nearby hear you while you talk on the phone, and you hear
 them.
 
-Whoever is not in voice wears ear muffs, as they hear nobody.
+Whoever is not in voice has a red, crossed out speaker over their head, as they
+hear nobody.
 
 On phones, a thumbstick walks, pushing far beyond it runs, and two fingers zoom.
 

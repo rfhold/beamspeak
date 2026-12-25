@@ -5,7 +5,8 @@ use beamspeak_tower::{FLOOR_HEIGHT, FRONT, LIFT_EDGE};
 use bevy::prelude::*;
 use bevy::ui::UiSystems;
 
-use crate::look::{Fonts, MUTED, PANEL, RAISED, SYSTEM, TEXT, name_color};
+use crate::hud::show_dots;
+use crate::look::{FAILED, Fonts, MUTED, PANEL, RAISED, SYSTEM, TEXT, name_color};
 use crate::world::{Person, Player, in_earshot};
 
 /// Text on screen keeps its shape, so signs change size only in steps.
@@ -15,7 +16,7 @@ const BUBBLE_WIDTH: f32 = 280.0;
 const MARGIN: f32 = 12.0;
 
 pub fn plugin(app: &mut App) {
-    app.add_systems(Update, (show_signs, show_names, show_remarks))
+    app.add_systems(Update, (show_signs, show_names, show_deaf, show_remarks))
         .add_systems(
             PostUpdate,
             place
@@ -48,6 +49,22 @@ impl Label {
 /// Names that would cover each other are stacked.
 const NAME_SIZE: Vec2 = Vec2::new(74.0, 21.0);
 
+/// A crossed out speaker, over who is not in voice and so hears nobody.
+const DEAF: [&str; 9] = [
+    "....#......",
+    "...##......",
+    "..###.#...#",
+    "#####..#.#.",
+    "#####...#..",
+    "#####..#.#.",
+    "..###.#...#",
+    "...##......",
+    "....#......",
+];
+const DEAF_PITCH: f32 = 4.0;
+/// With the space below it.
+const DEAF_HEIGHT: f32 = DEAF.len() as f32 * DEAF_PITCH + 4.0;
+
 /// Follows something in the tower across the screen.
 #[derive(Component)]
 struct Follows {
@@ -61,6 +78,10 @@ struct Follows {
 
 #[derive(Component)]
 struct NameOf(Entity);
+
+/// The crossed out speaker over a name.
+#[derive(Component)]
+struct DeafSign(Entity);
 
 #[derive(Component)]
 struct Bubble(Entity);
@@ -158,8 +179,36 @@ fn show_names(
                         fonts.bold(13.0),
                         TextColor(color),
                         TextLayout::no_wrap(),
-                    ));
+                    ))
+                    .with_children(|name| {
+                        let width = DEAF[0].len() as f32 * DEAF_PITCH;
+                        let picture = Node {
+                            position_type: PositionType::Absolute,
+                            left: percent(50),
+                            bottom: percent(100),
+                            width: px(width),
+                            height: px(DEAF_HEIGHT),
+                            margin: UiRect::left(px(-width / 2.0)),
+                            ..default()
+                        };
+                        let lit = DEAF.iter().enumerate().flat_map(|(row, dots)| {
+                            let columns = dots.match_indices('#');
+                            columns.map(move |(column, _)| (row, column))
+                        });
+                        name.spawn((DeafSign(entity), picture, Visibility::Hidden))
+                            .with_children(|it| show_dots(it, DEAF_PITCH, FAILED, lit));
+                    });
             });
+    }
+}
+
+fn show_deaf(people: Query<&Person>, mut signs: Query<(&DeafSign, &mut Visibility)>) {
+    for (DeafSign(person), mut visibility) in &mut signs {
+        let is_deaf = (people.get(*person)).is_ok_and(|person| !person.member.in_voice);
+        visibility.set_if_neq(match is_deaf {
+            true => Visibility::Inherited,
+            false => Visibility::Hidden,
+        });
     }
 }
 
@@ -202,6 +251,11 @@ fn show_remarks(
             size: None,
             stays_visible: true,
         };
+        let below = if person.member.in_voice {
+            0.0
+        } else {
+            DEAF_HEIGHT
+        };
         commands
             .spawn((Bubble(entity), follows, anchor(), Visibility::Hidden))
             .with_children(|anchor| {
@@ -209,6 +263,7 @@ fn show_remarks(
                     .spawn((
                         Node {
                             max_width: px(BUBBLE_WIDTH),
+                            margin: UiRect::bottom(px(below)),
                             padding: UiRect::axes(px(11), px(7)),
                             border: UiRect::all(px(1)),
                             border_radius: BorderRadius::all(px(12)),
@@ -250,8 +305,10 @@ fn place(
         &Children,
     )>,
     mut fonts: Query<&mut TextFont>,
+    people: Query<&Person>,
 ) {
-    let mut names: Vec<Vec2> = Vec::new();
+    // Each with the height of what is there.
+    let mut names: Vec<(Vec2, f32)> = Vec::new();
     let (camera, eye) = *camera;
     let Some(window) = camera.logical_viewport_size() else {
         return;
@@ -295,11 +352,17 @@ fn place(
             }
         }
         if follows.size.is_none() && !follows.stays_visible {
-            let covers = |a: Vec2, b: Vec2| (a - b).abs().cmplt(NAME_SIZE).all();
-            while let Some(other) = names.iter().find(|other| covers(**other, place)) {
-                place.y = other.y - NAME_SIZE.y - 1.0;
+            let is_deaf = (people.get(follows.target)).is_ok_and(|it| !it.member.in_voice);
+            let height = NAME_SIZE.y + if is_deaf { DEAF_HEIGHT } else { 0.0 };
+            let covers = |(other, its_height): &(Vec2, f32), place: Vec2| {
+                (other.x - place.x).abs() < NAME_SIZE.x
+                    && place.y - height < other.y
+                    && other.y - its_height < place.y
+            };
+            while let Some((other, its_height)) = names.iter().find(|it| covers(it, place)) {
+                place.y = other.y - its_height - 1.0;
             }
-            names.push(place);
+            names.push((place, height));
         }
         visibility.set_if_neq(Visibility::Inherited);
         // Unlike a change to the node, this needs no new layout. Whole pixels

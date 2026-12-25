@@ -462,20 +462,31 @@ pub fn show_face(parent: &mut ChildSpawnerCommands, name: &str) {
         flex_shrink: 0.0,
         ..default()
     };
-    parent.spawn(picture).with_children(|picture| {
-        for (row, dots) in name_dots(name).iter().enumerate() {
-            for (column, _) in dots.iter().enumerate().filter(|(_, lit)| **lit) {
-                picture
-                    .spawn(dot(3.2, name_color(name)))
-                    .entry::<Node>()
-                    .and_modify(move |mut node| {
-                        node.position_type = PositionType::Absolute;
-                        node.left = px(column as f32 * PITCH + 0.4);
-                        node.top = px(row as f32 * PITCH + 0.4);
-                    });
-            }
-        }
-    });
+    let dots = name_dots(name);
+    let cells = (0..NAME_DOTS).flat_map(|row| (0..NAME_DOTS).map(move |column| (row, column)));
+    let lit = cells.filter(|&(row, column)| dots[row][column]);
+    parent
+        .spawn(picture)
+        .with_children(|picture| show_dots(picture, PITCH, name_color(name), lit));
+}
+
+/// Dots at these rows and columns. Those on whole pixels do not run together.
+pub fn show_dots(
+    picture: &mut ChildSpawnerCommands,
+    pitch: f32,
+    color: Color,
+    lit: impl Iterator<Item = (usize, usize)>,
+) {
+    for (row, column) in lit {
+        picture
+            .spawn(dot(pitch - 1.0, color))
+            .entry::<Node>()
+            .and_modify(move |mut node| {
+                node.position_type = PositionType::Absolute;
+                node.left = px(column as f32 * pitch);
+                node.top = px(row as f32 * pitch);
+            });
+    }
 }
 
 /// Why the user cannot go where they seem to be going.

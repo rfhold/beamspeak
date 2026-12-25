@@ -1,13 +1,11 @@
 //! What people look like.
 
-use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::f32::consts::{FRAC_PI_2, TAU};
 
 use beamspeak_core::{NAME_DOTS, name_dots, voice_level};
 use bevy::prelude::*;
 
-use crate::look::{
-    Dotted, LINE, MUTED, PLATE, Paint, SYSTEM, YOU, glowing, matte, name_color, part,
-};
+use crate::look::{Dotted, LINE, PLATE, Paint, SYSTEM, YOU, glowing, matte, name_color, part};
 use crate::phone::Phone;
 use crate::world::{Person, Player};
 
@@ -19,7 +17,7 @@ const NECK: f32 = 1.06;
 
 pub fn plugin(app: &mut App) {
     app.init_resource::<Shared>()
-        .add_systems(Update, (dress, show_speaking, show_muffs, animate, pulse));
+        .add_systems(Update, (dress, show_speaking, animate, pulse));
 }
 
 /// How wide a face is, and the space between its dots.
@@ -36,11 +34,9 @@ struct Shared {
     ring: Handle<Mesh>,
     device: Handle<Mesh>,
     screen: Handle<Mesh>,
-    muffs: Handle<Mesh>,
     unlit: Handle<Paint>,
     speaking: Handle<Paint>,
     own: Handle<Paint>,
-    wool: Handle<Paint>,
 }
 
 impl FromWorld for Shared {
@@ -57,7 +53,6 @@ impl FromWorld for Shared {
         let ring = meshes.add(balls(0.045, around));
         let device = meshes.add(Cuboid::new(0.24, 0.4, 0.035));
         let screen = meshes.add(Cuboid::new(0.24, 0.4, 0.025));
-        let muffs = meshes.add(ear_muffs());
         let mut materials = world.resource_mut::<Assets<Paint>>();
         Self {
             torso,
@@ -66,11 +61,9 @@ impl FromWorld for Shared {
             ring,
             device,
             screen,
-            muffs,
             unlit: materials.add(glowing(LINE, 0.5)),
             speaking: materials.add(glowing(SYSTEM, 3.0)),
             own: materials.add(glowing(YOU, 1.2)),
-            wool: materials.add(matte(MUTED)),
         }
     }
 }
@@ -88,19 +81,6 @@ fn face(is_lit: impl Fn(usize, usize) -> bool) -> impl Iterator<Item = Vec3> {
 fn balls(radius: f32, places: impl Iterator<Item = Vec3>) -> Mesh {
     let ball = Sphere::new(radius).mesh().uv(12, 8);
     merged(places.map(|at| ball.clone().translated_by(at)))
-}
-
-/// Around the middle of a head.
-fn ear_muffs() -> Mesh {
-    const REACH: f32 = FACE / 2.0 + 0.07;
-    let band = Torus::new(REACH - 0.025, REACH + 0.025).mesh();
-    let band = band.angle_range(0.0..=PI).build();
-    let band = band.rotated_by(Quat::from_rotation_x(-FRAC_PI_2));
-    let cup = Capsule3d::new(0.07, 0.0).mesh().build();
-    let cup = cup.scaled_by(Vec3::new(2.3, 1.0, 2.3));
-    let cup = cup.rotated_by(Quat::from_rotation_z(FRAC_PI_2));
-    let cups = [-REACH, REACH].map(|x| cup.clone().translated_by(Vec3::X * x));
-    merged([band].into_iter().chain(cups))
 }
 
 /// Upright, facing forward.
@@ -131,8 +111,6 @@ struct Figure {
     head: Entity,
     /// The phone in their hands.
     device: Entity,
-    /// Worn by who is not in voice, and so hears nobody.
-    muffs: Entity,
     ring: Entity,
     facing: Quat,
     /// From 0 to 1, how much they are bent over the phone.
@@ -184,9 +162,7 @@ fn dress(
             device.spawn(piece(&shared.device, &skin, 0.0, 0.0));
             device.spawn(piece(&shared.screen, &shared.own, 0.0, -0.03));
         });
-        let muffs = piece(&shared.muffs, &shared.wool, 1.38 - NECK, 0.0);
-        let muffs = commands.spawn((muffs, Visibility::Hidden)).id();
-        commands.entity(head).add_children(&[device, muffs]);
+        commands.entity(head).add_child(device);
         commands.entity(body).add_child(head);
         let ring = commands
             .spawn((
@@ -201,7 +177,6 @@ fn dress(
             body,
             head,
             device,
-            muffs,
             ring,
             facing: Quat::IDENTITY,
             hunch: 0.0,
@@ -235,17 +210,6 @@ fn show_speaking(
         } else {
             shared.own.clone()
         };
-    }
-}
-
-fn show_muffs(people: Query<(&Person, &Figure)>, mut muffs: Query<&mut Visibility>) {
-    for (person, figure) in &people {
-        if let Ok(mut muffs) = muffs.get_mut(figure.muffs) {
-            muffs.set_if_neq(match person.member.in_voice {
-                true => Visibility::Hidden,
-                false => Visibility::Inherited,
-            });
-        }
     }
 }
 
