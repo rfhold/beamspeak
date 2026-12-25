@@ -38,7 +38,7 @@ interface Server {
   port: number;
   /** The tower it starts with. Its owner rearranges it from the 3D client. */
   tower: { left?: Site; right?: Site }[];
-  /** Servers through which people may come. Each of them can act as its users here. */
+  /** Other servers through which people may come. Each of them can act as its users here. */
   gateways: string[];
   flags: string[];
 }
@@ -60,7 +60,7 @@ const servers: Server[] = [
       { left: site("private", "Private"), right: site("public", "Public") },
       { left: site("thinktank", "Think Tank") },
     ],
-    gateways: ["private"],
+    gateways: [],
     flags: [],
   },
   {
@@ -190,7 +190,9 @@ const serverPlace = ({ name }: Server) => place(name, `/var/lib/beamspeak/${name
 const accountsPlace = place("accounts", "/var/lib/beamspeak-accounts/accounts.sqlite");
 const serverFlags = (machine: Machine, server: Server) => [
   listen(machine, server.port), `--public-url=${url(server.name)}`,
-  `--accounts=https://${accountsHost}`, ...server.gateways.map(it => `--trust-gateway=${url(it)}`),
+  `--accounts=https://${accountsHost}`,
+  // The 3D client enters every server in the tower through its home, even that one.
+  ...[server.name, ...server.gateways].map(it => `--trust-gateway=${url(it)}`),
   `--store=${serverPlace(server)}`,
   // Only people with an invite may enter. Both files matter only until there is a store.
   `--members=/var/lib/beamspeak/${server.name}/members`,
