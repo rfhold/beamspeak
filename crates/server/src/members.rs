@@ -1,6 +1,6 @@
 //! Who was let in with an invite, kept in a file.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
+use beamspeak_protocol::clean_alias;
 
 use crate::hex;
 use crate::trust::parse_key;
@@ -24,10 +25,13 @@ pub struct Members {
     list: Mutex<List>,
 }
 
+/// With the alias each used last. Empty if there was none.
+pub(crate) type Users = HashMap<[u8; 32], String>;
+
 #[derive(Debug, Clone, Default, PartialEq)]
 struct List {
-    members: HashSet<[u8; 32]>,
-    owners: HashSet<[u8; 32]>,
+    members: Users,
+    owners: Users,
     invites: HashMap<String, Invite>,
 }
 
@@ -58,11 +62,50 @@ impl Members {
 
     pub(crate) fn contains(&self, user: &[u8; 32]) -> bool {
         let list = self.list.lock().unwrap();
-        list.members.contains(user) || list.owners.contains(user)
+        list.members.contains_key(user) || list.owners.contains_key(user)
     }
 
     pub(crate) fn is_owner(&self, user: &[u8; 32]) -> bool {
-        self.list.lock().unwrap().owners.contains(user)
+        self.list.lock().unwrap().owners.contains_key(user)
+    }
+
+    /// The members and the owners.
+    pub(crate) fn users(&self) -> (Users, Users) {
+        let list = self.list.lock().unwrap();
+        (list.members.clone(), list.owners.clone())
+    }
+
+    /// Unused codes with when they expire. Leaves out those that make owners.
+    pub(crate) fn invites(&self, now: SystemTime) -> Vec<(String, SystemTime)> {
+        let list = self.list.lock().unwrap();
+        let usable = |invite: &Invite| !invite.owner && invite.expires > seconds(now);
+        let invites = list.invites.iter().filter(|(_, invite)| usable(invite));
+        invites
+            .map(|(code, invite)| {
+                let expires = UNIX_EPOCH + Duration::from_secs(invite.expires);
+                (code.clone(), expires)
+            })
+            .collect()
+    }
+
+    /// Remembers what a member is called, for when they are not there.
+    pub(crate) fn set_alias(&self, user: &[u8; 32], alias: &str, now: SystemTime) -> Result<()> {
+        let known = |list: &List| {
+            let users = [&list.members, &list.owners];
+            users.iter().find_map(|users| users.get(user).cloned())
+        };
+        let old = known(&self.list.lock().unwrap());
+        if alias.is_empty() || old.is_none_or(|old| old == alias) {
+            return Ok(());
+        }
+        self.change(now, |list| {
+            for users in [&mut list.members, &mut list.owners] {
+                if let Some(old) = users.get_mut(user) {
+                    *old = alias.into();
+                }
+            }
+            Ok(())
+        })
     }
 
     /// A code that makes someone the first owner, if there is none yet. Any
@@ -99,7 +142,16 @@ impl Members {
 
     pub(crate) fn remove(&self, user: &[u8; 32], now: SystemTime) -> Result<()> {
         self.change(now, |list| {
-            ensure!(list.members.remove(user), "that is not a member");
+            ensure!(list.members.remove(user).is_some(), "that is not a member");
+            Ok(())
+        })
+    }
+
+    pub(crate) fn cancel(&self, code: &str, now: SystemTime) -> Result<()> {
+        self.change(now, |list| {
+            let invite = list.invites.remove(code);
+            let is_open = invite.is_some_and(|invite| !invite.owner);
+            ensure!(is_open, "that invite was already used or has expired");
             Ok(())
         })
     }
@@ -114,7 +166,7 @@ impl Members {
             } else {
                 &mut list.members
             };
-            list.insert(*user);
+            list.insert(*user, String::new());
             Ok(())
         })
     }
@@ -140,15 +192,16 @@ impl List {
     fn parse(text: &str) -> Result<Self> {
         let mut list = Self::default();
         for (index, line) in text.lines().enumerate() {
-            let line = line.split('#').next().unwrap_or_default();
+            let (line, comment) = line.split_once('#').unwrap_or((line, ""));
+            let alias = clean_alias(comment);
             let words: Vec<&str> = line.split_whitespace().collect();
             let entry = match words[..] {
                 [] => continue,
                 ["member", user] => parse_key(user).map(|user| {
-                    list.members.insert(user);
+                    list.members.insert(user, alias);
                 }),
                 ["owner", user] => parse_key(user).map(|user| {
-                    list.owners.insert(user);
+                    list.owners.insert(user, alias);
                 }),
                 [kind @ ("invite" | "owner-invite"), code, expires] => {
                     expires.parse().ok().map(|expires| {
@@ -164,8 +217,11 @@ impl List {
     }
 
     fn save(&self, path: &Path) -> Result<()> {
-        let users = |kind, users: &HashSet<[u8; 32]>| -> Vec<String> {
-            let line = |user: &[u8; 32]| format!("{kind} {}\n", hex(user));
+        let users = |kind, users: &Users| -> Vec<String> {
+            let line = |(user, alias): (&[u8; 32], &String)| match alias.as_str() {
+                "" => format!("{kind} {}\n", hex(user)),
+                alias => format!("{kind} {} # {alias}\n", hex(user)),
+            };
             users.iter().map(line).collect()
         };
         let mut lines = users("member", &self.members);
@@ -219,13 +275,24 @@ mod tests {
         members.redeem(&code, &ann, now).unwrap();
         assert!(members.redeem(&code, &bob, now).is_err());
         assert!(members.redeem(&late, &bob, expires).is_err());
+        members.set_alias(&ann, "Ann B", now).unwrap();
+        members.set_alias(&bob, "Bob", now).unwrap();
 
         let members = Members::open(&path).unwrap();
         assert!(members.contains(&ann) && !members.contains(&bob));
+        assert_eq!(members.users().0, [(ann, "Ann B".into())].into());
+        let (code, _) = members.invite(now).unwrap();
+        assert!(members.invites(now).iter().any(|(open, _)| *open == code));
+        members.cancel(&code, now).unwrap();
+        assert!(members.invites(now).iter().all(|(open, _)| *open != code));
+        assert!(members.cancel(&code, now).is_err());
+        assert!(members.redeem(&code, &bob, now).is_err());
         members.remove(&ann, now).unwrap();
         assert!(!members.contains(&ann));
 
         let old = members.invite_owner().unwrap().unwrap();
+        assert!(members.invites(now).iter().all(|(open, _)| *open != old));
+        assert!(members.cancel(&old, now).is_err());
         let code = members.invite_owner().unwrap().unwrap();
         assert!(members.redeem(&old, &ann, now).is_err());
         members.redeem(&code, &ann, now).unwrap();

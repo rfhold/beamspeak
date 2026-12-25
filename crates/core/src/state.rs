@@ -21,6 +21,8 @@ pub struct State {
     pub can_invite: bool,
     /// A link that lets one person in, once asked for.
     pub invite: Option<String>,
+    /// Everyone with access to the server, for owners who asked.
+    pub roster: Option<Roster>,
     pub channel: String,
     pub in_voice: bool,
     pub muted: bool,
@@ -71,6 +73,68 @@ pub struct Member {
     pub link: Option<Link>,
 }
 
+/// Who may use a server, whether or not they are there.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Roster {
+    /// The owners first, then by name.
+    pub people: Vec<Person>,
+    /// Unused ones, the latest first.
+    pub invites: Vec<OpenInvite>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Person {
+    pub user: [u8; 32],
+    /// The alias they used last, as in [`State::name`].
+    pub name: String,
+    pub is_owner: bool,
+    pub is_me: bool,
+    pub present: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenInvite {
+    pub code: String,
+    /// What to send to someone.
+    pub link: String,
+    /// In Unix time.
+    pub expires_ms: u64,
+}
+
+impl Person {
+    /// One line about them.
+    pub fn note(&self) -> &'static str {
+        match (self.is_owner, self.present) {
+            (true, true) => "Owner, here now",
+            (true, false) => "Owner",
+            (false, true) => "Here now",
+            (false, false) => "Not here",
+        }
+    }
+}
+
+/// In milliseconds.
+const HOUR: u64 = 60 * 60 * 1000;
+
+impl OpenInvite {
+    /// Whether it expires within a day.
+    pub fn ends_soon(&self, now_ms: u64) -> bool {
+        self.expires_ms < now_ms + 24 * HOUR
+    }
+
+    pub fn note(&self, now_ms: u64) -> String {
+        let plural = |n, unit| match n {
+            1 => format!("Expires in 1 {unit}"),
+            n => format!("Expires in {n} {unit}s"),
+        };
+        match self.expires_ms.saturating_sub(now_ms).div_ceil(HOUR) {
+            hours @ 0..48 => plural(hours.max(1), "hour"),
+            // Rounded, as a new one has a little less than seven.
+            hours => plural((hours + 12) / 24, "day"),
+        }
+    }
+}
+
 /// Something said, for as long as it takes to read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Remark {
@@ -106,6 +170,17 @@ impl State {
         self.status == Status::Online
     }
 
+    /// Whether the connection is being made.
+    pub fn is_waiting(&self) -> bool {
+        matches!(self.status, Status::Connecting | Status::Offline(_))
+    }
+
+    /// Whether voice is being connected.
+    pub fn is_voice_waiting(&self) -> bool {
+        let phase = self.relay.map(|link| link.phase);
+        self.in_voice && phase == Some(LinkPhase::Connecting)
+    }
+
     /// The user, as others see them.
     pub fn me(&self) -> Member {
         Member {
@@ -121,7 +196,7 @@ impl State {
     /// Everyone in the channel, under headings, those in voice first.
     pub fn groups(&self) -> Vec<(&'static str, Vec<Member>)> {
         let mut me = self.me();
-        me.name.push_str(" (you)");
+        me.name.push_str(YOU);
         let everyone = std::iter::once(me).chain(self.members.values().cloned());
         let (talking, here) = everyone.partition(|member| member.in_voice);
         let mut groups = vec![("In voice", talking), ("Text only", here)];
@@ -207,11 +282,60 @@ impl Status {
     }
 }
 
-/// The hue, from 0 to 1, that goes with a name made of a key's digits.
+/// The hue, from 0 to 1, that goes with a name.
 pub fn name_hue(name: &str) -> f32 {
-    let digits = name.get(..4).unwrap_or_default();
-    let hue = u16::from_str_radix(digits, 16).unwrap_or_default();
-    f32::from(hue) / f32::from(u16::MAX)
+    (name_seed(name) >> 8) as f32 / (u32::MAX >> 8) as f32
+}
+
+/// How many dots wide and high the pattern of a name is.
+pub const NAME_DOTS: usize = 5;
+
+/// The dots that stand for a name, by row. Left and right mirror each other.
+pub fn name_dots(name: &str) -> [[bool; NAME_DOTS]; NAME_DOTS] {
+    const WIDTH: usize = NAME_DOTS.div_ceil(2);
+    const HALF: u32 = (1 << (WIDTH * NAME_DOTS)) - 1;
+    let mut seed = scramble(name_seed(name));
+    // Neither almost empty nor almost full.
+    while !(6..=10).contains(&(seed & HALF).count_ones()) {
+        seed = scramble(seed);
+    }
+    let lit = |row, column: usize| {
+        let column = column.min(NAME_DOTS - 1 - column);
+        seed >> (row * WIDTH + column) & 1 == 1
+    };
+    std::array::from_fn(|row| std::array::from_fn(|column| lit(row, column)))
+}
+
+/// Added to the user's own name in lists.
+const YOU: &str = " (you)";
+
+fn name_seed(name: &str) -> u32 {
+    let name = name.strip_suffix(YOU).unwrap_or(name);
+    scramble(name.bytes().fold(0x811c_9dc5, |seed, byte| {
+        (seed ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    }))
+}
+
+fn scramble(seed: u32) -> u32 {
+    let seed = (seed ^ seed >> 16).wrapping_mul(0x7feb_352d);
+    let seed = (seed ^ seed >> 15).wrapping_mul(0x846c_a68b);
+    (seed ^ seed >> 16).wrapping_add(0x9e37_79b9)
+}
+
+/// How bright a dot is in a line of dots that shows activity. `at` is its
+/// place in the line, from 0 to 1.
+pub fn glint(at: f32, seconds: f32) -> f32 {
+    const SWEEP: f32 = 1.4;
+    const BAND: f32 = 0.3;
+    let middle = (seconds / SWEEP).fract() * (1.0 + 2.0 * BAND) - BAND;
+    0.25 + 0.75 * (1.0 - (at - middle).abs() / BAND).max(0.0)
+}
+
+/// How high, from 0 to 1, a column of dots is that shows someone talking.
+pub fn voice_level(column: usize, seconds: f32) -> f32 {
+    let column = column as f32;
+    let wave = (seconds * (7.0 + 1.7 * column) + 2.1 * column).sin();
+    0.65 + 0.35 * wave
 }
 
 impl fmt::Display for Status {
@@ -253,5 +377,36 @@ mod tests {
         state.members.insert("z".into(), talking);
         let ann = vec!["ann".into()];
         assert_eq!(summary(&state), [("In voice", ann), ("Text only", me)]);
+    }
+
+    #[test]
+    fn names_have_a_look_of_their_own() {
+        let names = [
+            "ann", "Ann", "bob", "Randy47", "Zoe", "rfhold", "3fa1c2d4", "",
+        ];
+        let looks = names.map(|name| (name_dots(name), (name_hue(name) * 360.) as u32));
+        for (index, (dots, hue)) in looks.iter().enumerate() {
+            assert!(dots.iter().all(|row| row[0] == row[4] && row[1] == row[3]));
+            assert!(
+                looks[..index]
+                    .iter()
+                    .all(|other| other.0 != *dots && other.1 != *hue)
+            );
+        }
+        assert_eq!(name_dots("ann (you)"), looks[0].0);
+    }
+
+    #[test]
+    fn invites_say_how_long_they_last() {
+        let invite = |hours: f64| OpenInvite {
+            code: String::new(),
+            link: String::new(),
+            expires_ms: (hours * 3_600_000.) as u64,
+        };
+        let day = 24.;
+        assert_eq!(invite(7. * day).note(1000), "Expires in 7 days");
+        assert_eq!(invite(2.1 * day).note(0), "Expires in 2 days");
+        assert_eq!(invite(30.).note(0), "Expires in 30 hours");
+        assert_eq!(invite(0.2).note(0), "Expires in 1 hour");
     }
 }

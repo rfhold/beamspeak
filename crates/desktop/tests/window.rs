@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use beamspeak_core::{Chat, Entry, Identity, MAX_TEXT_BYTES, Session, State, Status};
+use beamspeak_core::{
+    Chat, Entry, Identity, MAX_TEXT_BYTES, OpenInvite, Person, Roster, Session, State, Status,
+};
 use beamspeak_desktop::{Command, Icons, Start, Update};
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui_kit::test::TestWindowExt;
@@ -259,17 +261,49 @@ fn long_histories_stay_quick() {
 }
 
 #[test]
-fn only_owners_see_invites() {
+fn owners_manage_who_has_access() {
     let mut tester = Tester::online();
     let owner = State {
         can_invite: true,
         ..state()
     };
     tester.update(Update::State(Box::new(owner.clone())));
+    tester.act(|window, cx| window.click("members", cx));
+    assert_eq!(tester.command(), Some(Command::WatchMembers(true)));
     tester.act(|window, cx| window.click("invite", cx));
     assert_eq!(tester.command(), Some(Command::Invite));
-    let invite = Some("https://here/#invite=1".into());
-    tester.update(Update::State(Box::new(State { invite, ..owner })));
-    tester.act(|window, cx| window.click("copy-invite", cx));
+
+    let person = |user, is_owner| Person {
+        user,
+        name: "Bob".into(),
+        is_owner,
+        is_me: is_owner,
+        present: false,
+    };
+    let invite = OpenInvite {
+        code: "c0de".into(),
+        link: "https://here/#invite=c0de".into(),
+        expires_ms: 0,
+    };
+    let listed = State {
+        invite: Some(invite.link.clone()),
+        roster: Some(Roster {
+            people: vec![person([1; 32], true), person([2; 32], false)],
+            invites: vec![invite],
+        }),
+        ..owner
+    };
+    tester.update(Update::State(Box::new(listed)));
+    tester.act(|window, cx| window.click("dismiss-invite", cx));
     assert_eq!(tester.command(), Some(Command::DismissInvite));
+    tester.act(|window, cx| window.click(("cancel", 0_usize), cx));
+    assert_eq!(tester.command(), Some(Command::CancelInvite("c0de".into())));
+    tester.act(|window, cx| window.click(("remove", 1_usize), cx));
+    assert_eq!(tester.command(), None, "it asks once more");
+    tester.act(|window, cx| window.click(("remove", 1_usize), cx));
+    assert_eq!(tester.command(), Some(Command::RemoveMember([2; 32])));
+
+    tester.act(|window, cx| window.click(("channel", 1_usize), cx));
+    assert_eq!(tester.command(), Some(Command::WatchMembers(false)));
+    assert_eq!(tester.command(), Some(Command::Join("music".into())));
 }

@@ -5,12 +5,14 @@ use beamspeak_protocol as pb;
 use beamspeak_protocol::{Body, Envelope, Message, Signal, clean_alias, invite_link};
 use beamspeak_voice::proximity::{Gains, Hearing, Pose};
 
-use crate::accounts::{self, PassProblem};
+use crate::accounts::{self, Grant, PassProblem};
 use crate::identity::{self, Identity};
-use crate::state::{Link, LinkPhase, Member, Remark, State, Status};
+use crate::state::{Link, LinkPhase, Member, OpenInvite, Person, Remark, Roster, State, Status};
 
 /// How often to call [`Session::tick`].
 pub const TICK: Duration = Duration::from_millis(50);
+/// How often the list of members can change, at most.
+const ROSTER_TICKS: u64 = 10;
 /// In ticks: 20 seconds to connect, and 2 before trying again.
 const LINK_TIMEOUT: u64 = 400;
 const LINK_RETRY: u64 = 40;
@@ -115,6 +117,37 @@ impl Entry {
     }
 }
 
+/// Which of the people somewhere goes by which name.
+struct Names(HashMap<String, BTreeSet<[u8; 32]>>);
+
+impl Names {
+    /// From everyone's alias and key. Someone may be there more than once.
+    fn new<'a>(people: impl Iterator<Item = (&'a str, &'a [u8; 32])>) -> Self {
+        let mut owners = HashMap::<_, BTreeSet<_>>::new();
+        for (alias, key) in people {
+            let name = Self::plain(alias, key).to_lowercase();
+            owners.entry(name).or_default().insert(*key);
+        }
+        Self(owners)
+    }
+
+    fn show(&self, alias: &str, key: &[u8; 32]) -> String {
+        let name = Self::plain(alias, key);
+        if alias.is_empty() || self.0[&name.to_lowercase()].len() == 1 {
+            name
+        } else {
+            format!("{name}#{}", identity::name(key))
+        }
+    }
+
+    fn plain(alias: &str, key: &[u8; 32]) -> String {
+        match alias {
+            "" => identity::name(key),
+            alias => alias.to_string(),
+        }
+    }
+}
+
 pub struct Session {
     identity: Identity,
     /// The server this is connected to, as logins name it.
@@ -128,8 +161,16 @@ pub struct Session {
     challenge: Option<Vec<u8>>,
     /// Who the server takes the user for.
     user: [u8; 32],
+    /// The alias that the user chose.
+    chosen: String,
+    /// The name of their account, for as long as they choose none.
+    account: String,
     /// Lets the user in if the server does not know them yet.
     invite: String,
+    /// Whether to keep the list of members up to date.
+    watching: bool,
+    /// Whether that list may have changed.
+    stale: bool,
     url: String,
     /// How loud others should play the user, from 0 to 1.
     volume: f32,
@@ -158,6 +199,7 @@ impl Session {
             alias: String::new(),
             can_invite: false,
             invite: None,
+            roster: None,
             channel: String::new(),
             in_voice: false,
             muted: false,
@@ -176,7 +218,11 @@ impl Session {
             accounts: String::new(),
             challenge: None,
             user: identity.public_key(),
+            chosen: String::new(),
+            account: String::new(),
             invite: String::new(),
+            watching: false,
+            stale: false,
             url: String::new(),
             volume: 1.0,
             hearing,
@@ -395,22 +441,26 @@ impl Session {
     }
 
     /// A pass from the service at `accounts`, or why there is none.
-    pub(crate) fn got_pass(&mut self, accounts: &str, pass: &Result<Vec<u8>, PassProblem>) {
+    pub(crate) fn got_pass(&mut self, accounts: &str, grant: &Result<Grant, PassProblem>) {
         if self.accounts != accounts {
             return;
         }
         if self.uses_accounts().is_some() {
-            if let Ok(pass) = pass {
-                self.show_pass(pass.clone());
+            if let Ok(grant) = grant {
+                self.show_pass(grant.pass.clone());
+                self.account = clean_alias(&grant.name);
+                self.apply_alias();
             }
             return;
         }
         let Some(challenge) = self.challenge.take() else {
             return;
         };
-        self.state.status = match pass {
-            Ok(pass) if accounts::is_for(pass, &self.address) => {
-                return self.log_in(&challenge, pass.clone());
+        self.state.status = match grant {
+            Ok(grant) if accounts::is_for(&grant.pass, &self.address) => {
+                self.account = clean_alias(&grant.name);
+                self.apply_alias();
+                return self.log_in(&challenge, grant.pass.clone());
             }
             Ok(_) => Status::Refused(format!("{accounts} has no passes for it")),
             Err(PassProblem::SignedOut) => Status::SignIn(accounts.into()),
@@ -422,9 +472,16 @@ impl Session {
         self.user
     }
 
-    /// What others should call the user. Empty for none.
+    /// What others should call the user. If empty, that is the name of their
+    /// account, if they have one.
     pub fn set_alias(&mut self, alias: &str) {
-        let alias = clean_alias(alias);
+        self.chosen = clean_alias(alias);
+        self.apply_alias();
+    }
+
+    fn apply_alias(&mut self) {
+        let chosen = Some(&self.chosen).filter(|alias| !alias.is_empty());
+        let alias = chosen.unwrap_or(&self.account).clone();
         if self.state.alias != alias {
             self.state.alias = alias;
             self.name_everyone();
@@ -441,16 +498,40 @@ impl Session {
 
     /// Asks the server for an invite, which then appears in the state.
     pub fn create_invite(&mut self) {
-        if self.state.is_online() && self.state.can_invite {
-            self.send(Body::InviteCreate(pb::InviteCreate {}));
-        }
+        self.manage(Body::InviteCreate(pb::InviteCreate {}));
     }
 
     /// Takes back someone's membership, for owners.
     pub fn remove_member(&mut self, user: [u8; 32]) {
+        let user = user.to_vec().into();
+        self.manage(Body::MemberRemove(pb::MemberRemove { user }));
+    }
+
+    /// Makes an unused invite worthless, for owners.
+    pub fn cancel_invite(&mut self, code: &str) {
+        let code = code.into();
+        self.manage(Body::InviteCancel(pb::InviteCancel { code }));
+    }
+
+    /// Whether to keep [`State::roster`], for owners.
+    pub fn watch_members(&mut self, watch: bool) {
+        self.watching = watch;
+        self.state.roster = None;
+        self.list_members();
+    }
+
+    /// Asks for a change to the members, and to see the result.
+    fn manage(&mut self, change: Body) {
         if self.state.is_online() && self.state.can_invite {
-            let user = user.to_vec().into();
-            self.send(Body::MemberRemove(pb::MemberRemove { user }));
+            self.send(change);
+            self.list_members();
+        }
+    }
+
+    fn list_members(&mut self) {
+        self.stale = false;
+        if self.watching && self.state.is_online() && self.state.can_invite {
+            self.send(Body::MembersRequest(pb::MembersRequest {}));
         }
     }
 
@@ -509,6 +590,7 @@ impl Session {
     /// Returns how long to wait before connecting again, if that is worth it.
     pub fn closed(&mut self, reason: &str) -> Option<Duration> {
         self.clear_members();
+        self.state.roster = None;
         self.close_relay();
         self.state.id.clear();
         self.challenge = None;
@@ -562,7 +644,9 @@ impl Session {
                     self.introduce();
                 }
                 self.enter_channel();
+                self.list_members();
             }
+            Body::MemberList(list) if self.watching => self.listed(list),
             Body::Invite(invite) => {
                 self.state.invite = Some(invite_link(&self.url, &invite.code));
             }
@@ -588,7 +672,37 @@ impl Session {
         }
     }
 
+    fn listed(&mut self, list: pb::MemberList) {
+        let known = list.members.into_iter().filter_map(|it| {
+            let user = <[u8; 32]>::try_from(it.user.as_ref()).ok()?;
+            Some((user, clean_alias(&it.alias), it.owner, it.present))
+        });
+        let known: Vec<_> = known.collect();
+        let names = Names::new(known.iter().map(|(user, alias, ..)| (alias.as_str(), user)));
+        let people = known.iter().map(|(user, alias, is_owner, present)| Person {
+            user: *user,
+            name: names.show(alias, user),
+            is_owner: *is_owner,
+            is_me: *user == self.user,
+            present: *present,
+        });
+        let mut people: Vec<_> = people.collect();
+        people.sort_by_key(|it| (!it.is_owner, it.name.to_lowercase(), it.user));
+        let invites = list.invites.into_iter().map(|invite| OpenInvite {
+            link: invite_link(&self.url, &invite.code),
+            code: invite.code,
+            expires_ms: invite.expires_ms,
+        });
+        let mut invites: Vec<_> = invites.collect();
+        invites.sort_by(|a, b| (b.expires_ms, &b.code).cmp(&(a.expires_ms, &a.code)));
+        // Nobody should send a link that no longer works.
+        let shown = self.state.invite.take();
+        self.state.invite = shown.filter(|link| invites.iter().any(|it| it.link == *link));
+        self.state.roster = Some(Roster { people, invites });
+    }
+
     fn presence(&mut self, event: pb::PresenceEvent) {
+        self.stale = true;
         if event.present {
             let member = self.state.members.entry(event.participant_id).or_default();
             member.alias = clean_alias(&event.alias);
@@ -608,30 +722,17 @@ impl Session {
     /// Shows aliases, with a part of the key wherever several people would
     /// have the same name.
     fn name_everyone(&mut self) {
-        let shown = |alias: &str, key: &[u8; 32]| match alias {
-            "" => identity::name(key),
-            alias => alias.to_string(),
-        };
         let own = self.user;
-        let me = std::iter::once((&self.state.alias, &own));
-        let others = self.state.members.values().map(|it| (&it.alias, &it.user));
-        // Someone may be here more than once.
-        let mut owners: HashMap<String, BTreeSet<[u8; 32]>> = HashMap::new();
-        for (alias, key) in me.chain(others) {
-            let name = shown(alias, key).to_lowercase();
-            owners.entry(name).or_default().insert(*key);
-        }
-        let unique = |alias: &str, key: &[u8; 32]| {
-            let name = shown(alias, key);
-            if alias.is_empty() || owners[&name.to_lowercase()].len() == 1 {
-                name
-            } else {
-                format!("{name}#{}", identity::name(key))
-            }
-        };
-        self.state.name = unique(&self.state.alias, &own);
+        let me = std::iter::once((self.state.alias.as_str(), &own));
+        let others = self
+            .state
+            .members
+            .values()
+            .map(|it| (it.alias.as_str(), &it.user));
+        let names = Names::new(me.chain(others));
+        self.state.name = names.show(&self.state.alias, &own);
         for member in self.state.members.values_mut() {
-            member.name = unique(&member.alias, &member.user);
+            member.name = names.show(&member.alias, &member.user);
         }
     }
 
@@ -885,6 +986,10 @@ impl Session {
     pub fn tick(&mut self) {
         self.ticks += 1;
         let ticks = self.ticks;
+        // Not for each of many who come at once.
+        if self.stale && ticks.is_multiple_of(ROSTER_TICKS) {
+            self.list_members();
+        }
         let members = self.state.members.values_mut();
         let remarks = members.map(|member| &mut member.remark);
         for remark in remarks.chain([&mut self.state.remark]) {
@@ -1109,6 +1214,81 @@ mod tests {
             ..Default::default()
         };
         receive(session, Body::PresenceEvent(event));
+    }
+
+    #[test]
+    fn owners_see_everyone_with_access_while_they_look() {
+        let mut session = session(None);
+        let asks = |session: &mut Session| {
+            let sent = std::iter::from_fn(|| session.poll());
+            sent.filter(|output| match output {
+                Output::Send(bytes) => {
+                    let body = Envelope::decode(&bytes[..]).unwrap().body;
+                    matches!(body, Some(Body::MembersRequest(_)))
+                }
+                _ => false,
+            })
+            .count()
+        };
+        session.watch_members(true);
+        assert_eq!(asks(&mut session), 0, "only owners may ask");
+        session.state.can_invite = true;
+        session.watch_members(true);
+        assert_eq!(asks(&mut session), 1);
+
+        let own = session.user;
+        let member = |user: [u8; 32], alias: &str, owner| pb::ServerMember {
+            user: user.to_vec().into(),
+            alias: alias.into(),
+            owner,
+            present: owner,
+        };
+        let list = |codes: &[&str]| {
+            let invite = |code: &&str| pb::Invite {
+                code: code.to_string(),
+                expires_ms: 1,
+            };
+            Body::MemberList(pb::MemberList {
+                members: vec![
+                    member([1; 32], "Zoe", false),
+                    member([2; 32], "ann", false),
+                    member([3; 32], "Ann", false),
+                    member(own, "", true),
+                ],
+                invites: codes.iter().map(invite).collect(),
+            })
+        };
+        let invite = |code: &str| {
+            let code = code.into();
+            Body::Invite(pb::Invite {
+                code,
+                expires_ms: 1,
+            })
+        };
+        receive(&mut session, invite("a"));
+        receive(&mut session, list(&["a", "b"]));
+        let roster = session.state().roster.clone().unwrap();
+        let names: Vec<_> = roster.people.iter().map(|it| it.name.as_str()).collect();
+        let me = identity::name(&own);
+        assert_eq!(names, [&me, "ann#02020202", "Ann#03030303", "Zoe"]);
+        assert!(roster.people[0].is_me && roster.people[0].is_owner);
+        assert_eq!(roster.invites.len(), 2);
+        assert!(session.state().invite.is_some());
+
+        // Once used or cancelled, a link is of no use.
+        session.cancel_invite("a");
+        assert_eq!(asks(&mut session), 1);
+        receive(&mut session, list(&["b"]));
+        assert_eq!(session.state().invite, None);
+
+        for peer in ["p", "q"] {
+            enters(&mut session, peer);
+        }
+        (0..ROSTER_TICKS * 3).for_each(|_| session.tick());
+        assert_eq!(asks(&mut session), 1, "once for everyone who came");
+        session.watch_members(false);
+        receive(&mut session, list(&[]));
+        assert_eq!(session.state().roster, None);
     }
 
     fn voice(session: &mut Session, peer: &str, active: bool) {

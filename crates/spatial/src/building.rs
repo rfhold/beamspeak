@@ -10,9 +10,13 @@ use beamspeak_tower::{
 use bevy::prelude::*;
 
 use crate::labels::Label;
-use crate::look::{RED, Shapes, TEXT, glass, glowing, matte, part, site_hue};
+use crate::look::{
+    Dotted, FAILED, LINE, PLATE, Paint, Shapes, TEXT, YOU, glass, glowing, matte, part, site_hue,
+};
 use crate::world::{Access, Player, Tower};
 
+/// Marks where the user may not go.
+const RED: Color = Color::srgb(1.0, 0.2, 0.16);
 const SLAB: f32 = 0.3;
 const WALL: f32 = 0.12;
 const CEILING: f32 = FLOOR_HEIGHT - SLAB;
@@ -60,45 +64,36 @@ struct Platform;
 /// Materials that all servers share.
 #[derive(Resource)]
 struct Paints {
-    concrete: Handle<StandardMaterial>,
-    plaster: Handle<StandardMaterial>,
-    oak: Handle<StandardMaterial>,
-    walnut: Handle<StandardMaterial>,
-    dark: Handle<StandardMaterial>,
-    glass: Handle<StandardMaterial>,
-    leaves: Handle<StandardMaterial>,
-    pot: Handle<StandardMaterial>,
-    lamp: Handle<StandardMaterial>,
-    platform: Handle<StandardMaterial>,
-    rim: Handle<StandardMaterial>,
-    barrier: Handle<StandardMaterial>,
-    /// Tints whatever is behind it.
-    tint: Handle<StandardMaterial>,
+    concrete: Handle<Paint>,
+    plaster: Handle<Paint>,
+    floor: Handle<Paint>,
+    wood: Handle<Paint>,
+    dark: Handle<Paint>,
+    glass: Handle<Paint>,
+    pot: Handle<Paint>,
+    lamp: Handle<Paint>,
+    /// Goes around the lift.
+    rim: Handle<Paint>,
+    barrier: Handle<Paint>,
+    /// Covers the front of what is behind a barrier.
+    tint: Handle<Paint>,
 }
 
 impl FromWorld for Paints {
     fn from_world(world: &mut World) -> Self {
-        let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+        let mut materials = world.resource_mut::<Assets<Paint>>();
         Self {
-            concrete: materials.add(matte(Color::srgb(0.23, 0.25, 0.30))),
-            plaster: materials.add(matte(Color::srgb(0.70, 0.68, 0.65))),
-            oak: materials.add(matte(Color::srgb(0.55, 0.42, 0.30))),
-            walnut: materials.add(matte(Color::srgb(0.30, 0.20, 0.14))),
-            dark: materials.add(matte(Color::srgb(0.07, 0.08, 0.10))),
-            glass: materials.add(glass(Color::srgba(0.70, 0.85, 1.0, 0.13))),
-            leaves: materials.add(matte(Color::srgb(0.22, 0.42, 0.24))),
-            pot: materials.add(matte(Color::srgb(0.78, 0.75, 0.70))),
-            lamp: materials.add(glowing(Color::srgb(1.0, 0.86, 0.66), 5.0)),
-            platform: materials.add(matte(Color::srgb(0.38, 0.41, 0.48))),
-            rim: materials.add(glowing(Color::srgb(0.94, 0.70, 0.30), 4.0)),
-            barrier: materials.add(StandardMaterial {
-                emissive: RED.to_linear() * 2.0,
-                ..glass(RED.with_alpha(0.45))
-            }),
-            tint: materials.add(StandardMaterial {
-                unlit: true,
-                ..glass(RED.with_alpha(0.18))
-            }),
+            concrete: materials.add(matte(Color::srgb(0.085, 0.087, 0.098))),
+            plaster: materials.add(matte(Color::srgb(0.125, 0.128, 0.142))),
+            floor: materials.add(matte(Color::srgb(0.105, 0.107, 0.12))),
+            wood: materials.add(matte(Color::srgb(0.24, 0.245, 0.265))),
+            dark: materials.add(matte(Color::srgb(0.03, 0.03, 0.036))),
+            glass: materials.add(glass(TEXT.with_alpha(0.01))),
+            pot: materials.add(matte(LINE)),
+            lamp: materials.add(glowing(TEXT, 1.2)),
+            rim: materials.add(glowing(YOU, 2.0)),
+            barrier: materials.add(glass(RED.with_alpha(0.4)).rim(RED, 0.6)),
+            tint: materials.add(glass(RED.with_alpha(0.14))),
         }
     }
 }
@@ -106,20 +101,22 @@ impl FromWorld for Paints {
 /// Materials in one server's color.
 struct Accent {
     color: Color,
-    wall: Handle<StandardMaterial>,
-    carpet: Handle<StandardMaterial>,
-    fabric: Handle<StandardMaterial>,
-    light: Handle<StandardMaterial>,
+    wall: Handle<Paint>,
+    carpet: Handle<Paint>,
+    fabric: Handle<Paint>,
+    leaves: Handle<Paint>,
+    light: Handle<Paint>,
 }
 
 impl Accent {
-    fn new(site: &Site, materials: &mut Assets<StandardMaterial>) -> Self {
+    fn new(site: &Site, materials: &mut Assets<Paint>) -> Self {
         let color = |saturation, lightness| Color::hsl(site_hue(&site.name), saturation, lightness);
         Self {
-            color: color(0.6, 0.75),
-            wall: materials.add(matte(color(0.25, 0.42))),
-            carpet: materials.add(matte(color(0.22, 0.27))),
-            fabric: materials.add(matte(color(0.38, 0.45))),
+            color: color(0.8, 0.8),
+            wall: materials.add(matte(color(0.32, 0.2))),
+            carpet: materials.add(matte(color(0.3, 0.16))),
+            fabric: materials.add(matte(color(0.3, 0.3))),
+            leaves: materials.add(matte(color(0.28, 0.25))),
             light: materials.add(glowing(color(0.75, 0.6), 3.0)),
         }
     }
@@ -134,19 +131,17 @@ struct Builder<'a, 'w, 's> {
     slot: Slot,
 }
 
-type Paint = Handle<StandardMaterial>;
-
 impl Builder<'_, '_, '_> {
-    fn put(&mut self, mesh: &Handle<Mesh>, size: [f32; 3], at: [f32; 3], paint: &Paint) {
+    fn put(&mut self, mesh: &Handle<Mesh>, size: [f32; 3], at: [f32; 3], paint: &Handle<Paint>) {
         self.parent.spawn(part(mesh, size, at, paint));
     }
 
-    fn block(&mut self, size: [f32; 3], at: [f32; 3], paint: &Paint) {
+    fn block(&mut self, size: [f32; 3], at: [f32; 3], paint: &Handle<Paint>) {
         self.put(&self.shapes.block.clone(), size, at, paint);
     }
 
     /// Stands on `at`.
-    fn cylinder(&mut self, diameter: f32, height: f32, at: [f32; 3], paint: &Paint) {
+    fn cylinder(&mut self, diameter: f32, height: f32, at: [f32; 3], paint: &Handle<Paint>) {
         let at = [at[0], at[1] + height / 2.0, at[2]];
         let mesh = self.shapes.cylinder.clone();
         self.put(&mesh, [diameter, height, diameter], at, paint);
@@ -154,6 +149,7 @@ impl Builder<'_, '_, '_> {
 
     fn plant(&mut self, x: f32, z: f32) {
         let paints = self.paints;
+        let leaves = self.accent.leaves.clone();
         self.cylinder(0.5, 0.45, [x, 0.0, z], &paints.pot);
         let ball = self.shapes.ball.clone();
         for (dx, y, dz, size) in [
@@ -162,7 +158,7 @@ impl Builder<'_, '_, '_> {
             (-0.15, 1.6, -0.05, 0.5),
         ] {
             let size = [size, size * 1.1, size];
-            self.put(&ball, size, [x + dx, y, z + dz], &paints.leaves);
+            self.put(&ball, size, [x + dx, y, z + dz], &leaves);
         }
     }
 
@@ -177,8 +173,8 @@ impl Builder<'_, '_, '_> {
             self.parent.spawn((
                 Lamp(self.slot.floor),
                 PointLight {
-                    color: Color::srgb(1.0, 0.84, 0.64),
-                    intensity: 520_000.0,
+                    color: Color::srgb(0.96, 0.97, 1.0),
+                    intensity: 260_000.0,
                     range: 11.0,
                     ..default()
                 },
@@ -220,7 +216,7 @@ impl Builder<'_, '_, '_> {
         let (sign, paints) = (self.slot.side.sign(), self.paints);
         let [x, _, z] = middle(self.slot, None);
         let width = LOBBY_EDGE - LIFT_EDGE;
-        self.block([width, 0.02, DEPTH], [x, 0.01, CENTER], &paints.oak);
+        self.block([width, 0.02, DEPTH], [x, 0.01, CENTER], &paints.floor);
         let (wall, carpet, fabric) = (
             self.accent.wall.clone(),
             self.accent.carpet.clone(),
@@ -232,7 +228,7 @@ impl Builder<'_, '_, '_> {
             &wall,
         );
         self.cylinder(6.4, 0.03, [x, 0.01, z], &carpet);
-        self.cylinder(2.0 * TABLE_RADIUS, 0.06, [x, 0.42, z], &paints.walnut);
+        self.cylinder(2.0 * TABLE_RADIUS, 0.06, [x, 0.42, z], &paints.wood);
         self.cylinder(0.3, 0.42, [x, 0.0, z], &paints.dark);
         self.cylinder(0.22, 0.2, [x + 0.25, 0.48, z], &paints.pot);
         for dx in [-2.1, 2.1] {
@@ -254,7 +250,7 @@ impl Builder<'_, '_, '_> {
         let (sign, paints) = (self.slot.side.sign(), self.paints);
         let end = site_end(rooms);
         let (width, x) = (end - LOBBY_EDGE, sign * (LOBBY_EDGE + end) / 2.0);
-        self.block([width, 0.02, DEPTH], [x, 0.01, CENTER], &paints.oak);
+        self.block([width, 0.02, DEPTH], [x, 0.01, CENTER], &paints.floor);
         let carpet = self.accent.carpet.clone();
         let runner = [width - 0.6, 0.03, 1.6];
         self.block(runner, [x, 0.02, FRONT / 2.0], &carpet);
@@ -298,7 +294,7 @@ impl Builder<'_, '_, '_> {
         self.block([ROOM_WIDTH, beam, 0.14], at, &wall);
         self.block([DOOR_WIDTH, 0.04, 0.16], [x, 2.9, ROOM_FRONT], &light);
 
-        self.cylinder(2.0 * TABLE_RADIUS, 0.07, [x, 0.7, z], &paints.walnut);
+        self.cylinder(2.0 * TABLE_RADIUS, 0.07, [x, 0.7, z], &paints.wood);
         self.cylinder(0.28, 0.7, [x, 0.0, z], &paints.dark);
         for stool in 0..6 {
             let (sin, cos) = ((stool as f32 + 0.5) * std::f32::consts::TAU / 6.0).sin_cos();
@@ -313,7 +309,7 @@ impl Builder<'_, '_, '_> {
         self.plant(x + side * corner, BACK + 0.65);
         for shelf in 0..4 {
             let at = [x - side * corner, 0.45 + shelf as f32 * 0.55, BACK + 0.25];
-            self.block([1.0, 0.05, 0.4], at, &paints.walnut);
+            self.block([1.0, 0.05, 0.4], at, &paints.wood);
             for book in 0..5 {
                 let height = 0.24 + 0.03 * ((book * 7 + shelf * 3 + index) % 4) as f32;
                 let at = [
@@ -349,7 +345,7 @@ fn view_changes(
     last.replace(here) != Some(here) || tower.is_changed()
 }
 
-/// Builds the floors in view, and takes the others down.
+/// Closes off the servers that the user may not enter.
 fn build_barriers(
     mut commands: Commands,
     tower: Res<Tower>,
@@ -381,13 +377,14 @@ fn build_barriers(
                 let front = [end - LIFT_EDGE, CEILING, 0.02];
                 block(front, (LIFT_EDGE + end) / 2.0, FRONT + 0.05, &paints.tint);
                 parent.spawn((
-                    Label::sign("No entry", 0.6, RED),
+                    Label::sign("No entry", 0.6, FAILED),
                     Transform::from_xyz(sign * (LIFT_EDGE + LOBBY_EDGE) / 2.0, 1.2, FRONT),
                 ));
             });
     }
 }
 
+/// Builds the floors in view, and takes the others down.
 fn build_floors(
     mut commands: Commands,
     tower: Res<Tower>,
@@ -395,7 +392,7 @@ fn build_floors(
     built: Query<(Entity, &Floor)>,
     shapes: Res<Shapes>,
     paints: Res<Paints>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut materials: ResMut<Assets<Paint>>,
 ) {
     let here = tower::nearest_floor(player.translation.y);
     let mut standing = HashSet::new();
@@ -473,11 +470,11 @@ fn build_lift(
         let mut put = |size, at, paint| {
             parent.spawn(part(&shapes.block, size, at, paint));
         };
-        put([width, 0.22, depth], [0.0, -0.1, CENTER], &paints.platform);
+        put([width, 0.22, depth], [0.0, -0.1, CENTER], &paints.concrete);
         put(
             [width - 1.2, 0.02, depth - 1.2],
             [0.0, 0.015, CENTER],
-            &paints.oak,
+            &paints.floor,
         );
         for z in [BACK + 0.1, FRONT - 0.1] {
             put([width, 0.05, 0.05], [0.0, -0.1, z], &paints.rim);
@@ -496,22 +493,22 @@ fn build_surroundings(
     mut commands: Commands,
     shapes: Res<Shapes>,
     paints: Res<Paints>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut materials: ResMut<Assets<Paint>>,
 ) {
     commands.spawn((
         DirectionalLight {
             color: Color::srgb(0.80, 0.87, 1.0),
-            illuminance: 1_900.0,
+            illuminance: 1_500.0,
             shadow_maps_enabled: true,
             ..default()
         },
         Transform::from_xyz(6.0, 9.0, 16.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
-    let ground = materials.add(matte(Color::srgb(0.05, 0.06, 0.09)));
+    let ground = materials.add(matte(Color::srgb(0.02, 0.02, 0.025)));
     // A plaza in front, with a path to the lift.
-    let paving = materials.add(matte(Color::srgb(0.16, 0.18, 0.23)));
-    let path = materials.add(matte(Color::srgb(0.27, 0.28, 0.32)));
-    let mut put = |mesh: &Handle<Mesh>, size: [f32; 3], at: [f32; 3], paint: &Paint| {
+    let paving = materials.add(matte(Color::srgb(0.04, 0.041, 0.048)));
+    let path = materials.add(matte(PLATE));
+    let mut put = |mesh: &Handle<Mesh>, size: [f32; 3], at: [f32; 3], paint: &Handle<Paint>| {
         commands.spawn(part(mesh, size, at, paint));
     };
     put(
@@ -532,8 +529,12 @@ fn build_surroundings(
         put(&shapes.cylinder, [0.1, 0.8, 0.1], [x, 0.0, 6.5], &path);
         put(&shapes.ball, [0.3; 3], [x, 0.45, 6.5], &paints.lamp);
     }
-    let house = materials.add(matte(Color::srgb(0.05, 0.065, 0.11)));
-    let window = materials.add(glowing(Color::srgb(0.95, 0.75, 0.45), 0.8));
+    // Lit windows are dots as well.
+    let mut house = |color, lit| {
+        let dark = Color::srgb(0.014, 0.014, 0.018);
+        materials.add(matte(dark).dots(color, 0.9, 0.12).sparse(lit))
+    };
+    let houses = [house(TEXT, 0.05), house(LINE, 0.1), house(TEXT, 0.02)];
     for index in 0..70_u32 {
         // Scattered, but the same every time.
         let random = |salt: u32| (index.wrapping_mul(7919 + salt * 104_729) % 1009) as f32 / 1009.0;
@@ -541,12 +542,8 @@ fn build_surroundings(
         let width = 6.0 + 8.0 * random(3);
         let (x, z) = (random(4) * 300.0 - 150.0, -45.0 - 80.0 * random(5));
         let at = [x, height / 2.0 - 1.0, z];
-        put(&shapes.block, [width, height, width], at, &house);
-        for lit in 0..5 {
-            let (dx, dy) = (random(6 + lit) - 0.5, random(20 + lit));
-            let at = [x + dx * width * 0.8, dy * (height - 2.0), z + width / 2.0];
-            put(&shapes.block, [0.5, 0.7, 0.05], at, &window);
-        }
+        let house = &houses[index as usize % houses.len()];
+        put(&shapes.block, [width, height, width], at, house);
     }
 }
 

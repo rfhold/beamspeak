@@ -7,7 +7,7 @@ use beamspeak_tower::{
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 
-use crate::look::{AMBER, MUTED};
+use crate::look::{MUTED, YOU};
 use crate::world::{Client, Tower};
 
 pub fn plugin(app: &mut App) {
@@ -148,10 +148,10 @@ fn drag(
         return;
     }
     if let Some(held) = held {
-        gizmos.cube(held.outline(&tower.layout), AMBER);
+        gizmos.cube(held.outline(&tower.layout), YOU);
     }
     if let Some(other) = under_cursor.filter(|it| Some(*it) != held) {
-        let color = if changed.is_some() { AMBER } else { MUTED };
+        let color = if changed.is_some() { YOU } else { MUTED };
         if held.is_none() && other.is_there(&tower.layout) || changed.is_some() {
             gizmos.cube(other.outline(&tower.layout), color);
         }

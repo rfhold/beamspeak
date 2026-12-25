@@ -143,13 +143,16 @@ link in the log, as accounts do not exist before the service runs.
   own pages, and each works only for the key that asked. So sending someone a
   sign-in link gains nothing.
 - **Asking for a pass needs no proof**, as passes are useless without the key.
+  The answer also has the account's name, so whoever knows a device's public key,
+  such as a server, can look that up.
 - **Clients check what servers ask for**: the service must have an `https`
   address, and its pass must name the server, or the server does not get it.
 - **Passkeys belong to beamspeak.io**, the parent of all hosts, but only
   id.beamspeak.io can use them, because the service checks where they were used.
 
 Aliases are what users say they are called. They come from the client at each
-login, so they need no accounts. Clients add digits of the key to those that
+login, so they need no accounts. If a user chose none, their client sends the name
+of their account. Clients add digits of the key to those that
 clash, and servers refuse invisible characters that would hide a clash.
 
 ## Deployment

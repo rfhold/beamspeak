@@ -338,7 +338,17 @@ impl Client {
                 self.expires = expires;
             }
             Body::InviteCreate(_) => self.invite()?,
+            Body::InviteCancel(pb::InviteCancel { code }) => self.cancel_invite(&code)?,
             Body::MemberRemove(pb::MemberRemove { user }) => self.remove(&user)?,
+            Body::MembersRequest(_) => self.list_members()?,
+            Body::Profile(profile) => {
+                self.publish(Body::Profile(profile))?;
+                if let Some(members) = &self.shared.config.members {
+                    // Only the list of members lacks it if this fails.
+                    let Member { user, alias, .. } = &self.member;
+                    let _ = members.set_alias(user, alias, SystemTime::now());
+                }
+            }
             Body::RtcSignal(signal) if self.shared.relay.is_some() => {
                 self.connect_voice(&signal)?;
             }
@@ -481,15 +491,52 @@ impl Client {
 
     fn invite(&self) -> Result<(), Refusal> {
         match self.members()?.invite(SystemTime::now()) {
-            Ok((code, expires)) => {
-                let expires = expires.duration_since(UNIX_EPOCH).unwrap_or_default();
-                let expires_ms = expires.as_millis() as u64;
-                let invite = Body::Invite(pb::Invite { code, expires_ms });
-                self.member.outbox.send(0, invite);
+            Ok(invite) => {
+                self.member.outbox.send(0, Body::Invite(describe(invite)));
                 Ok(())
             }
             Err(err) => refuse("no_invite", err.to_string()),
         }
+    }
+
+    fn cancel_invite(&self, code: &str) -> Result<(), Refusal> {
+        match self.members()?.cancel(code, SystemTime::now()) {
+            Ok(()) => Ok(()),
+            Err(err) => refuse("not_cancelled", err.to_string()),
+        }
+    }
+
+    fn list_members(&self) -> Result<(), Refusal> {
+        let list = self.members()?;
+        let present = self.shared.hub.lock().unwrap().users();
+        let (members, mut owners) = list.users();
+        for owner in &self.shared.config.owners {
+            owners.entry(*owner).or_default();
+        }
+        let members = members
+            .into_iter()
+            .filter(|(it, _)| !owners.contains_key(it));
+        let members: Vec<_> = members.map(|(user, alias)| (user, alias, false)).collect();
+        let owners = owners.into_iter().map(|(user, alias)| (user, alias, true));
+        let describe_user = |(user, alias, owner): ([u8; 32], String, bool)| {
+            let now = present.get(&user);
+            pb::ServerMember {
+                user: user.to_vec().into(),
+                alias: now.filter(|it| !it.is_empty()).cloned().unwrap_or(alias),
+                owner,
+                present: now.is_some(),
+            }
+        };
+        let list = pb::MemberList {
+            members: owners.chain(members).map(describe_user).collect(),
+            invites: list
+                .invites(SystemTime::now())
+                .into_iter()
+                .map(describe)
+                .collect(),
+        };
+        self.member.outbox.send(0, Body::MemberList(list));
+        Ok(())
     }
 
     /// Connects to another server for the client.
@@ -623,5 +670,13 @@ impl RateLimiter {
             self.allowance -= 1.0;
         }
         allowed
+    }
+}
+
+fn describe((code, expires): (String, SystemTime)) -> pb::Invite {
+    let expires = expires.duration_since(UNIX_EPOCH).unwrap_or_default();
+    pb::Invite {
+        code,
+        expires_ms: expires.as_millis() as u64,
     }
 }

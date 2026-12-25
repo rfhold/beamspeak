@@ -5,16 +5,16 @@ use std::borrow::Cow;
 use gpui_kit::component::IconNamed;
 use gpui_kit::{App, AssetSource, Result, SharedString};
 
-pub const SANS: &str = "IBM Plex Sans";
-pub const MONO: &str = "IBM Plex Mono";
+pub const SANS: &str = "Noto Sans";
+pub const MONO: &str = "Noto Sans Mono";
 
 pub fn load_fonts(cx: &App) {
     let fonts: [&[u8]; 5] = [
-        include_bytes!("../fonts/IBMPlexSans-Regular.ttf"),
-        include_bytes!("../fonts/IBMPlexSans-Italic.ttf"),
-        include_bytes!("../fonts/IBMPlexSans-SemiBold.ttf"),
-        include_bytes!("../fonts/IBMPlexSans-Bold.ttf"),
-        include_bytes!("../fonts/IBMPlexMono-Regular.ttf"),
+        include_bytes!("../fonts/NotoSans-Regular.ttf"),
+        include_bytes!("../fonts/NotoSans-Italic.ttf"),
+        include_bytes!("../fonts/NotoSans-Medium.ttf"),
+        include_bytes!("../fonts/NotoSans-Bold.ttf"),
+        include_bytes!("../fonts/NotoSansMono-Regular.ttf"),
     ];
     cx.text_system()
         .add_fonts(fonts.map(Cow::Borrowed).into())
@@ -46,18 +46,20 @@ macro_rules! icons {
 icons! {
     ArrowDown "arrow-down"
     Captions "captions"
+    Field "field"
     Hash "hash"
     ImageOff "image-off"
     Leave "log-out"
-    Loader "loader"
     LoaderCircle "loader-circle"
     Mic "mic"
     MicOff "mic-off"
     HangUp "phone-off"
     Plus "plus"
     Send "send"
+    Users "users"
     Voice "audio-lines"
     Warning "triangle-alert"
+    Wordmark "wordmark"
 }
 
 /// Serves the icons to GPUI. Pass to `with_assets`.

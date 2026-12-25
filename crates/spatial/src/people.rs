@@ -1,8 +1,11 @@
 //! What people look like.
 
+use std::f32::consts::{FRAC_PI_2, TAU};
+
+use beamspeak_core::{NAME_DOTS, name_dots, voice_level};
 use bevy::prelude::*;
 
-use crate::look::{GREEN, Shapes, glowing, matte, name_color, part};
+use crate::look::{Dotted, LINE, PLATE, Paint, SYSTEM, YOU, glowing, matte, name_color, part};
 use crate::world::{Person, Player};
 
 /// How far people move before a step is complete.
@@ -11,33 +14,85 @@ const TURN_RATE: f32 = 10.0;
 
 pub fn plugin(app: &mut App) {
     app.init_resource::<Shared>()
-        .add_systems(Update, (dress, show_speaking, animate));
+        .add_systems(Update, (dress, show_speaking, animate, pulse));
 }
 
-/// Materials that everyone uses.
+/// How wide a face is, and the space between its dots.
+const FACE: f32 = 0.6;
+const DOT: f32 = 0.52 / NAME_DOTS as f32;
+
+/// What everyone uses.
 #[derive(Resource)]
 struct Shared {
-    eyes: Handle<StandardMaterial>,
-    speaking: Handle<StandardMaterial>,
-    own: Handle<StandardMaterial>,
     torso: Handle<Mesh>,
+    head: Handle<Mesh>,
+    /// The dots of a face that are not lit.
+    grid: Handle<Mesh>,
     ring: Handle<Mesh>,
+    unlit: Handle<Paint>,
+    speaking: Handle<Paint>,
+    own: Handle<Paint>,
 }
 
 impl FromWorld for Shared {
     fn from_world(world: &mut World) -> Self {
+        const RING_DOTS: usize = 18;
+        let around = (0..RING_DOTS).map(|index| {
+            let (sin, cos) = (index as f32 / RING_DOTS as f32 * TAU).sin_cos();
+            Vec3::new(sin * 0.55, 0.0, cos * 0.55)
+        });
         let mut meshes = world.resource_mut::<Assets<Mesh>>();
-        let torso = meshes.add(Capsule3d::new(0.27, 0.5));
-        let ring = meshes.add(Torus::new(0.42, 0.5));
-        let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+        let torso = meshes.add(Capsule3d::new(0.25, 0.42));
+        let head = meshes.add(rounded_slab(FACE, 0.13, 0.16));
+        let grid = meshes.add(balls(0.016, face(|_, _| true)));
+        let ring = meshes.add(balls(0.045, around));
+        let mut materials = world.resource_mut::<Assets<Paint>>();
         Self {
-            eyes: materials.add(matte(Color::srgb(0.05, 0.05, 0.07))),
-            speaking: materials.add(glowing(GREEN, 4.0)),
-            own: materials.add(glowing(Color::srgb(0.8, 0.85, 1.0), 0.6)),
             torso,
+            head,
+            grid,
             ring,
+            unlit: materials.add(glowing(LINE, 0.5)),
+            speaking: materials.add(glowing(SYSTEM, 3.0)),
+            own: materials.add(glowing(YOU, 1.2)),
         }
     }
+}
+
+/// Where the dots of a face are that `is_lit` picks by row and column.
+fn face(is_lit: impl Fn(usize, usize) -> bool) -> impl Iterator<Item = Vec3> {
+    let cells = (0..NAME_DOTS * NAME_DOTS).map(|cell| (cell / NAME_DOTS, cell % NAME_DOTS));
+    let middle = (NAME_DOTS - 1) as f32 / 2.0;
+    cells
+        .filter(move |&(row, column)| is_lit(row, column))
+        .map(move |(row, column)| Vec3::new(column as f32 - middle, middle - row as f32, 0.0) * DOT)
+}
+
+/// Many balls that are drawn at once.
+fn balls(radius: f32, places: impl Iterator<Item = Vec3>) -> Mesh {
+    let ball = Sphere::new(radius).mesh().uv(12, 8);
+    merged(places.map(|at| ball.clone().translated_by(at)))
+}
+
+/// Upright, facing forward.
+fn rounded_slab(width: f32, corner: f32, depth: f32) -> Mesh {
+    let inner = width - 2.0 * corner;
+    let bars = [(width, inner), (inner, width)]
+        .map(|(width, height)| Cuboid::new(width, height, depth).mesh().build());
+    let post = Cylinder::new(corner, depth).mesh().resolution(24).build();
+    let post = post.rotated_by(Quat::from_rotation_x(FRAC_PI_2));
+    let corners = [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)]
+        .map(|(x, y)| Vec3::new(x, y, 0.0) * inner / 2.0)
+        .map(|at| post.clone().translated_by(at));
+    merged(bars.into_iter().chain(corners))
+}
+
+fn merged(meshes: impl Iterator<Item = Mesh>) -> Mesh {
+    let whole = meshes.reduce(|mut whole, mesh| {
+        whole.merge(&mesh).expect("meshes of the same kind");
+        whole
+    });
+    whole.expect("at least one mesh")
 }
 
 /// The parts of a person.
@@ -55,36 +110,36 @@ fn dress(
     mut commands: Commands,
     // Names are unknown until logged in.
     people: Query<(Entity, &Person, &Transform), Without<Figure>>,
-    shapes: Res<Shapes>,
     shared: Res<Shared>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<Paint>>,
 ) {
     for (entity, person, at) in &people {
         if person.member.name.is_empty() {
             continue;
         }
-        let color = name_color(&person.member.name);
-        let clothes = materials.add(matte(color));
-        let skin = materials.add(matte(color.mix(&Color::WHITE, 0.55)));
-        let ball = |size, at, paint| part(&shapes.ball, [size; 3], at, paint);
+        let name = &person.member.name;
+        let color = name_color(name);
+        let skin = materials.add(matte(PLATE).rim(color, 0.9));
+        let lit = materials.add(glowing(color, 1.6));
+        let dots = name_dots(name);
+        let dots = meshes.add(balls(0.043, face(|row, column| dots[row][column])));
+        let piece = |mesh: &Handle<Mesh>, paint: &Handle<Paint>, height, forward| {
+            part(mesh, [1.0; 3], [0.0, height, forward], paint)
+        };
         let body = (Transform::default(), Visibility::default());
         let body = commands.spawn(body).id();
         commands.entity(body).with_children(|body| {
-            body.spawn((
-                Mesh3d(shared.torso.clone()),
-                MeshMaterial3d(clothes),
-                Transform::from_xyz(0.0, 0.62, 0.0),
-            ));
-            body.spawn(ball(0.52, [0.0, 1.38, 0.0], &skin));
-            for x in [-0.09, 0.09] {
-                body.spawn(ball(0.07, [x, 1.42, 0.235], &shared.eyes));
-            }
+            body.spawn(piece(&shared.torso, &skin, 0.54, 0.0));
+            body.spawn(piece(&shared.head, &skin, 1.38, 0.0));
+            body.spawn(piece(&shared.grid, &shared.unlit, 1.38, 0.08));
+            body.spawn(piece(&dots, &lit, 1.38, 0.08));
         });
         let ring = commands
             .spawn((
                 Mesh3d(shared.ring.clone()),
                 MeshMaterial3d(shared.own.clone()),
-                Transform::from_xyz(0.0, 0.06, 0.0).with_scale(Vec3::new(1.0, 0.3, 1.0)),
+                Transform::from_xyz(0.0, 0.06, 0.0),
                 Visibility::Hidden,
             ))
             .id();
@@ -102,7 +157,7 @@ fn dress(
 fn show_speaking(
     people: Query<(Ref<Person>, Ref<Figure>, Option<&Player>)>,
     shared: Res<Shared>,
-    mut rings: Query<(&mut Visibility, &mut MeshMaterial3d<StandardMaterial>)>,
+    mut rings: Query<(&mut Visibility, &mut MeshMaterial3d<Paint>)>,
 ) {
     for (person, figure, player) in &people {
         if !person.is_changed() && !figure.is_added() {
@@ -125,7 +180,7 @@ fn show_speaking(
     }
 }
 
-/// People face where they walk, with a spring in their step.
+/// People turn to where they walk, with a spring in their step.
 fn animate(
     time: Res<Time>,
     mut people: Query<(&Transform, &mut Figure)>,
@@ -144,11 +199,31 @@ fn animate(
             continue;
         };
         if distance / seconds > 0.5 {
-            let facing = Quat::from_rotation_y(moved.x.atan2(moved.z));
+            // Never so far that nobody can tell who they are.
+            let facing = Quat::from_rotation_y(moved.normalize().x * 0.75);
             let progress = (TURN_RATE * seconds).min(1.0);
             body.rotation = body.rotation.slerp(facing, progress);
         }
         let step = figure.walked / STRIDE * std::f32::consts::PI;
         body.translation.y = step.sin().abs() * 0.09 * figure.pace;
+    }
+}
+
+/// Rings move with the voice.
+fn pulse(
+    time: Res<Time>,
+    people: Query<(&Person, &Figure)>,
+    mut rings: Query<&mut Transform, Without<Figure>>,
+) {
+    for (person, figure) in &people {
+        let Ok(mut ring) = rings.get_mut(figure.ring) else {
+            continue;
+        };
+        let size = if person.member.speaking {
+            0.85 + 0.4 * voice_level(0, time.elapsed_secs_wrapped())
+        } else {
+            1.0
+        };
+        ring.set_if_neq(ring.with_scale(Vec3::new(size, 1.0, size)));
     }
 }

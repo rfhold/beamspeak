@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use beamspeak_browser::{default_server, window};
 use beamspeak_core::{
-    Chat, Entry, LinkPhase, MAX_TEXT_BYTES, Member, State, Status, clean_alias, hex, name_hue,
-    parse_server,
+    Chat, Entry, LinkPhase, MAX_TEXT_BYTES, Member, NAME_DOTS, Roster, State, Status, clean_alias,
+    hex, name_dots, name_hue, parse_server,
 };
 use wasm_bindgen::prelude::*;
 use web_sys::{
@@ -14,7 +14,7 @@ use web_sys::{
     HtmlSelectElement, HtmlTextAreaElement, UrlSearchParams,
 };
 
-use crate::dom::{create, get, listen, set, set_text};
+use crate::dom::{create, document, get, listen, set, set_text};
 use crate::markdown;
 
 const MAX_ROWS: u32 = 10_000;
@@ -24,9 +24,9 @@ pub struct Page {
     logs: HashMap<String, Log>,
     /// Who is listed.
     people: Vec<(&'static str, Vec<Member>)>,
-    /// Whether people can be removed from the server, and shown as such.
-    can_remove: bool,
-    shown_removable: bool,
+    /// Whether the user looks at the members of the server, not at a channel.
+    managing: bool,
+    roster: Option<Roster>,
     /// What is shown now. Absent until the user connects.
     state: Option<State>,
 }
@@ -71,8 +71,8 @@ impl Page {
             channels: ["lobby", "general", "music"].map(Into::into).into(),
             logs: HashMap::new(),
             people: Vec::new(),
-            can_remove: false,
-            shown_removable: false,
+            managing: false,
+            roster: None,
             state: None,
         }
     }
@@ -88,6 +88,7 @@ impl Page {
         get::<Element>("host").set_text_content(Some(host));
         let through = get::<HtmlInputElement>("through").value();
         get::<HtmlElement>("visit-3d").set_hidden(!through.trim().is_empty());
+        self.manage(false);
         self.reveal(true);
         focus("text");
     }
@@ -99,6 +100,23 @@ impl Page {
         self.reveal(false);
         let options = get::<Element>("options").has_attribute("open");
         focus(if options { "server" } else { "enter" });
+    }
+
+    /// Shows the members of the server instead of the channel, or the channel.
+    pub fn manage(&mut self, managing: bool) {
+        self.managing = managing;
+        get::<HtmlElement>("roster").set_hidden(!managing);
+        get::<HtmlElement>("chat").set_hidden(managing);
+        let current = if managing { "page" } else { "false" };
+        set(&get("members"), "aria-current", current);
+        if let Some(state) = &self.state {
+            self.show_channel(&state.channel.clone());
+        }
+        focus(if managing { "roster" } else { "text" });
+    }
+
+    pub fn is_managing(&self) -> bool {
+        self.managing
     }
 
     fn reveal(&self, connected: bool) {
@@ -127,11 +145,15 @@ impl Page {
         status.set_class_name(match state.status {
             Status::Online => "online",
             Status::Refused(_) => "refused",
-            Status::Connecting | Status::Offline(_) | Status::SignIn(_) => "",
+            Status::Connecting | Status::Offline(_) => "busy",
+            Status::SignIn(_) => "",
         });
         set_text(&status, state.status.label());
         let trouble = state.status.trouble();
-        get::<HtmlElement>("notice").set_hidden(trouble.is_none());
+        let notice = get::<HtmlElement>("notice");
+        notice.set_hidden(trouble.is_none());
+        let refused = matches!(state.status, Status::Refused(_));
+        notice.set_class_name(if refused { "refused" } else { "" });
         let sign_in = matches!(state.status, Status::SignIn(_));
         get::<HtmlElement>("sign-in").set_hidden(!sign_in);
         set_text(&get("trouble"), &trouble.unwrap_or_default());
@@ -139,6 +161,7 @@ impl Page {
         self.show_people(state);
         self.show_controls(state);
         show_invite(state);
+        self.show_roster(state);
         show_captions(state);
         self.check_message();
     }
@@ -149,7 +172,7 @@ impl Page {
         for channel in &self.channels {
             let button = create("button", "");
             set(&button, "data-channel", channel);
-            if channel == name {
+            if channel == name && !self.managing {
                 set(&button, "aria-current", "true");
             }
             append(&button, &create("i", "icon hash"));
@@ -171,16 +194,14 @@ impl Page {
 
     fn show_people(&mut self, state: &State) {
         let mut groups = state.groups();
-        self.can_remove = state.can_invite && state.is_online();
         for member in groups.iter_mut().flat_map(|(_, members)| members) {
             // Shown elsewhere, and changes often.
             member.remark = None;
         }
-        if self.people == groups && self.shown_removable == self.can_remove {
+        if self.people == groups {
             return;
         }
         self.people = groups;
-        self.shown_removable = self.can_remove;
         let people = get::<Element>("people");
         people.set_text_content(None);
         for (name, members) in &self.people {
@@ -188,18 +209,78 @@ impl Page {
             append(&people, &labelled("h2", "", &heading));
             let list = create("ul", "");
             for member in members {
-                let row = person(member);
-                // The user has no entry of their own.
-                if self.can_remove && member.user != [0; 32] {
-                    let button = labelled("button", "quiet", "Remove");
-                    set(&button, "data-user", &hex(&member.user));
-                    set(&button, "data-name", &member.name);
-                    set(&button, "aria-label", &format!("Remove {}", member.name));
-                    append(&row, &button);
-                }
-                append(&list, &row);
+                append(&list, &person(member));
             }
             append(&people, &list);
+        }
+    }
+
+    /// Everyone with access, for owners who look.
+    fn show_roster(&mut self, state: &State) {
+        let (status, class) = match &state.roster {
+            _ if !state.is_online() => ("Not connected", ""),
+            None => ("Loading", "busy"),
+            Some(_) => ("", ""),
+        };
+        let line = get::<Element>("roster-status");
+        set_text(&line, status);
+        line.set_class_name(class);
+        if self.roster == state.roster {
+            return;
+        }
+        self.roster.clone_from(&state.roster);
+        let lists = get::<Element>("roster-lists");
+        lists.set_text_content(None);
+        let Some(roster) = &state.roster else {
+            return;
+        };
+        let section = |name: &str, count: usize| {
+            let heading = format!("{name} \u{b7} {count}");
+            append(&lists, &labelled("h2", "", &heading));
+            let list = create("ul", "plate");
+            append(&lists, &list);
+            list
+        };
+        let list = section("People with access", roster.people.len());
+        for person in &roster.people {
+            let member = Member {
+                name: person.name.clone(),
+                ..Default::default()
+            };
+            let you = if person.is_me { " (you)" } else { "" };
+            let row = entry(&format!("{}{you}", person.name), person.note());
+            row.insert_before(&avatar(&member), row.first_child().as_ref())
+                .expect("valid child");
+            let class = if person.present { "present" } else { "" };
+            row.set_class_name(class);
+            if !person.is_owner {
+                let button = labelled("button", "danger", "Remove");
+                set(&button, "data-user", &hex(&person.user));
+                set(&button, "data-name", &person.name);
+                set(&button, "aria-label", &format!("Remove {}", person.name));
+                append(&row, &button);
+            }
+            append(&list, &row);
+        }
+        if roster.invites.is_empty() {
+            return;
+        }
+        let list = section("Unused invites", roster.invites.len());
+        let now = js_sys::Date::now() as u64;
+        for invite in &roster.invites {
+            // Enough to find it again in a message.
+            let name = invite.code.get(..8).unwrap_or(&invite.code);
+            let row = entry(&format!("Invite {name}"), &invite.note(now));
+            row.set_class_name(if invite.ends_soon(now) { "ending" } else { "" });
+            let copy = labelled("button", "", "Copy link");
+            set(&copy, "data-link", &invite.link);
+            set(&copy, "aria-label", &format!("Copy link of invite {name}"));
+            append(&row, &copy);
+            let cancel = labelled("button", "danger", "Cancel");
+            set(&cancel, "data-code", &invite.code);
+            set(&cancel, "aria-label", &format!("Cancel invite {name}"));
+            append(&row, &cancel);
+            append(&list, &row);
         }
     }
 
@@ -208,7 +289,9 @@ impl Page {
         me.set_text_content(None);
         append(&me, &avatar(&state.me()));
         set_text(&get("name"), &state.name);
-        set_text(&get("audio"), &state.voice_summary());
+        let audio = get::<Element>("audio");
+        set_text(&audio, &state.voice_summary());
+        audio.set_class_name(if state.is_voice_waiting() { "busy" } else { "" });
 
         let voice = get::<HtmlButtonElement>("voice");
         voice.set_disabled(!state.in_voice && !state.is_online());
@@ -347,7 +430,8 @@ fn row(entry: &Entry, heading: bool) -> Element {
 /// For owners: a link to send to someone.
 fn show_invite(state: &State) {
     let allowed = state.can_invite && state.is_online();
-    get::<HtmlElement>("inviting").set_hidden(!allowed);
+    get::<HtmlElement>("managing").set_hidden(!allowed);
+    get::<HtmlButtonElement>("invite").set_disabled(!allowed);
     get::<HtmlElement>("invite").set_hidden(state.invite.is_some());
     get::<HtmlElement>("invitation").set_hidden(state.invite.is_none());
     let link = get::<HtmlInputElement>("link");
@@ -361,12 +445,20 @@ fn show_invite(state: &State) {
 pub fn copy_invite() {
     let link = get::<HtmlInputElement>("link");
     link.select();
-    // Only there on https and localhost. Otherwise the link is selected now.
-    let clipboard = js_sys::Reflect::get(&window().navigator(), &"clipboard".into());
-    if clipboard.is_ok_and(|it| !it.is_undefined()) {
-        let _ = window().navigator().clipboard().write_text(&link.value());
+    // Otherwise the link is selected now.
+    if copy(&link.value()) {
         set_text(&get("copy"), "Copied");
     }
+}
+
+/// Whether that is possible, which it is only on https and localhost.
+pub fn copy(text: &str) -> bool {
+    let clipboard = js_sys::Reflect::get(&window().navigator(), &"clipboard".into());
+    let possible = clipboard.is_ok_and(|it| !it.is_undefined());
+    if possible {
+        let _ = window().navigator().clipboard().write_text(text);
+    }
+    possible
 }
 
 /// Shows what people say without it going into the chat.
@@ -395,10 +487,20 @@ fn show_captions(state: &State) {
     }
 }
 
+/// A row with a name and what there is to say about it.
+fn entry(name: &str, note: &str) -> Element {
+    let row = create("li", "");
+    let words = create("div", "");
+    append(&words, &labelled("strong", "", name));
+    append(&words, &labelled("small", "", note));
+    append(&row, &words);
+    row
+}
+
 fn person(member: &Member) -> Element {
     let (class, icon, note) = match member.link_phase() {
-        _ if member.speaking => ("speaking", None, "talking"),
-        Some(LinkPhase::Connecting) => ("", Some("icon connecting"), "voice is connecting"),
+        _ if member.speaking => ("speaking", Some("levels"), "talking"),
+        Some(LinkPhase::Connecting) => ("", Some("busy"), "voice is connecting"),
         Some(LinkPhase::Failed) => ("", Some("icon failed"), "no voice connection"),
         Some(LinkPhase::Connected) | None => ("", None, ""),
     };
@@ -423,12 +525,37 @@ fn avatar(member: &Member) -> Element {
         "avatar"
     };
     let avatar = create("span", class);
-    // Drawn by the stylesheet, which keeps them out of copied text.
-    let initials: String = member.name.chars().take(2).collect();
-    set(&avatar, "data-initials", &initials);
     set(&avatar, "aria-hidden", "true");
+    append(&avatar, &pattern(&member.name));
     set_hue(&avatar, &member.name);
     avatar
+}
+
+/// The dots that go with a name.
+fn pattern(name: &str) -> Element {
+    let create = |tag| {
+        let element = document().create_element_ns(Some("http://www.w3.org/2000/svg"), tag);
+        element.expect("valid tag")
+    };
+    let picture = create("svg");
+    set(&picture, "viewBox", &format!("0 0 {NAME_DOTS} {NAME_DOTS}"));
+    let dots = name_dots(name);
+    for (lit, radius, opacity) in [(true, 0.4, "1"), (false, 0.14, "0.35")] {
+        let mut path = String::new();
+        for (row, dots) in dots.iter().enumerate() {
+            for (column, _) in dots.iter().enumerate().filter(|(_, dot)| **dot == lit) {
+                let (left, middle) = (column as f32 + 0.5 - radius, row as f32 + 0.5);
+                let half = |width| format!("a{radius} {radius} 0 1 0 {width} 0");
+                path += &format!("M{left} {middle}");
+                path += &(half(2. * radius) + &half(-2. * radius));
+            }
+        }
+        let shape = create("path");
+        set(&shape, "d", &path);
+        set(&shape, "opacity", opacity);
+        append(&picture, &shape);
+    }
+    picture
 }
 
 fn set_hue(element: &Element, name: &str) {

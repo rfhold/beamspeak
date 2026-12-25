@@ -3,14 +3,14 @@
 use std::rc::Rc;
 
 use beamspeak_core::{LinkPhase, Member, State};
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Context, Div, FontWeight, Pixels, div, px, uniform_list};
+use gpui_kit::{App, Context, Div, Pixels, div, px, uniform_list};
 
 use crate::app::BeamSpeak;
 use crate::assets::Glyph;
+use crate::dots::{activity, face, levels};
 use crate::theme::name_color;
 
 const ROW: Pixels = px(40.);
@@ -22,43 +22,19 @@ pub enum Row {
 
 impl BeamSpeak {
     pub(crate) fn list_people(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let rows = Rc::clone(&self.people);
+        let (rows, seconds) = (Rc::clone(&self.people), self.seconds());
         // Only the rows in view are drawn, so a crowd costs nothing extra.
-        let this = cx.entity();
-        let can_remove = self.state.as_ref().is_some_and(|state| state.can_invite);
-        let removing = self.removing;
         let list = uniform_list("people", rows.len(), move |range, _, cx| {
-            let first = range.start;
-            let rows = rows[range].iter().enumerate();
-            let draw = |(index, row)| {
-                let line = draw(row, cx);
-                let button = match row {
-                    // The user has no entry of their own.
-                    Row::Person(member) if can_remove && member.user != [0; 32] => {
-                        let (this, user) = (this.clone(), member.user);
-                        let sure = removing == Some(user);
-                        let button = Button::new(("remove", first + index))
-                            .xsmall()
-                            .label(if sure { "Sure?" } else { "Remove" });
-                        let button = if sure {
-                            button.danger()
-                        } else {
-                            button.ghost()
-                        };
-                        Some(button.on_click(move |_, _, cx| {
-                            this.update(cx, |this, cx| this.remove_member(user, cx));
-                        }))
-                    }
-                    _ => None,
-                };
-                line.children(button)
-            };
-            rows.map(draw).collect()
+            rows[range]
+                .iter()
+                .map(|row| draw(row, seconds, cx))
+                .collect()
         });
         v_flex()
             .w(px(224.))
             .flex_none()
             .h_full()
+            .bg(cx.theme().sidebar)
             .border_l_1()
             .border_color(cx.theme().border)
             .relative()
@@ -82,7 +58,7 @@ pub fn rows(state: &State) -> Vec<Row> {
         .collect()
 }
 
-fn draw(row: &Row, cx: &App) -> Div {
+fn draw(row: &Row, seconds: f32, cx: &App) -> Div {
     let theme = cx.theme();
     let line = h_flex().w_full().h(ROW).px_2().gap_2p5();
     let member = match row {
@@ -94,9 +70,13 @@ fn draw(row: &Row, cx: &App) -> Div {
         }
         Row::Person(member) => member,
     };
-    let trouble = match member.link_phase() {
-        Some(LinkPhase::Connecting) => Some((Glyph::Loader, theme.muted_foreground)),
-        Some(LinkPhase::Failed) => Some((Glyph::Warning, theme.warning)),
+    let sign = match member.link_phase() {
+        _ if member.speaking => Some(levels(seconds).into_any_element()),
+        Some(LinkPhase::Connecting) => Some(activity(4, seconds).into_any_element()),
+        Some(LinkPhase::Failed) => {
+            let icon = Icon::new(Glyph::Warning).small();
+            Some(icon.text_color(theme.warning).into_any_element())
+        }
         Some(LinkPhase::Connected) | None => None,
     };
     line.child(avatar(member, px(26.), cx))
@@ -108,35 +88,22 @@ fn draw(row: &Row, cx: &App) -> Div {
                 .when(member.speaking, |name| name.text_color(theme.success))
                 .child(member.name.clone()),
         )
-        .children(trouble.map(|(glyph, color)| Icon::new(glyph).small().text_color(color)))
+        .children(sign)
 }
 
-/// The start of someone's name in their color, ringed while they talk.
+/// The dots that go with someone's name, ringed while they talk.
 pub fn avatar(member: &Member, size: Pixels, cx: &App) -> impl IntoElement + use<> {
-    let color = name_color(&member.name);
     let ring = if member.speaking {
         cx.theme().success
     } else {
         gpui_kit::transparent_black()
     };
-    let initials: String = member.name.chars().take(2).collect();
     div()
         .flex_none()
-        .p(px(2.))
-        .rounded(px(9.))
+        .p(px(3.))
+        .rounded(px(11.))
         .border_2()
         .border_color(ring)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(size)
-                .rounded(px(6.))
-                .bg(color.opacity(0.2))
-                .text_color(color)
-                .text_size(size * 0.45)
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(initials),
-        )
+        .bg(name_color(&member.name).opacity(0.1))
+        .child(face(&member.name, size - px(2.)))
 }

@@ -4,11 +4,13 @@ use beamspeak_core::parse_server;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{ActiveTheme, Disableable, Sizable, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, IconNamed, Sizable, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, FontWeight, div, px};
+use gpui_kit::{Context, div, px, svg};
 
 use crate::app::BeamSpeak;
+use crate::assets::Glyph;
+use crate::theme::you;
 
 const THROUGH: &str = "Another server to connect by way of, so that this one cannot \
                        see your IP address. Whoever runs it can read your messages.";
@@ -32,10 +34,12 @@ impl BeamSpeak {
             .w(px(360.))
             .gap_3()
             .child(
-                div()
-                    .text_2xl()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("BeamSpeak"),
+                svg()
+                    .path(Glyph::Wordmark.path())
+                    .w(px(318.))
+                    .h(px(42.))
+                    .mb_3()
+                    .text_color(you()),
             )
             .child(
                 div()

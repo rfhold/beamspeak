@@ -815,6 +815,46 @@ async fn owners_invite_one_person_at_a_time() {
         "not_removed"
     );
 
+    client
+        .send(Body::Profile(pb::Profile {
+            alias: "Guest".into(),
+        }))
+        .await;
+    client
+        .until(|body| matches!(body, Body::Ack(_)).then_some(()))
+        .await;
+    let list = || Body::MembersRequest(pb::MembersRequest {});
+    assert_eq!(client.request(list()).await.unwrap_err(), "not_allowed");
+    let members = async |host: &mut Client| {
+        host.send(list()).await;
+        let list = host
+            .until(|body| match body {
+                Body::MemberList(list) => Some(list),
+                _ => None,
+            })
+            .await;
+        host.until(|body| matches!(body, Body::Ack(_)).then_some(()))
+            .await;
+        list
+    };
+    host.request(invite()).await.unwrap();
+    let listed = members(&mut host).await;
+    let is_guest = |it: &pb::ServerMember| it.user == guest.public_key().to_vec();
+    assert_eq!(listed.members.len(), 2);
+    assert!(listed.members[0].owner && !listed.members[0].present);
+    assert!(is_guest(&listed.members[1]) && listed.members[1].alias == "Guest");
+    let code_2 = listed.invites[0].code.clone();
+    let cancel = || {
+        let code = code_2.clone();
+        Body::InviteCancel(pb::InviteCancel { code })
+    };
+    assert_eq!(client.request(cancel()).await.unwrap_err(), "not_allowed");
+    host.request(cancel()).await.unwrap();
+    assert_eq!(host.request(cancel()).await.unwrap_err(), "not_cancelled");
+    assert!(members(&mut host).await.invites.is_empty());
+    let refused = attempt(&url, &stranger, &code_2).await.err();
+    assert_eq!(refused.unwrap(), "invalid_invite");
+
     // Members stay members after a restart, with or without the spent code.
     let url = start(config()).await;
     let mut client = attempt(&url, &guest, &code).await.ok().unwrap();

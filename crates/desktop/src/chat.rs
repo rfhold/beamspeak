@@ -5,18 +5,18 @@ use chrono::{DateTime, Local};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::message_scroller::MessageScroller;
-use gpui_kit::component::text::{MarkdownExtensions, TextView};
+use gpui_kit::component::text::{MarkdownExtensions, TextView, TextViewStyle};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconNamed, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, FontWeight, ImageSource, Resource, StyleRefinement, div, px,
+    AnyElement, App, Context, FontWeight, ImageSource, Resource, StyleRefinement, div, px, rems,
 };
 
 use crate::app::BeamSpeak;
 use crate::assets::Glyph;
 use crate::log::{Log, Row};
 use crate::people::avatar;
-use crate::theme::name_color;
+use crate::theme::{bright, name_color, system};
 
 /// As high as the field beside it while that has one line.
 const SEND_SIZE: f32 = 36.75;
@@ -37,7 +37,8 @@ impl BeamSpeak {
                     .min_w_0()
                     .truncate()
                     .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(bright())
                     .child(state.channel.clone()),
             )
             .child(
@@ -132,7 +133,7 @@ fn captions(state: &State, cx: &App) -> Option<impl IntoElement + use<>> {
                 .child(
                     div()
                         .flex_none()
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(name_color(name))
                         .child(name.to_string()),
                 )
@@ -149,7 +150,7 @@ fn captions(state: &State, cx: &App) -> Option<impl IntoElement + use<>> {
             .py_1p5()
             .gap_1()
             .rounded(cx.theme().radius)
-            .bg(cx.theme().secondary)
+            .bg(cx.theme().muted)
             .text_sm()
             .children(captions)
     })
@@ -159,14 +160,20 @@ impl BeamSpeak {
     /// Explains why nothing is happening, if that is so.
     fn trouble(&self, status: &Status, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let text = status.trouble()?;
-        let color = cx.theme().warning;
+        let theme = cx.theme();
+        // Waiting is no problem yet.
+        let color = match status {
+            Status::Refused(_) => theme.danger,
+            _ => theme.success,
+        };
         let banner = h_flex()
             .flex_none()
             .px_5()
             .py_2()
             .gap_2()
             .text_sm()
-            .bg(color.opacity(0.12))
+            .text_color(bright())
+            .bg(color.opacity(0.1))
             .child(Icon::new(Glyph::Warning).small().text_color(color))
             .child(div().flex_1().min_w_0().child(text));
         let sign_in = matches!(status, Status::SignIn(_)).then(|| {
@@ -191,10 +198,12 @@ fn draw(row: &Row, cx: &App) -> AnyElement {
         } => (name, text, *timestamp_ms),
         Entry::Notice(text) => {
             return line
-                .py_2()
-                .pl(px(54.))
+                .py_1()
+                .items_center()
+                .pl(px(37.))
                 .text_sm()
                 .text_color(theme.muted_foreground)
+                .child(div().size(px(5.)).rounded_full().bg(system()))
                 .child(text.clone())
                 .into_any_element();
         }
@@ -209,7 +218,7 @@ fn draw(row: &Row, cx: &App) -> AnyElement {
             .gap_2()
             .child(
                 div()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(name_color(name))
                     .child(name.clone()),
             )
@@ -224,8 +233,8 @@ fn draw(row: &Row, cx: &App) -> AnyElement {
         .flex_none()
         .w(px(34.))
         .when(row.heading, |side| side.child(avatar(&author, px(26.), cx)));
-    line.when(row.heading, |line| line.pt_4())
-        .py_1()
+    line.when(row.heading, |line| line.pt_3())
+        .py_0p5()
         .child(side)
         .child(v_flex().flex_1().min_w_0().children(heading).map(|body| {
             if row.plain {
@@ -237,11 +246,27 @@ fn draw(row: &Row, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// Leaves the room to the words.
+fn slim() -> TextViewStyle {
+    let refine = StyleRefinement::default;
+    TextViewStyle::default()
+        .paragraph_gap(rems(0.35))
+        .heading_font_size(|level, _| match level {
+            1 => px(18.),
+            2 => px(16.5),
+            _ => px(15.),
+        })
+        .code_block(refine().px_3().py_1p5().rounded(px(8.)))
+        .table(refine().rounded(px(8.)))
+        .table_cell(refine().py_0p5())
+}
+
 /// Shows what someone wrote. It can neither load anything, which would tell
 /// its author who is reading, nor lead anywhere but the web.
 fn markdown(id: u64, text: &str) -> TextView {
     let placeholder = |_: &_| ImageSource::Resource(Resource::Embedded(Glyph::ImageOff.path()));
     TextView::markdown(("message", id), text.to_string())
+        .style(slim())
         .markdown_extensions(MarkdownExtensions::default().raw_html(false))
         .image_source(placeholder)
         .on_link_click(|url, _, _, cx| {

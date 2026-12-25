@@ -12,7 +12,7 @@
 <body id="page">
 <main id="welcome">
   <form id="connect">
-    <h1>BeamSpeak</h1>
+    <h1><span class="wordmark" role="img" aria-label="BeamSpeak"></span></h1>
     <p id="destination"></p>
     <label for="alias">Your name <span class="hint">(optional)</span></label>
     <input id="alias" placeholder="What others call you" maxlength="32" autocomplete="nickname">
@@ -54,16 +54,8 @@
         <input id="channel" placeholder="Join a channel" aria-label="Join a channel" maxlength="64" autocapitalize="off" autocomplete="off">
       </form>
     </nav>
-    <section id="inviting" aria-label="Invite" hidden>
-      <button id="invite"><i class="icon plus"></i>Invite someone</button>
-      <div id="invitation" hidden>
-        <label for="link">Lets one person in, within 7 days:</label>
-        <input id="link" readonly>
-        <div class="buttons">
-          <button id="copy" class="primary">Copy link</button>
-          <button id="dismiss">Close</button>
-        </div>
-      </div>
+    <section id="managing" aria-label="This server" hidden>
+      <button id="members"><i class="icon users"></i><span>Members</span></button>
     </section>
     <section id="controls" aria-label="Your voice">
       <div class="myself">
@@ -101,6 +93,30 @@
       <button id="send" title="Send" aria-label="Send" disabled><i class="icon send"></i></button>
       <p id="hint"></p>
     </form>
+  </main>
+
+  <main id="roster" tabindex="-1" hidden>
+    <header>
+      <i class="icon users"></i>
+      <h1>Members</h1>
+      <button id="close-members">Close</button>
+    </header>
+    <div class="scroller">
+      <section aria-label="Invite">
+        <p>Only the people listed here can enter this server.</p>
+        <button id="invite" class="primary"><i class="icon plus"></i>Invite someone</button>
+        <div id="invitation" class="plate" hidden>
+          <label for="link">Send this link to one person. It works once, within 7 days.</label>
+          <input id="link" readonly>
+          <div class="buttons">
+            <button id="copy" class="primary">Copy link</button>
+            <button id="dismiss">Done</button>
+          </div>
+        </div>
+      </section>
+      <p id="roster-status" role="status"></p>
+      <div id="roster-lists"></div>
+    </div>
   </main>
 
   <aside id="people" aria-label="People"></aside>

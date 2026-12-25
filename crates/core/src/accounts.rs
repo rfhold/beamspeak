@@ -3,6 +3,14 @@
 use beamspeak_protocol as pb;
 use beamspeak_protocol::Message;
 
+/// What the service gives to a device that is signed in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Grant {
+    pub pass: Vec<u8>,
+    /// What the account is called. Empty if it has no name.
+    pub name: String,
+}
+
 /// Why there is no pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PassProblem {

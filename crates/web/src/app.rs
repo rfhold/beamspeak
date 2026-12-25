@@ -11,7 +11,7 @@ use gloo_timers::callback::Interval;
 use wasm_bindgen::JsCast;
 use web_sys::{Element, Event, HtmlInputElement, KeyboardEvent};
 
-use crate::dom::{get, listen};
+use crate::dom::{get, listen, set_text};
 use crate::page::{self, Page};
 
 struct App {
@@ -78,6 +78,8 @@ impl Handle {
         on("invite", "click", |app| app.update(Client::create_invite));
         on("dismiss", "click", |app| app.update(Client::dismiss_invite));
         on("copy", "click", |_| page::copy_invite());
+        on("members", "click", |app| app.manage(true));
+        on("close-members", "click", |app| app.manage(false));
         on("voice", "click", Self::toggle_voice);
         on("mute", "click", Self::toggle_mute);
         on("microphone", "change", |app| {
@@ -106,12 +108,22 @@ impl Handle {
             }
         });
         let app = self.clone();
-        listen("people", "click", move |event: Event| {
+        listen("roster-lists", "click", move |event: Event| {
             let target = event.target().map(|target| target.unchecked_into());
             let button = target.and_then(|it: Element| it.closest("button").ok()?);
             let Some(button) = button else {
                 return;
             };
+            if let Some(link) = button.get_attribute("data-link") {
+                if page::copy(&link) {
+                    set_text(&button, "Copied");
+                }
+                return;
+            }
+            if let Some(code) = button.get_attribute("data-code") {
+                app.update(|client| client.cancel_invite(&code));
+                return page::focus("roster");
+            }
             let name = button.get_attribute("data-name").unwrap_or_default();
             let question = format!("Remove {name} from this server? They would need a new invite.");
             let user = button.get_attribute("data-user").unwrap_or_default();
@@ -119,6 +131,7 @@ impl Handle {
                 && window().confirm_with_message(&question).unwrap_or(false)
             {
                 app.update(|client| client.remove_member(user));
+                page::focus("roster");
             }
         });
         let app = self.clone();
@@ -192,8 +205,17 @@ impl Handle {
     }
 
     fn join(&self, channel: &str) {
+        self.manage(false);
         self.update(|client| client.join(channel));
         page::focus("text");
+    }
+
+    /// Shows who may use the server, for owners.
+    fn manage(&self, on: bool) {
+        if self.0.borrow().page.is_managing() != on {
+            self.0.borrow_mut().page.manage(on);
+            self.update(|client| client.watch_members(on));
+        }
     }
 
     fn say(&self) {

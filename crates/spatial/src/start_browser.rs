@@ -42,6 +42,7 @@ pub fn run() {
         Err(problem) => {
             if let Some(element) = document().get_element_by_id("problem") {
                 element.set_text_content(Some(&problem));
+                element.set_class_name("");
             }
         }
     }

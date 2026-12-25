@@ -61,13 +61,15 @@ quiet level and your speaking level.
 ## Names and invites
 
 Everyone can choose a name when connecting. The client remembers it and uses it
-on every server. Where two people in a channel share a name, both are shown with
+on every server. Whoever leaves it empty goes by the name of their account, if
+the server uses accounts. Where two people in a channel share a name, both are shown with
 the start of their key.
 
 `--members FILE` makes a server that only its owners, and whoever they invite,
 can use. When it starts without an owner, it prints a link that makes one person
-the owner. Owners get an "Invite someone" button in the desktop and browser
-clients, and can remove people there. An invite link lets in one person within 7
+the owner. In the desktop and browser clients, owners get a "Members" page, where
+they can invite people, cancel invites that nobody used yet, and remove anyone,
+connected or not. An invite link lets in one person within 7
 days. It opens the browser client, or can be entered as the server's address in
 any client.
 

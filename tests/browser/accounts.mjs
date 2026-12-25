@@ -71,7 +71,7 @@ try {
   await press(page, "create");
   await status(page, "Connected");
   assert.equal(await page.eval("location.hash"), "", "the code leaves the address bar");
-  await shows(page, "inviting");
+  await shows(page, "managing");
   step("a new account becomes the owner, with the link that the server printed");
 
   await page.reload();
@@ -88,7 +88,7 @@ try {
   await shows(page, "start");
   await press(page, "login");
   await status(page, "Connected");
-  await shows(page, "inviting");
+  await shows(page, "managing");
   step("another device needs the passkey, but no invite");
 
   // Stands in for the user's browser, by writing down what it should open.
@@ -164,7 +164,8 @@ try {
   await shows(page, "start");
   await press(page, "login");
   await status(page, "Connected");
-  await shows(page, "inviting");
+  await shows(page, "managing");
+  await press(page, "members");
   await press(page, "invite");
   const invite = await until("invite", () => page.eval(`document.getElementById("link").value`));
   await page.eval("localStorage.clear()");
@@ -183,21 +184,35 @@ try {
   const guest = await firefox.page(web(PUBLIC_WEB));
   await guest.eval("localStorage.clear()");
   await guest.reload();
+  await ready(guest);
   await connect(guest, invite);
   await shows(guest, "start");
   await guest.eval(`void (document.getElementById("name").value = "Bob")`);
   await press(guest, "create");
   await status(guest, "Connected");
-  assert.equal(await guest.eval(`document.getElementById("inviting").hidden`), true);
+  assert.equal(await guest.eval(`document.getElementById("managing").hidden`), true);
   step("an invited person makes an account and is let in");
 
   await page.activate();
   await page.eval(`void (window.confirm = () => true)`);
-  await until("someone to remove", async () => (await page.count("#people li button")) === 1);
-  await page.eval(`void document.querySelector("#people li button").click()`);
+  await press(page, "members");
+  await holds("someone to remove", page, `document.querySelector("#roster-lists [data-user]")?.dataset.name === "Bob"`);
+  await page.eval(`void document.querySelector("#roster-lists [data-user]").click()`);
   await trouble(guest, "turned you away");
   await until("empty", async () => (await page.count("#people li")) === 1);
+  await until("nobody to remove", async () => (await page.count("#roster-lists [data-user]")) === 0);
   step("the owner removes them again");
+
+  await press(page, "invite");
+  await until("the invite", async () => (await page.count("#roster-lists [data-code]")) === 1);
+  const unused = await page.eval(`document.getElementById("link").value`);
+  await page.eval(`void document.querySelector("#roster-lists [data-code]").click()`);
+  await until("no invites", async () => (await page.count("#roster-lists [data-code]")) === 0);
+  await guest.activate();
+  await guest.reload();
+  await connect(guest, unused);
+  await trouble(guest, "already used");
+  step("a cancelled invite lets nobody in");
 
   manage("block", "Bob");
   await guest.reload();

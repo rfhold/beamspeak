@@ -274,6 +274,7 @@ async function inviteTests(web) {
   await page.eval(`void localStorage.setItem("beamspeak.identity", "${hex(owner.d)}")`);
   await page.reload();
   await join(page);
+  await page.click("#members");
   await page.click("#invite");
   const link = await until("invite", () => page.eval(`document.getElementById("link").value`));
   // Without TLS there is no telling where the web client is.
@@ -290,10 +291,13 @@ async function inviteTests(web) {
   await guest.keys("Ann", "Enter");
   await online(guest);
   assert.equal(await nameOf(guest), "Ann");
-  assert.equal(await guest.eval(`document.getElementById("inviting").hidden`), true);
+  assert.equal(await guest.eval(`document.getElementById("managing").hidden`), true);
   await until("alias", async () => (await page.text("people")).includes("Ann"));
-
+  const listed = (note) => async () => /Ann(.*)Remove/s.exec(await page.text("roster-lists"))?.[1].includes(note);
+  await until("Ann among the members", listed("Here now"));
   await guest.reload();
+  await until("Ann still there when away", listed("Not here"));
+
   await join(guest);
   assert.equal(await nameOf(guest), "Ann", "the alias is remembered");
   await guest.eval("localStorage.clear()");

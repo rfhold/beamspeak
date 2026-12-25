@@ -3,9 +3,12 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use beamspeak_core::{Chat, Entry, Identity, Member, Session, State, Status};
+use beamspeak_core::{
+    Chat, Entry, Identity, Member, OpenInvite, Person, Roster, Session, State, Status,
+};
 use beamspeak_desktop::{Icons, Start, Update};
 use futures_channel::mpsc::unbounded;
+use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AnyWindowHandle, HeadlessAppContext, px, size};
 
 const CHAT: [(&str, &str); 6] = [
@@ -50,11 +53,40 @@ fn main() -> gpui_kit::Result<()> {
         members: Default::default(),
         ..quiet.clone()
     };
+    let person = |user: u8, name: &str, present| Person {
+        user: [user; 32],
+        name: name.into(),
+        is_owner: user == 0,
+        is_me: user == 0,
+        present,
+    };
+    let invite = |code: &str, expires_ms| OpenInvite {
+        code: code.into(),
+        link: format!("https://example.com/#invite={code}"),
+        expires_ms,
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let week = now.as_millis() as u64 + 7 * 24 * 60 * 60 * 1000;
+    let invites = vec![invite("5b1c09d7e2", week), invite("a94f7e03bb", 1)];
+    let owner = State {
+        can_invite: true,
+        invite: Some(invites[0].link.clone()),
+        roster: Some(Roster {
+            people: vec![
+                person(0, "Robin", true),
+                person(1, "Ann", true),
+                person(2, "Zoe", false),
+            ],
+            invites,
+        }),
+        ..state.clone()
+    };
     for (name, width, state) in [
         ("welcome", 1080., None),
         ("voice", 1080., Some(state)),
         ("quiet", 1080., Some(quiet)),
         ("offline", 640., Some(offline)),
+        ("members", 1080., Some(owner)),
     ] {
         draw(
             &Path::new(&folder).join(name).with_extension("png"),
@@ -109,6 +141,7 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
     };
     cx.update(|cx| beamspeak_desktop::open(cx, start, commands, receiver));
     cx.run_until_parked();
+    let managing = state.as_ref().is_some_and(|state| state.roster.is_some());
     if let Some(state) = state {
         let _ = updates.unbounded_send(Update::State(Box::new(state)));
         for (index, (name, text)) in (0..).zip(CHAT) {
@@ -127,6 +160,10 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
         window.resize(size(px(width), px(720.)));
         window.bounds_changed(cx);
     })?;
+    if managing {
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.click("members", cx))?;
+    }
     for _ in 0..4 {
         cx.run_until_parked();
         cx.update_window(window, |_, window, cx| {

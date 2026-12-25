@@ -6,11 +6,13 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{ClipboardItem, Context, FontWeight, div, px};
+use gpui_kit::{App, Context, Div, ElementId, FontWeight, Stateful, TestSupportExt, div, px};
 
 use crate::app::BeamSpeak;
 use crate::assets::Glyph;
+use crate::dots::activity;
 use crate::people::avatar;
+use crate::theme::{bright, lit, you};
 
 impl BeamSpeak {
     pub(crate) fn sidebar(
@@ -27,7 +29,10 @@ impl BeamSpeak {
             .border_color(cx.theme().border)
             .child(self.server_heading(state, cx))
             .child(self.channel_list(state, cx))
-            .children(self.invite_panel(state, cx))
+            .children(self.members_link(state, cx).map(|link| {
+                let line = div().flex_none().p_2().border_t_1();
+                line.border_color(cx.theme().border).child(link)
+            }))
             .child(self.voice_panel(state, cx))
     }
 
@@ -39,7 +44,7 @@ impl BeamSpeak {
         let host = host.split('/').next().unwrap_or_default();
         let color = match state.status {
             Status::Online => theme.success,
-            Status::Connecting | Status::Offline(_) | Status::SignIn(_) => theme.warning,
+            Status::Connecting | Status::Offline(_) | Status::SignIn(_) => theme.muted_foreground,
             Status::Refused(_) => theme.danger,
         };
         h_flex()
@@ -56,7 +61,8 @@ impl BeamSpeak {
                     .child(
                         div()
                             .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(bright())
                             .child(host.to_string()),
                     )
                     .child(
@@ -65,7 +71,8 @@ impl BeamSpeak {
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child(div().size(px(7.)).rounded_full().bg(color))
-                            .child(state.status.label()),
+                            .child(state.status.label())
+                            .children(state.is_waiting().then(|| activity(8, self.seconds()))),
                     ),
             )
             // The 3D client cannot go through another server, and so would show
@@ -99,24 +106,13 @@ impl BeamSpeak {
 
     fn channel_list(&self, state: &State, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let (muted, hover) = (theme.muted_foreground, theme.accent);
+        let muted = theme.muted_foreground;
         let channels = self.channels.iter().enumerate().map(|(index, name)| {
-            let current = *name == state.channel;
+            let current = *name == state.channel && !self.managing;
             let target = name.clone();
-            h_flex()
-                .id(("channel", index))
-                .h(px(34.))
-                .px_2()
-                .gap_2()
-                .rounded(theme.radius)
-                .when(current, |row| {
-                    row.bg(hover).font_weight(FontWeight::SEMIBOLD)
-                })
-                .when(!current, |row| row.text_color(muted))
-                .hover(move |row| row.bg(hover))
-                .child(Icon::new(Glyph::Hash).small().text_color(muted))
-                .child(div().min_w_0().truncate().child(name.clone()))
-                .on_click(cx.listener(move |this, _, _, _| this.join(&target)))
+            place(("channel", index), Glyph::Hash, name, current, cx)
+                .on_click(cx.listener(move |this, _, _, cx| this.join(&target, cx)))
+                .test_support()
         });
         v_flex()
             .flex_1()
@@ -135,8 +131,8 @@ impl BeamSpeak {
             )
     }
 
-    /// For owners: a link to send to someone.
-    fn invite_panel(
+    /// Leads owners to the list of members.
+    fn members_link(
         &self,
         state: &State,
         cx: &mut Context<Self>,
@@ -144,54 +140,9 @@ impl BeamSpeak {
         if !state.can_invite || !state.is_online() {
             return None;
         }
-        let theme = cx.theme();
-        let panel = v_flex()
-            .flex_none()
-            .p_3()
-            .gap_2()
-            .border_t_1()
-            .border_color(theme.border);
-        let Some(link) = state.invite.clone() else {
-            return Some(
-                panel.child(
-                    Button::new("invite")
-                        .w_full()
-                        .icon(Glyph::Plus)
-                        .label("Invite someone")
-                        .on_click(cx.listener(|this, _, _, _| this.invite())),
-                ),
-            );
-        };
-        let shown = link.clone();
-        Some(
-            panel
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("Lets one person in, within 7 days:"),
-                )
-                .child(div().text_xs().truncate().child(shown))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("copy-invite")
-                                .primary()
-                                .flex_1()
-                                .label("Copy link")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
-                                    this.dismiss_invite();
-                                })),
-                        )
-                        .child(
-                            Button::new("dismiss-invite")
-                                .label("Close")
-                                .on_click(cx.listener(|this, _, _, _| this.dismiss_invite())),
-                        ),
-                ),
-        )
+        let row = place("members", Glyph::Users, "Members", self.managing, cx);
+        let row = row.on_click(cx.listener(|this, _, _, cx| this.manage(true, cx)));
+        Some(row.test_support())
     }
 
     fn voice_panel(&self, state: &State, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -212,7 +163,8 @@ impl BeamSpeak {
                     .child(
                         div()
                             .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(bright())
                             .child(state.name.clone()),
                     )
                     .child(
@@ -221,6 +173,11 @@ impl BeamSpeak {
                             .text_color(theme.muted_foreground)
                             .child(state.voice_summary()),
                     ),
+            )
+            .children(
+                state
+                    .is_voice_waiting()
+                    .then(|| activity(6, self.seconds())),
             );
         if !state.in_voice {
             return panel.child(myself).child(
@@ -248,6 +205,7 @@ impl BeamSpeak {
                         .icon(glyph)
                         .label(label)
                         .selected(state.muted)
+                        .when(state.muted, |button| button.danger())
                         .tooltip("F3")
                         .on_click(cx.listener(|this, _, _, _| this.toggle_mute())),
                 )
@@ -268,5 +226,41 @@ impl BeamSpeak {
                         .on_click(cx.listener(|this, _, _, _| this.toggle_voice())),
                 ),
         )
+    }
+}
+
+/// Somewhere to go, lit up if that is where the user is.
+fn place(
+    id: impl Into<ElementId>,
+    glyph: Glyph,
+    name: &str,
+    current: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let theme = cx.theme();
+    let (hover, panel) = (theme.accent, theme.sidebar);
+    let label = div().min_w_0().truncate().child(name.to_string());
+    let icon = Icon::new(glyph).small();
+    let row = h_flex()
+        .id(id)
+        .relative()
+        .h(px(34.))
+        .pl_3()
+        .pr_2()
+        .gap_1p5()
+        .rounded(theme.radius);
+    if current {
+        // The words stay readable over the dots.
+        let plated = |part: Div| part.rounded(px(5.)).bg(panel);
+        row.text_color(bright())
+            .font_weight(FontWeight::MEDIUM)
+            .child(lit())
+            .child(plated(div()).child(icon.text_color(you())))
+            .child(plated(label).px_1p5())
+    } else {
+        row.text_color(theme.muted_foreground)
+            .hover(move |row| row.bg(hover).text_color(bright()))
+            .child(icon)
+            .child(label.px_1p5())
     }
 }

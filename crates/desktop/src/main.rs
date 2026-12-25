@@ -153,6 +153,10 @@ impl Client {
             Command::RemoveMember(user) => {
                 self.update(move |session| session.remove_member(user));
             }
+            Command::WatchMembers(on) => self.update(move |session| session.watch_members(on)),
+            Command::CancelInvite(code) => {
+                self.update(move |session| session.cancel_invite(&code));
+            }
             Command::Invite => self.update(|session| session.create_invite()),
             Command::DismissInvite => self.update(|session| session.dismiss_invite()),
             Command::SetCaptions(on) => {

@@ -5,7 +5,7 @@ use beamspeak_tower::{FLOOR_HEIGHT, FRONT, LIFT_EDGE};
 use bevy::prelude::*;
 use bevy::ui::UiSystems;
 
-use crate::look::{AMBER, Fonts, GREEN, MUTED, PANEL, RAISED, TEXT, name_color};
+use crate::look::{Fonts, MUTED, PANEL, RAISED, SYSTEM, TEXT, name_color};
 use crate::world::{Person, Player, in_earshot};
 
 /// Text on screen keeps its shape, so signs change size only in steps.
@@ -95,7 +95,7 @@ fn show_signs(
             ZIndex(-2),
             children![(
                 Text::new(&label.text),
-                fonts.bold(16.0),
+                fonts.sign(&label.text),
                 TextColor(label.color),
                 TextLayout::no_wrap(),
                 Node {
@@ -120,7 +120,7 @@ fn show_names(
             continue;
         }
         let color = if member.speaking {
-            GREEN
+            SYSTEM
         } else if member.in_voice {
             name_color(&member.name)
         } else {
@@ -183,7 +183,7 @@ fn show_remarks(
         let Some(remark) = &person.member.remark else {
             continue;
         };
-        let border = BorderColor::all(if remark.spoken { AMBER } else { RAISED });
+        let border = BorderColor::all(if remark.spoken { SYSTEM } else { RAISED });
         if let Some((_, _, parts)) = bubbles.iter().find(|(_, bubble, _)| bubble.0 == entity) {
             if let Ok((mut color, words)) = borders.get_mut(parts[0])
                 && let Ok(mut text) = texts.get_mut(words[0])

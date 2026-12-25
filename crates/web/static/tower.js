@@ -7,6 +7,7 @@ document.body.classList.toggle("touch", matchMedia("(pointer: coarse)").matches)
 
 function fail(why) {
   problem.textContent = why;
+  problem.className = "";
   problem.hidden = false;
 }
 

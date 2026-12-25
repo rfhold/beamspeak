@@ -1,6 +1,6 @@
 //! What is on the screen in front of the tower, and the keys that go with it.
 
-use beamspeak_core::Status;
+use beamspeak_core::{NAME_DOTS, Status, glint, name_dots};
 use beamspeak_tower as tower;
 use beamspeak_tower::{Area, Lift, Side, Slot};
 use bevy::input::keyboard::{Key, KeyboardInput};
@@ -9,7 +9,7 @@ use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 
 use crate::arrange::Arranging;
-use crate::look::{AMBER, Fonts, GREEN, MUTED, PANEL, RAISED, RED, TEXT, name_color};
+use crate::look::{FAILED, Fonts, MUTED, PANEL, RAISED, SYSTEM, TEXT, YOU, name_color};
 use crate::start;
 use crate::touch::TouchScreen;
 use crate::world::{Access, Client, Person, Player, Tower, Typing, in_earshot};
@@ -18,6 +18,7 @@ use crate::world::{Access, Client, Person, Player, Tower, Typing, in_earshot};
 const FLOORS_LISTED: usize = 5;
 const FLOORS_ON_PHONES: usize = 2;
 const PEOPLE_LISTED: usize = 8;
+const ACTIVITY_DOTS: usize = 12;
 
 pub fn plugin(app: &mut App) {
     app.add_observer(press_button)
@@ -28,6 +29,7 @@ pub fn plugin(app: &mut App) {
                 press_keys,
                 (
                     show_place,
+                    show_activity,
                     show_people,
                     show_floors,
                     show_buttons,
@@ -61,6 +63,14 @@ enum Action {
 struct PlaceText;
 #[derive(Component)]
 struct StatusText;
+
+/// Shown while something is under way.
+#[derive(Component)]
+struct Activity;
+
+/// A dot of that, by its place.
+#[derive(Component)]
+struct Glint(usize);
 #[derive(Component)]
 struct PeopleList;
 #[derive(Component)]
@@ -78,7 +88,7 @@ fn panel() -> impl Bundle {
             flex_direction: FlexDirection::Column,
             padding: UiRect::all(px(12)),
             row_gap: px(4),
-            border_radius: BorderRadius::all(px(10)),
+            border_radius: BorderRadius::all(px(16)),
             ..default()
         },
         BackgroundColor(PANEL),
@@ -110,6 +120,20 @@ fn build(mut commands: Commands, fonts: Res<Fonts>, touch: Res<TouchScreen>) {
                 fonts.regular(13.0),
                 TextColor(MUTED),
             ));
+            panel
+                .spawn((
+                    Activity,
+                    Node {
+                        column_gap: px(3),
+                        margin: UiRect::vertical(px(4)),
+                        ..default()
+                    },
+                ))
+                .with_children(|line| {
+                    for index in 0..ACTIVITY_DOTS {
+                        line.spawn((Glint(index), dot(4.0, SYSTEM)));
+                    }
+                });
             panel.spawn((
                 PeopleList,
                 Node {
@@ -170,7 +194,7 @@ fn build(mut commands: Commands, fonts: Res<Fonts>, touch: Res<TouchScreen>) {
                     flex_wrap: FlexWrap::Wrap,
                     justify_content: JustifyContent::Center,
                     padding: UiRect::all(px(6)),
-                    border_radius: BorderRadius::all(px(10)),
+                    border_radius: BorderRadius::all(px(16)),
                     ..default()
                 },
                 BackgroundColor(PANEL),
@@ -204,7 +228,7 @@ fn button(action: Action) -> impl Bundle {
         Hovered::default(),
         Node {
             padding: UiRect::axes(px(12), px(7)),
-            border_radius: BorderRadius::all(px(7)),
+            border_radius: BorderRadius::all(px(10)),
             ..default()
         },
         BackgroundColor(Color::NONE),
@@ -355,14 +379,14 @@ fn show_place(
     let trouble = state.status.trouble();
     let (text, color) = if let Some(trouble) = trouble {
         let refused = matches!(state.status, Status::Refused(_));
-        (trouble, if refused { RED } else { AMBER })
+        (trouble, if refused { FAILED } else { SYSTEM })
     } else if !state.is_online() {
         ("Connecting".into(), MUTED)
     } else if !tower.is_known() {
         let text = "There is no tower on this server. Whoever runs it can add one with --tower.";
-        (text.into(), AMBER)
+        (text.into(), SYSTEM)
     } else if let Some(problem) = turned_away(&tower, &access, &player) {
-        (problem, RED)
+        (problem, FAILED)
     } else if state.in_voice {
         (state.voice_summary(), MUTED)
     } else {
@@ -370,6 +394,67 @@ fn show_place(
     };
     status.0.set_if_neq(Text(text));
     status.1.set_if_neq(TextColor(color));
+}
+
+fn show_activity(
+    client: NonSend<Client>,
+    time: Res<Time>,
+    mut line: Single<&mut Node, With<Activity>>,
+    mut dots: Query<(&Glint, &mut BackgroundColor)>,
+) {
+    let state = client.0.state.borrow();
+    let is_active = state.is_waiting() || state.is_voice_waiting();
+    let display = if is_active {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    if line.display != display {
+        line.display = display;
+    }
+    if !is_active {
+        return;
+    }
+    for (Glint(index), mut color) in &mut dots {
+        let at = *index as f32 / (ACTIVITY_DOTS - 1) as f32;
+        color.0 = SYSTEM.with_alpha(glint(at, time.elapsed_secs()));
+    }
+}
+
+fn dot(size: f32, color: Color) -> impl Bundle {
+    let node = Node {
+        width: px(size),
+        height: px(size),
+        border_radius: BorderRadius::MAX,
+        ..default()
+    };
+    (node, BackgroundColor(color))
+}
+
+/// The dots that go with a name.
+fn show_face(parent: &mut ChildSpawnerCommands, name: &str) {
+    const PITCH: f32 = 4.0;
+    let side = px(PITCH * NAME_DOTS as f32);
+    let picture = Node {
+        width: side,
+        height: side,
+        flex_shrink: 0.0,
+        ..default()
+    };
+    parent.spawn(picture).with_children(|picture| {
+        for (row, dots) in name_dots(name).iter().enumerate() {
+            for (column, _) in dots.iter().enumerate().filter(|(_, lit)| **lit) {
+                picture
+                    .spawn(dot(3.2, name_color(name)))
+                    .entry::<Node>()
+                    .and_modify(move |mut node| {
+                        node.position_type = PositionType::Absolute;
+                        node.left = px(column as f32 * PITCH + 0.4);
+                        node.top = px(row as f32 * PITCH + 0.4);
+                    });
+            }
+        }
+    });
 }
 
 /// Why the user cannot go where they seem to be going.
@@ -412,7 +497,7 @@ fn show_people(
     player: Single<&Transform, With<Player>>,
     people: Query<(&Person, &Transform), Without<Player>>,
     fonts: Res<Fonts>,
-    mut shown: Local<Vec<(String, bool, bool)>>,
+    mut shown: Local<Vec<(String, bool, bool, bool)>>,
 ) {
     let mut near: Vec<_> = people
         .iter()
@@ -424,10 +509,10 @@ fn show_people(
     let mut rows: Vec<_> = near
         .iter()
         .take(PEOPLE_LISTED)
-        .map(|(_, member)| (member.name.clone(), member.in_voice, member.speaking))
+        .map(|(_, member)| (member.name.clone(), member.in_voice, member.speaking, true))
         .collect();
     if more > 0 {
-        rows.push((format!("and {more} more"), false, false));
+        rows.push((format!("and {more} more"), false, false, false));
     }
     if rows == *shown {
         return;
@@ -435,13 +520,23 @@ fn show_people(
     let mut list = commands.entity(*list);
     list.despawn_related::<Children>();
     list.with_children(|list| {
-        for (name, in_voice, speaking) in &rows {
+        for (name, in_voice, speaking, is_person) in &rows {
             let color = match (speaking, in_voice) {
-                (true, _) => GREEN,
+                (true, _) => SYSTEM,
                 (false, true) => name_color(name),
                 (false, false) => MUTED,
             };
-            list.spawn((Text::new(name), fonts.regular(14.0), TextColor(color)));
+            list.spawn(Node {
+                align_items: AlignItems::Center,
+                column_gap: px(8),
+                ..default()
+            })
+            .with_children(|row| {
+                if *is_person {
+                    show_face(row, name);
+                }
+                row.spawn((Text::new(name), fonts.regular(14.0), TextColor(color)));
+            });
         }
     });
     *shown = rows;
@@ -478,7 +573,7 @@ fn show_floors(
             let sites = [&floor.left, &floor.right].into_iter().flatten();
             let names: Vec<_> = sites.map(|site| site.name.as_str()).collect();
             let number = if index == tower.destination() {
-                AMBER
+                YOU
             } else {
                 MUTED
             };
@@ -486,7 +581,11 @@ fn show_floors(
             row.entry::<Node>().and_modify(|mut node| {
                 node.column_gap = px(10);
                 node.padding = UiRect::axes(px(10), px(5));
+                node.border = UiRect::left(px(3));
+                node.border_radius = BorderRadius::all(px(4));
             });
+            let mark = if index == here { YOU } else { Color::NONE };
+            row.insert(BorderColor::all(mark));
             row.with_children(|row| {
                 let color = if index == here { TEXT } else { MUTED };
                 row.spawn((
@@ -505,7 +604,7 @@ fn show_buttons(
     controls: Controls,
     touch: Res<TouchScreen>,
     mut buttons: Query<(&Action, &Hovered, &mut Node, &mut BackgroundColor)>,
-    mut texts: Query<(&ButtonText, &mut Text)>,
+    mut texts: Query<(&ButtonText, &mut Text, &mut TextColor)>,
 ) {
     let (in_voice, muted, captioning) = {
         let state = controls.client.0.state.borrow();
@@ -524,20 +623,21 @@ fn show_buttons(
             node.display = display;
         }
         let active = match action {
-            Action::Voice => !in_voice,
-            Action::SignIn => true,
             Action::Arrange => controls.arranging.is_on(),
             Action::Captions => captioning,
             _ => false,
         };
         let shade = match hovered.get() {
+            hovered if is_main(action, in_voice) => YOU.darker(if hovered { 0.08 } else { 0.0 }),
             true => RAISED.lighter(0.06),
             false if active => RAISED,
             false => Color::NONE,
         };
         color.set_if_neq(BackgroundColor(shade));
     }
-    for (ButtonText(action), mut text) in &mut texts {
+    for (ButtonText(action), mut text, mut color) in &mut texts {
+        let main = is_main(action, in_voice);
+        color.set_if_neq(TextColor(if main { Color::BLACK } else { TEXT }));
         let words = match action {
             Action::Voice if in_voice => "Leave voice (V)",
             Action::Voice => "Join voice (V)",
@@ -562,6 +662,15 @@ fn show_buttons(
     }
 }
 
+/// Whether this is the first thing to do here.
+fn is_main(action: &Action, in_voice: bool) -> bool {
+    match action {
+        Action::SignIn => true,
+        Action::Voice => !in_voice,
+        _ => false,
+    }
+}
+
 fn show_typing(
     typing: Res<Typing>,
     arranging: Res<Arranging>,
@@ -570,7 +679,7 @@ fn show_typing(
     let (text, color) = match &typing.0 {
         _ if arranging.is_on() => {
             let text = "Drag servers and rooms to where you want them";
-            (text.into(), AMBER)
+            (text.into(), YOU)
         }
         Some(line) => (format!("{line}_"), TEXT),
         None => (

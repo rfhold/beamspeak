@@ -180,6 +180,15 @@ impl Hub {
         self.objects.entry(scope).or_default().insert(name, object);
     }
 
+    /// Everyone in any scope, with their alias.
+    pub fn users(&self) -> HashMap<[u8; 32], String> {
+        let members = self
+            .scopes
+            .values()
+            .flat_map(|scope| scope.members.values());
+        members.map(|it| (it.user, it.alias.clone())).collect()
+    }
+
     pub fn rename(&mut self, scope_name: &str, id: &str, alias: &str) {
         if let Some(scope) = self.scopes.get_mut(scope_name)
             && let Some(member) = scope.members.get_mut(id)

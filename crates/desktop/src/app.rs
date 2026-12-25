@@ -1,14 +1,15 @@
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-use beamspeak_core::{MAX_TEXT_BYTES, State};
+use beamspeak_core::{LinkPhase, MAX_TEXT_BYTES, Member, State};
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use futures_util::StreamExt;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, KeyBinding, Subscription, UniformListScrollHandle, Window, px,
+    App, Context, Entity, KeyBinding, Subscription, Task, UniformListScrollHandle, Window, px,
 };
 
 use crate::log::Log;
@@ -19,6 +20,8 @@ gpui_kit::actions!(beamspeak, [ToggleVoice, ToggleMute, ToggleCaptions]);
 
 /// Windows narrower than this do without the list of people.
 const ROOM_FOR_PEOPLE: f32 = 840.;
+/// Between pictures of what moves by itself. The whole window is drawn again.
+const FRAME: Duration = Duration::from_millis(80);
 
 pub fn bind_keys(cx: &mut App) {
     // The same keys as in the browser client.
@@ -53,6 +56,11 @@ pub struct BeamSpeak {
     /// Whom to remove if the user confirms it.
     pub(crate) removing: Option<[u8; 32]>,
     pub(crate) people_scroll: UniformListScrollHandle,
+    /// Whether to show the members of the server instead of a channel.
+    pub(crate) managing: bool,
+    /// For what moves by itself.
+    started: Instant,
+    ticking: Option<Task<()>>,
     _subscriptions: [Subscription; 5],
 }
 
@@ -150,6 +158,9 @@ impl BeamSpeak {
             new_channel,
             message,
             people_scroll: UniformListScrollHandle::new(),
+            managing: false,
+            started: Instant::now(),
+            ticking: None,
             _subscriptions: subscriptions,
         };
         if start.connect {
@@ -196,6 +207,39 @@ impl BeamSpeak {
         cx.notify();
     }
 
+    /// The time that everything which moves goes by.
+    pub(crate) fn seconds(&self) -> f32 {
+        self.started.elapsed().as_secs_f32()
+    }
+
+    fn is_moving(&self) -> bool {
+        self.state.as_ref().is_some_and(|state| {
+            let connects = |it: &Member| it.link_phase() == Some(LinkPhase::Connecting);
+            let moves = |it: &Member| it.speaking || connects(it);
+            state.is_waiting()
+                || state.is_voice_waiting()
+                || state.speaking
+                || state.members.values().any(moves)
+                || self.managing && state.is_online() && state.roster.is_none()
+        })
+    }
+
+    /// Draws again and again for as long as something moves.
+    fn keep_moving(&mut self, cx: &mut Context<Self>) {
+        if !self.is_moving() {
+            self.ticking = None;
+        } else if self.ticking.is_none() {
+            self.ticking = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(FRAME).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
     fn log(&mut self, channel: &str, cx: &mut App) -> &mut Log {
         let log = self.logs.entry(channel.into());
         log.or_insert_with(|| Log::new(cx))
@@ -238,13 +282,15 @@ impl BeamSpeak {
     fn leave_with(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         self.connected = false;
         self.state = None;
+        self.managing = false;
         self.send(command);
         self.server
             .update(cx, |server, cx| server.focus(window, cx));
         cx.notify();
     }
 
-    pub(crate) fn join(&mut self, channel: &str) {
+    pub(crate) fn join(&mut self, channel: &str, cx: &mut Context<Self>) {
+        self.manage(false, cx);
         self.send(Command::Join(channel.into()));
     }
 
@@ -258,7 +304,7 @@ impl BeamSpeak {
         if !self.channels.contains(&name) {
             self.channels.push(name.clone());
         }
-        self.join(&name);
+        self.join(&name, cx);
         self.new_channel
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.message
@@ -302,6 +348,16 @@ impl BeamSpeak {
         self.send(Command::SignIn);
     }
 
+    /// Shows who may use the server, for owners.
+    pub(crate) fn manage(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.managing != on {
+            self.managing = on;
+            self.removing = None;
+            self.send(Command::WatchMembers(on));
+            cx.notify();
+        }
+    }
+
     /// Asks once more before doing it.
     pub(crate) fn remove_member(&mut self, user: [u8; 32], cx: &mut Context<Self>) {
         if self.removing.take() == Some(user) {
@@ -314,6 +370,10 @@ impl BeamSpeak {
 
     pub(crate) fn invite(&mut self) {
         self.send(Command::Invite);
+    }
+
+    pub(crate) fn cancel_invite(&mut self, code: &str) {
+        self.send(Command::CancelInvite(code.into()));
     }
 
     pub(crate) fn dismiss_invite(&mut self) {
@@ -331,6 +391,7 @@ impl BeamSpeak {
 
 impl Render for BeamSpeak {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.keep_moving(cx);
         let page = v_flex()
             .size_full()
             .bg(cx.theme().background)
@@ -347,7 +408,10 @@ impl Render for BeamSpeak {
                 .size_full()
                 .items_stretch()
                 .child(self.sidebar(state, cx))
-                .child(self.chat(state, cx))
+                .map(|row| match self.managing {
+                    true => row.child(self.members(state, cx)),
+                    false => row.child(self.chat(state, cx)),
+                })
                 .when(wide, |row| row.child(self.list_people(cx))),
         )
     }

@@ -7,7 +7,7 @@ use beamspeak_protocol as pb;
 use beamspeak_protocol::{Body, Envelope, Message};
 use beamspeak_voice::proximity::{Gains, Hearing, Pose};
 
-use crate::accounts::PassProblem;
+use crate::accounts::{Grant, PassProblem};
 use crate::identity::Identity;
 use crate::session::{Call, Output, Session, TICK};
 use crate::state::{Member, State, Status};
@@ -68,7 +68,7 @@ const RENEWAL_RETRY: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct Pass {
-    pass: Option<Vec<u8>>,
+    grant: Option<Grant>,
     /// The tick at which to get another.
     due: u64,
     /// Whether that is happening.
@@ -375,6 +375,18 @@ impl Client {
         self.settle();
     }
 
+    /// See [`Session::cancel_invite`].
+    pub fn cancel_invite(&mut self, code: &str) {
+        self.main_mut().cancel_invite(code);
+        self.settle();
+    }
+
+    /// See [`Session::watch_members`]. It is for the main channel's server.
+    pub fn watch_members(&mut self, watch: bool) {
+        self.main_mut().watch_members(watch);
+        self.settle();
+    }
+
     pub fn dismiss_invite(&mut self) {
         self.main_mut().dismiss_invite();
     }
@@ -535,14 +547,18 @@ impl Client {
     }
 
     /// Answers [`Output::GetPass`].
-    pub fn got_pass(&mut self, accounts: &str, pass: Result<Vec<u8>, PassProblem>) {
-        let wait = if pass.is_ok() { RENEWAL } else { RENEWAL_RETRY };
+    pub fn got_pass(&mut self, accounts: &str, grant: Result<Grant, PassProblem>) {
+        let wait = if grant.is_ok() {
+            RENEWAL
+        } else {
+            RENEWAL_RETRY
+        };
         let due = self.ticks + ticks(wait);
         for session in self.sessions() {
-            session.got_pass(accounts, &pass);
+            session.got_pass(accounts, &grant);
         }
         let known = Pass {
-            pass: pass.ok(),
+            grant: grant.ok(),
             due,
             requested: false,
         };
@@ -567,11 +583,11 @@ impl Client {
             .collect();
         for (accounts, at_login) in wanted {
             let known = self.passes.entry(accounts.clone()).or_default();
-            let fresh = known.pass.clone().filter(|_| now < known.due);
-            if at_login && let Some(pass) = fresh {
+            let fresh = known.grant.clone().filter(|_| now < known.due);
+            if at_login && let Some(grant) = fresh {
                 for session in self.sessions() {
                     if session.awaits_pass().is_some() {
-                        session.got_pass(&accounts, &Ok(pass.clone()));
+                        session.got_pass(&accounts, &Ok(grant.clone()));
                     }
                 }
             } else if !known.requested && (at_login || now >= known.due) {
@@ -1161,11 +1177,14 @@ mod tests {
                 ..Default::default()
             };
             let pass = pass.encode_to_vec().into();
-            pb::SignedPass {
+            let signed = pb::SignedPass {
                 pass,
                 ..Default::default()
+            };
+            Grant {
+                pass: signed.encode_to_vec(),
+                name: "Ann".into(),
             }
-            .encode_to_vec()
         };
 
         let mut client = Client::new(identity(1), None, None);
@@ -1183,6 +1202,7 @@ mod tests {
         client.got_pass(ACCOUNTS, Ok(pass("other.example:443")));
         assert!(drain(&mut client).1.is_empty());
         assert!(matches!(client.state().status, Status::Refused(_)));
+        assert_eq!(client.state().alias, "");
 
         let mut client = Client::new(identity(1), None, None);
         hello(&mut client);
@@ -1191,6 +1211,18 @@ mod tests {
         let (_, sent) = drain(&mut client);
         assert!(matches!(&sent[..], [Body::AuthProof(proof)] if !proof.pass.is_empty()));
         client.received(&Envelope::new(0, ready()).encode_to_vec());
+        let introduced = |sent: &[Body], name: &str| {
+            let is_it = |body: &Body| matches!(body, Body::Profile(it) if it.alias == name);
+            sent.iter().any(is_it)
+        };
+        // The account's name serves whoever chose none.
+        assert!(introduced(&drain(&mut client).1, "Ann"));
+        client.set_alias("Bee");
+        assert!(introduced(&drain(&mut client).1, "Bee"));
+        client.set_alias("");
+        assert!(introduced(&drain(&mut client).1, "Ann"));
+        client.set_alias("Bee");
+        drain(&mut client);
         for _ in 0..ticks(RENEWAL) {
             assert_eq!(drain(&mut client).0, 0);
             client.tick();
@@ -1198,6 +1230,7 @@ mod tests {
         assert_eq!(drain(&mut client).0, 1);
         client.got_pass(ACCOUNTS, Ok(pass("host.example:1")));
         assert!(matches!(&drain(&mut client).1[..], [Body::PassRenewal(_)]));
+        assert_eq!(client.state().alias, "Bee");
 
         // The pass is still good after losing the connection.
         client.closed("lost");

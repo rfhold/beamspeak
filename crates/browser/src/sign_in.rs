@@ -1,6 +1,6 @@
 //! Signing in on the page of an account service, and coming back.
 
-use beamspeak_core::{PassProblem, sign_in_link};
+use beamspeak_core::{Grant, PassProblem, sign_in_link};
 use js_sys::Reflect;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
@@ -61,7 +61,7 @@ pub(crate) async fn get_pass(
     accounts: &str,
     key: &str,
     code: Option<&str>,
-) -> Result<Vec<u8>, PassProblem> {
+) -> Result<Grant, PassProblem> {
     let request = js_sys::Object::new();
     let _ = Reflect::set(&request, &"key".into(), &key.into());
     if let Some(code) = code {
@@ -81,5 +81,7 @@ pub(crate) async fn get_pass(
     let answer: JsValue = answer.map_err(failed)?;
     let text = |name: &str| Reflect::get(&answer, &name.into()).ok()?.as_string();
     let pass = text("pass").and_then(|pass| crate::identity::parse_hex(&pass));
-    pass.ok_or_else(|| PassProblem::Failed(text("error").unwrap_or("no pass came back".into())))
+    let name = text("name").unwrap_or_default();
+    pass.map(|pass| Grant { pass, name })
+        .ok_or_else(|| PassProblem::Failed(text("error").unwrap_or("no pass came back".into())))
 }

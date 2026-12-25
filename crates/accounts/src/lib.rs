@@ -118,6 +118,10 @@ pub fn app(config: Config, store: Store) -> Result<Router> {
             "/page.css",
             file("text/css", include_str!("../page/page.css")),
         )
+        .route(
+            "/wordmark.svg",
+            file("image/svg+xml", include_str!("../page/wordmark.svg")),
+        )
         .route("/api/register", post(register))
         .route("/api/register/finish", post(finish_registration))
         .route("/api/login", post(login))
@@ -137,7 +141,7 @@ pub fn app(config: Config, store: Store) -> Result<Router> {
 /// The page runs only its own script, and nobody can put it into a frame to
 /// trick users into clicking there.
 async fn protect(mut response: Response) -> Response {
-    let policy = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
+    let policy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; \
                   form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
     for (name, value) in [
         (header::CONTENT_SECURITY_POLICY, policy),
@@ -490,7 +494,9 @@ fn issue(service: &Service, body: &[u8]) -> Answer {
     let pass = service
         .issuer
         .issue(key, Some(account.id), &servers, expires);
-    Ok(Json(json!({ "pass": hex(&pass) })))
+    let name = Some(account.name).filter(|name| name != NAMELESS);
+    let name = name.unwrap_or_default();
+    Ok(Json(json!({ "pass": hex(&pass), "name": name })))
 }
 
 /// Reads the issuer's secret, 64 hexadecimal digits, creating it if missing.

@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use beamspeak_core::{
-    Call, Chat, Client, Guest, Identity, Object, Output, PassProblem, State, Status, TICK, hex,
-    parse_server,
+    Call, Chat, Client, Grant, Guest, Identity, Object, Output, PassProblem, State, Status, TICK,
+    hex, parse_server,
 };
 use beamspeak_voice::codec::Encoder;
 use beamspeak_voice::mixer::Mixer;
@@ -193,7 +193,7 @@ enum Input {
     /// By the number of the connection.
     Socket(u64, SocketEvent),
     /// From the account service at this URL.
-    Pass(String, Result<Vec<u8>, PassProblem>),
+    Pass(String, Result<Grant, PassProblem>),
     SignIn,
     /// The user did, at this URL, and came back with a code.
     SignedIn(String, String),

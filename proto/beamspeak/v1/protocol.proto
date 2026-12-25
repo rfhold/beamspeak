@@ -36,6 +36,9 @@ message Envelope {
     InviteCreate invite_create = 36;
     Invite invite = 37;
     MemberRemove member_remove = 38;
+    InviteCancel invite_cancel = 39;
+    MembersRequest members_request = 40;
+    MemberList member_list = 41;
   }
 }
 
@@ -114,7 +117,8 @@ message SessionReady {
   // it has no relay, so that voice would have to go directly between
   // participants and show them each other's IP addresses.
   uint32 relayed_voices = 4;
-  // Whether this user may send InviteCreate and MemberRemove.
+  // Whether this user may manage the members, with InviteCreate, InviteCancel,
+  // MemberRemove and MembersRequest.
   bool can_invite = 5;
   // Who the server takes the recipient for, as in PresenceEvent.
   bytes user = 6;
@@ -141,6 +145,31 @@ message Invite {
 message MemberRemove {
   // As in PresenceEvent.
   bytes user = 1;
+}
+
+// Makes an unused Invite worthless.
+message InviteCancel {
+  string code = 1;
+}
+
+// Asks for a MemberList.
+message MembersRequest {}
+
+message MemberList {
+  repeated ServerMember members = 1;
+  // Those that still work.
+  repeated Invite invites = 2;
+}
+
+// Someone who may use the server, whether or not they are there.
+message ServerMember {
+  // As in PresenceEvent.
+  bytes user = 1;
+  // The last one they used here. Empty if there was none.
+  string alias = 2;
+  bool owner = 3;
+  // Whether they are in a scope now.
+  bool present = 4;
 }
 
 message IceServer {

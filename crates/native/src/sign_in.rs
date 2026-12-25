@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use beamspeak_core::{PassProblem, sign_in_link};
+use beamspeak_core::{Grant, PassProblem, sign_in_link};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -82,12 +82,14 @@ fn device_name() -> String {
 #[derive(Deserialize)]
 struct Answer {
     pass: Option<String>,
+    #[serde(default)]
+    name: String,
     error: Option<String>,
 }
 
 /// Asks for a pass for this key, linking it first if there is a code. Takes a
 /// while.
-pub fn get_pass(accounts: &str, key: &str, code: Option<&str>) -> Result<Vec<u8>, PassProblem> {
+pub fn get_pass(accounts: &str, key: &str, code: Option<&str>) -> Result<Grant, PassProblem> {
     let failed = |err: &dyn std::fmt::Display| PassProblem::Failed(err.to_string());
     let agent: Agent = Agent::config_builder()
         .max_redirects(0)
@@ -109,7 +111,9 @@ pub fn get_pass(accounts: &str, key: &str, code: Option<&str>) -> Result<Vec<u8>
         .read_json()
         .map_err(|err| failed(&err))?;
     let pass = answer.pass.as_deref().and_then(parse_hex);
-    pass.ok_or_else(|| PassProblem::Failed(answer.error.unwrap_or("no pass came back".into())))
+    let name = answer.name;
+    pass.map(|pass| Grant { pass, name })
+        .ok_or_else(|| PassProblem::Failed(answer.error.unwrap_or("no pass came back".into())))
 }
 
 fn parse_hex(text: &str) -> Option<Vec<u8>> {

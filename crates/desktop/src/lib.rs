@@ -6,7 +6,9 @@
 mod app;
 mod assets;
 mod chat;
+mod dots;
 mod log;
+mod members;
 mod people;
 mod sidebar;
 mod theme;
@@ -45,12 +47,16 @@ pub enum Command {
     VisitIn3d,
     /// Sign in with the browser, on a server that wants that.
     SignIn,
+    /// Whether to keep [`State::roster`], for owners.
+    WatchMembers(bool),
     /// Take back someone's membership.
     RemoveMember([u8; 32]),
     /// Ask for a link that lets one person in.
     Invite,
     /// Stop showing that link.
     DismissInvite,
+    /// Make the unused invite with this code worthless.
+    CancelInvite(String),
 }
 
 #[derive(Debug, Clone)]
