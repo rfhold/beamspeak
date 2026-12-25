@@ -14,9 +14,9 @@ web:
 package platform:
     packaging/package.sh {{ quote(platform) }}
 
-# Upload packages to Forgejo: linux, windows or macos.
+# Upload packages to Forgejo: linux, windows or macos. `github` puts all that are built there.
 publish platform *mode:
-    packaging/{{ if platform == "linux" { "publish-linux.sh" } else { "publish-archive.sh " + quote(platform) } }} {{ mode }}
+    packaging/{{ if platform =~ "^(linux|github)$" { "publish-" + platform + ".sh" } else { "publish-archive.sh " + quote(platform) } }} {{ mode }}
 
 # Upload the packages for all platforms, with a list of them.
 publish-archive *mode:

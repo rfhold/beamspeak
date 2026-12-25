@@ -51,6 +51,7 @@ icons! {
     ChevronDown "chevron-down"
     Field "field"
     Hash "hash"
+    Home "house"
     ImageOff "image-off"
     Leave "log-out"
     LoaderCircle "loader-circle"

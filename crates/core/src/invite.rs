@@ -18,11 +18,34 @@ pub fn parse_server(text: &str) -> (String, Option<String>) {
     (url, code)
 }
 
+/// How many servers clients remember.
+const REMEMBERED: usize = 6;
+
+/// Puts a server before those where the user was earlier.
+pub fn put_first(servers: &mut Vec<String>, server: &str) {
+    servers.retain(|it| it != server);
+    servers.insert(0, server.into());
+    servers.truncate(REMEMBERED);
+}
+
 #[cfg(test)]
 mod tests {
     use beamspeak_protocol::invite_link as link;
 
     use super::*;
+
+    #[test]
+    fn the_latest_servers_are_remembered_once() {
+        let mut servers = Vec::new();
+        for server in ["a", "b", "a", "c"] {
+            put_first(&mut servers, server);
+        }
+        assert_eq!(servers, ["c", "a", "b"]);
+        for number in 0..9 {
+            put_first(&mut servers, &number.to_string());
+        }
+        assert_eq!(servers.len(), REMEMBERED);
+    }
 
     #[test]
     fn links_lead_back_to_the_server() {

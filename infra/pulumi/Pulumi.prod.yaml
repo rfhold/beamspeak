@@ -3,7 +3,7 @@ config:
   beamspeak:domain: beamspeak.io
   beamspeak:location: ash
   beamspeak:serverType: cpx11
-  beamspeak:serverPackage: beamspeak-server_0.1.0-1_amd64.deb
+  beamspeak:serverPackage: beamspeak-server_0.1.0-2_amd64.deb
   beamspeak:adminCidrs:
     secure: v1:vrycfhHPhGJgFdMa:Bs1J4lUv3wb2FV9g4kOKhd9oHnmWz3JR2hO/LqW7gp3YElFBdw==
   beamspeak:zoneId: 1335de975981e745f368d9b5a57bf289

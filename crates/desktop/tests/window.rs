@@ -29,6 +29,7 @@ impl Tester {
         let (updates, receiver) = unbounded();
         let start = Start {
             server: HERE.into(),
+            recent: vec![HERE.into(), "wss://before".into()],
             alias: "Ann".into(),
             connect,
             direct_voice: false,
@@ -476,6 +477,46 @@ fn servers_are_chosen_and_managed_at_home() {
         panic!("nothing was renamed");
     };
     assert!(renamed.list(HERE)[1].name.contains("Farther"));
+}
+
+#[test]
+fn going_back_to_a_recent_server() {
+    let mut tester = Tester::new(false);
+    tester.act(|window, cx| window.click(("recent", 1_usize), cx));
+    let Some(Command::Connect { server, alias, .. }) = tester.command() else {
+        panic!("it does not connect");
+    };
+    assert_eq!((&*server, &*alias), ("wss://before", "Ann"));
+}
+
+#[test]
+fn another_server_becomes_home_only_when_confirmed() {
+    const THERE: &str = "ws://there";
+    let mut tester = Tester::online();
+    let mut layout = Layout::default();
+    layout.add("Here", HERE).unwrap();
+    layout.add("There", THERE).unwrap();
+    tester.update(Update::Servers(layout, false));
+    let there = State {
+        server: THERE.into(),
+        ..state()
+    };
+    tester.update(at(&there));
+    tester.act(|window, cx| window.click("move-home", cx));
+    assert_eq!(tester.command(), None);
+    tester.act(|window, cx| window.click("make-home", cx));
+    let Some(Command::Connect { server, .. }) = tester.command() else {
+        panic!("it does not connect");
+    };
+    assert_eq!(server, THERE);
+
+    // The one from before is now a recent one.
+    tester.update(at(&there));
+    tester.act(|window, cx| window.click("disconnect", cx));
+    assert_eq!(tester.command(), Some(Command::Disconnect));
+    tester.act(|window, cx| window.click(("recent", 1_usize), cx));
+    let back = tester.command();
+    assert!(matches!(back, Some(Command::Connect { server, .. }) if server == HERE));
 }
 
 #[test]

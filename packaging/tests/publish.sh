@@ -7,7 +7,7 @@ need jq shasum bsdtar ar
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work"/{bin,remote,packaging}
-cp "$root"/packaging/{common,publish-linux,publish-archive}.sh "$work/packaging/"
+cp "$root"/packaging/{common,publish-linux,publish-archive,publish-github}.sh "$work/packaging/"
 root=$work
 printf 'version=1.2.3\nbuild=4\n' >"$work/packaging/release.env"
 printf '[workspace.package]\nversion = "1.2.3"\n' >"$work/Cargo.toml"
@@ -124,4 +124,50 @@ publish archive all >/dev/null
 echo another >"$REMOTE/beamspeak-macos-1.2.3-4.zip"
 refuses 'Forgejo has another' archive macos
 cmp "$SENT" "$work/before"
+
+cat >"$work/bin/gh" <<'FAKE'
+#!/usr/bin/env bash
+set -euo pipefail
+hub=$REMOTE/hub
+case "$1 $2" in
+    api\ *) [[ $2 == */commits/$(cat "$REMOTE/pushed") ]] ;;
+    'release create') mkdir "$hub"; echo true >"$hub.draft"; echo "$8" >"$hub.commit" ;;
+    'release upload') [[ ! -e $hub/${4##*/} && ${4##*/} != "$FAIL" ]]; cp "$4" "$hub/" ;;
+    'release edit') echo false >"$hub.draft" ;;
+    'release view')
+        [[ -d $hub ]]
+        for it in "$hub"/*; do
+            [[ -f $it ]] || continue
+            jq -n --arg name "${it##*/}" --arg digest "sha256:$(shasum -a 256 <"$it" | cut -d' ' -f1)" '{$name,$digest}'
+        done | jq -s --arg commit "$(cat "$hub.commit")" --argjson draft "$(cat "$hub.draft")" \
+            '{assets: ., targetCommitish: $commit, isDraft: $draft}' ;;
+    *) exit 1 ;;
+esac
+FAKE
+chmod +x "$work/bin/gh"
+rm -rf "$release_dir"
+echo none >"$REMOTE/pushed"
+refuses 'nothing is built' github
+fixtures
+rm -r "$release_dir/macos"
+refuses "push commit $commit" github
+echo "$commit" >"$REMOTE/pushed"
+if FAIL=beamspeak-windows-arm64.zip publish github >/dev/null 2>&1; then die 'should have failed'; fi
+[[ $(cat "$REMOTE/hub.draft") == true ]]
+publish github >/dev/null 2>&1
+[[ $(cat "$REMOTE/hub.draft") == false ]]
+fixture macos
+publish github >/dev/null
+diff - <(ls "$REMOTE/hub") <<'FILES'
+beamspeak_amd64.deb
+beamspeak_arm64.deb
+beamspeak-macos.zip
+beamspeak-windows-amd64.zip
+beamspeak-windows-arm64.zip
+beamspeak-x86_64.pkg.tar.zst
+FILES
+echo another >"$REMOTE/hub/beamspeak-macos.zip"
+refuses 'GitHub has another' github
+echo "${commit//a/b}" >"$REMOTE/hub.commit"
+refuses 'from another commit' github
 echo 'publish tests passed'

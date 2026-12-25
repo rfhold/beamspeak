@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use beamspeak_core::{
     Earlier, Entry, Limit, LinkPhase, MAX_INVITED, MAX_TEXT_BYTES, Member, State, is_direct,
-    parse_server,
+    parse_server, put_first,
 };
 use beamspeak_tower::{Layout, Site};
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -57,6 +57,10 @@ pub struct BeamSpeak {
     added: HashMap<String, Vec<String>>,
     /// The URL of the server that the user connected to.
     pub(crate) home: String,
+    /// Where the user was before, the last one first.
+    pub(crate) recent: Vec<String>,
+    /// The server that the user may be about to make their home.
+    pub(crate) moving: Option<String>,
     /// The servers to choose from, and whether the user may change them.
     pub(crate) layout: Layout,
     pub(crate) writable: bool,
@@ -224,6 +228,8 @@ impl BeamSpeak {
             channels: start.channels,
             added: HashMap::new(),
             home: String::new(),
+            recent: start.recent,
+            moving: None,
             layout: Layout::default(),
             writable: false,
             sites: Vec::new(),
@@ -271,6 +277,9 @@ impl BeamSpeak {
                         .update(cx, |message, cx| message.focus(window, cx));
                 }
                 self.unread.remove(&state.server);
+                if state.is_online() && state.server == self.home {
+                    put_first(&mut self.recent, &self.home);
+                }
                 for channel in state.mentioned.iter().chain([&state.channel]) {
                     if !self.channels_of(&state.server).contains(channel) {
                         self.list_channel(&state.server, channel);
@@ -445,6 +454,18 @@ impl BeamSpeak {
             direct_voice: self.direct_voice,
         });
         cx.notify();
+    }
+
+    /// Connects to this server instead of any other.
+    pub(crate) fn connect_to(&mut self, server: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.state = None;
+        self.voice = None;
+        self.phone = None;
+        self.moving = None;
+        self.view = View::Chat;
+        self.server
+            .update(cx, |input, cx| input.set_value(server, window, cx));
+        self.connect(window, cx);
     }
 
     pub(crate) fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {

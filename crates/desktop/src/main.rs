@@ -49,14 +49,16 @@ fn main() -> Result<()> {
         println!("{}", hex(&identity.public_key()));
         return Ok(());
     }
+    let recent = args.client.load_servers();
     let start = Start {
         connect: args.client.url.is_some(),
         direct_voice: args.client.direct_voice,
         alias: args.client.load_alias(),
         server: args.client.url.clone().unwrap_or_else(|| {
-            let last = args.client.load_server();
+            let last = recent.first().cloned();
             last.unwrap_or_else(|| DEFAULT_SERVER.into())
         }),
+        recent,
         has_3d: client_in_3d().is_some(),
         channels: args.channels,
     };
@@ -69,6 +71,7 @@ fn main() -> Result<()> {
             identity,
             engine: None,
             sign_in: false,
+            arriving: None,
             updates,
         };
         cx.spawn(async |_| client.run(commands).await).detach();
@@ -93,6 +96,8 @@ struct Client {
     engine: Option<Engine>,
     /// Whether connecting includes signing in, because the user just asked for it.
     sign_in: bool,
+    /// The server to remember once the user gets in.
+    arriving: Option<String>,
     updates: UnboundedSender<Update>,
 }
 
@@ -106,6 +111,7 @@ impl Client {
                 },
                 update = news(&mut self.engine) => {
                     self.sign_in(&update);
+                    self.remember(&update);
                     if let Update::Servers(layout, _) = &update {
                         let urls = layout.urls();
                         self.update(move |client| client.keep_open(&urls));
@@ -127,9 +133,7 @@ impl Client {
                 if let Err(err) = self.args.save_alias(&alias) {
                     eprintln!("cannot remember the alias: {err:#}");
                 }
-                if let Err(err) = self.args.save_server(&server) {
-                    eprintln!("cannot remember the server: {err:#}");
-                }
+                self.arriving = Some(parse_server(&server).0);
                 self.args.url = Some(server.clone());
                 let args = ClientArgs {
                     url: Some(server),
@@ -208,6 +212,19 @@ impl Client {
             Status::Online => self.sign_in = false,
             Status::SignIn(_) if std::mem::take(&mut self.sign_in) => engine.sign_in(),
             _ => {}
+        }
+    }
+
+    /// Keeps the server for the next time, unless it was a mistake.
+    fn remember(&mut self, update: &Update) {
+        let Update::State(state, _) = update else {
+            return;
+        };
+        if state.is_online()
+            && let Some(server) = self.arriving.take_if(|it| *it == state.server)
+            && let Err(err) = self.args.save_server(&server)
+        {
+            eprintln!("cannot remember the server: {err:#}");
         }
     }
 

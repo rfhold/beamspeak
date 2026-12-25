@@ -6,10 +6,11 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{ActiveTheme, Disableable, IconNamed, Sizable, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, div, px, svg};
+use gpui_kit::{Context, Div, TestSupportExt, div, px, svg};
 
 use crate::app::BeamSpeak;
 use crate::assets::Glyph;
+use crate::sidebar::place;
 use crate::theme::you;
 
 const DIRECT_VOICE: &str = "Only matters on servers that do not relay voice. \
@@ -78,13 +79,33 @@ impl BeamSpeak {
                     .text_sm()
                     .text_color(theme.danger)
                     .child(format!("Cannot connect: {problem}"))
-            }));
+            }))
+            .children(self.recent(cx));
         v_flex()
             .size_full()
             .items_center()
             .justify_center()
             .p_4()
             .child(form)
+    }
+
+    /// A way back to other servers, if there were any.
+    fn recent(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.connected || self.recent.len() < 2 {
+            return None;
+        }
+        let servers = self.recent.iter().enumerate().map(|(index, server)| {
+            let host = server.split("://").last().unwrap_or_default();
+            let server = server.clone();
+            place(("recent", index), Glyph::Server, host, false, cx)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.connect_to(&server, window, cx);
+                }))
+                .test_support()
+        });
+        let servers: Vec<_> = servers.collect();
+        let heading = div().pb_1().text_sm().child("Recent servers");
+        Some(v_flex().pt_3().gap_0p5().child(heading).children(servers))
     }
 
     /// What few people need.

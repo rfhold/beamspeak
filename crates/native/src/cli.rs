@@ -5,7 +5,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use beamspeak_core::{Identity, clean_alias, parse_server};
+use beamspeak_core::{Identity, clean_alias, put_first};
 use beamspeak_voice::proximity::Hearing;
 use beamspeak_voice::vad::VoiceGate;
 
@@ -79,17 +79,23 @@ impl ClientArgs {
         )?)
     }
 
-    /// The server of the last time, if any.
-    pub fn load_server(&self) -> Option<String> {
-        let path = self.identity_path().ok()?.with_extension("server");
-        let server = fs::read_to_string(path).ok()?.trim().to_string();
-        Some(server).filter(|server| !server.is_empty())
+    /// The servers that the user connected to, the last one first.
+    pub fn load_servers(&self) -> Vec<String> {
+        let path = self
+            .identity_path()
+            .map(|path| path.with_extension("server"));
+        let saved = path.ok().and_then(|path| fs::read_to_string(path).ok());
+        let saved = saved.unwrap_or_default();
+        let servers = saved.lines().map(str::trim).filter(|it| !it.is_empty());
+        servers.map(String::from).collect()
     }
 
-    /// Keeps the address of a server for the next time, without any invite.
+    /// Keeps the URL of a server for the next time.
     pub fn save_server(&self, server: &str) -> Result<()> {
+        let mut servers = self.load_servers();
+        put_first(&mut servers, server);
         let path = self.identity_path()?.with_extension("server");
-        Ok(fs::write(path, parse_server(server).0)?)
+        Ok(fs::write(path, servers.join("\n"))?)
     }
 
     fn recognizer(&self) -> Box<dyn Recognizer> {

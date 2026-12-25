@@ -21,7 +21,7 @@ pub use beamspeak_protocol::{
 };
 pub use client::{Client, Destination, Guest, voice_number};
 pub use identity::{Identity, hex};
-pub use invite::parse_server;
+pub use invite::{parse_server, put_first};
 pub use markdown::{MENTION, is_web, link_mentions, markdown};
 pub use session::{Call, Chat, Entry, Object, Output, Session, TICK};
 pub use state::{

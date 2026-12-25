@@ -34,6 +34,7 @@ impl BeamSpeak {
             .child(self.server_heading(state, cx))
             .child(self.channel_list(state, cx))
             .children(self.managing(state, cx))
+            .children(self.moving_home(state, cx))
             .child(self.voice_panel(state, voice, cx))
     }
 
@@ -206,6 +207,57 @@ impl BeamSpeak {
         (!links.is_empty()).then(|| line.children(links))
     }
 
+    /// Lets the user connect directly to a server that they reach through
+    /// another one.
+    fn moving_home(&self, state: &State, cx: &mut Context<Self>) -> Option<Div> {
+        let server = state.server.clone();
+        if server == self.home || !state.is_admitted() {
+            return None;
+        }
+        let theme = cx.theme();
+        let panel = v_flex().flex_none().p_2().border_t_1();
+        let panel = panel.border_color(theme.border);
+        if self.moving.as_ref() != Some(&server) {
+            let offer = place("move-home", Glyph::Home, "Make this my home", false, cx);
+            return Some(
+                panel.child(
+                    offer
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.moving = Some(server.clone());
+                            cx.notify();
+                        }))
+                        .test_support(),
+                ),
+            );
+        }
+        let host = |url: &str| url.split("://").last().unwrap_or_default().to_string();
+        let name = |url: &str| {
+            self.site(url)
+                .map_or_else(|| host(url), |it| it.name.clone())
+        };
+        let effect = format!(
+            "You will connect to {} directly. It will see your IP address, and {} no longer \
+             passes your traffic on. Voice stops.",
+            name(&server),
+            name(&self.home),
+        );
+        let effect = div()
+            .text_sm()
+            .text_color(theme.muted_foreground)
+            .child(effect);
+        let stay = Button::new("stay").label("Cancel");
+        let stay = stay.on_click(cx.listener(|this, _, _, cx| {
+            this.moving = None;
+            cx.notify();
+        }));
+        let go = Button::new("make-home").primary().label("Make home");
+        let go = go.on_click(cx.listener(move |this, _, window, cx| {
+            this.connect_to(&server, window, cx);
+        }));
+        let buttons = h_flex().gap_2().child(go).child(stay);
+        Some(panel.p_3().gap_2p5().child(effect).child(buttons))
+    }
+
     /// The user's voice, wherever that is.
     fn voice_panel(
         &self,
@@ -329,7 +381,7 @@ impl BeamSpeak {
 }
 
 /// Somewhere to go, lit up if that is where the user is.
-fn place(
+pub(crate) fn place(
     id: impl Into<ElementId>,
     glyph: Glyph,
     name: &str,

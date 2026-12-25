@@ -102,6 +102,8 @@ pub enum Update {
 pub struct Start {
     /// Suggested to the user.
     pub server: String,
+    /// Where the user was before, the last one first.
+    pub recent: Vec<String>,
     /// Suggested to the user.
     pub alias: String,
     /// Connect to the server without asking.

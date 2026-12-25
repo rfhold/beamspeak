@@ -96,6 +96,10 @@ fn main() -> gpui_kit::Result<()> {
         }),
         ..state.clone()
     };
+    let there = State {
+        server: THERE.into(),
+        ..state.clone()
+    };
     for (name, width, state) in [
         ("welcome", 1080., None),
         ("voice", 1080., Some(state.clone())),
@@ -114,6 +118,7 @@ fn main() -> gpui_kit::Result<()> {
             }),
         ),
         ("elsewhere", 1080., Some(elsewhere)),
+        ("moving", 1080., Some(there)),
         ("servers", 1080., Some(owner)),
     ] {
         draw(
@@ -187,6 +192,7 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
     let (updates, receiver) = unbounded();
     let start = Start {
         server: HOME.into(),
+        recent: vec![HOME.into(), "wss://bool.example.com".into()],
         alias: String::new(),
         connect: state.is_some(),
         direct_voice: false,
@@ -249,6 +255,13 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
     if path.ends_with("limits.png") {
         cx.run_until_parked();
         cx.update_window(window, |_, window, cx| window.click("keep", cx))?;
+    }
+    if path.ends_with("moving.png") {
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("move-home", cx)
+        })?;
     }
     if path.ends_with("mentions.png") {
         cx.run_until_parked();

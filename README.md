@@ -67,6 +67,10 @@ on every server. Whoever leaves it empty goes by the name of their account, if
 the server uses accounts; the browser client does not ask for another then. Where two people in a channel share a name, both are shown with
 the start of their key.
 
+You connect to one server directly, your home, and to the others in its list
+through it. The desktop client lists the last few homes on its first page. "Make
+this my home" below a server's channels connects to that one directly instead.
+
 `--members` makes a server that only its owners, and whoever they invite,
 can use. When it starts without an owner, it prints a link that makes one person
 the owner. In the desktop and browser clients, owners get a "Members" page, where
@@ -361,6 +365,7 @@ just package windows   # for x64 and ARM; needs Docker
 just package macos     # on a Mac, for both kinds
 just publish linux     # to the feeds for Debian and Arch
 just publish windows   # as files to download; also macos
+just publish github    # whatever is built, as a release there
 just publish-archive   # the files for all platforms, with a list of them
 ```
 
@@ -373,7 +378,8 @@ there and in `Cargo.toml`.
 - Packages are only made from a clean Git tree. To try something, set
   `BEAMSPEAK_PACKAGE_LOCAL=1`: these go to `target/packages/local/` and cannot be
   published.
-- Publishing needs `FORGEJO_ACCESS_TOKEN`, with permission to write packages, but
+- Publishing needs `FORGEJO_ACCESS_TOKEN`, with permission to write packages, or
+  for GitHub a `gh` that is signed in, but
   not with `--dry-run`, which only checks the packages and says where they would
   go.
 - The macOS app is signed and notarized. This needs Xcode, CMake and jq, the name of a
