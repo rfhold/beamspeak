@@ -4,6 +4,7 @@ const wanted = new URLSearchParams(location.hash.slice(1));
 history.replaceState(null, "", location.pathname);
 const recovery = wanted.get("recover") ?? undefined;
 const linking = wanted.has("key");
+const request = wanted.get("agent");
 let session;
 // Whether the account has a name that is only theirs.
 let named = true;
@@ -87,6 +88,7 @@ async function register(name = "") {
 
 async function goOn() {
   if (!named) return chooseName("");
+  if (request) return askConsent();
   if (!linking) return showAccount();
   const { go } = await call("approve", {
     session,
@@ -96,6 +98,27 @@ async function goOn() {
   });
   show("done");
   location.replace(go);
+}
+
+// What an app asks for, to show it before and after signing in.
+const asked = request && call("agents/ask", { request });
+asked?.catch(() => {});
+
+async function askConsent() {
+  const [{ app, from, returns, local, server, agent }, { name }] =
+    await Promise.all([asked, call("account", { session })]);
+  document.querySelector(".app").textContent = app || "An app without a name";
+  get("consent-server").textContent = server;
+  const source = from
+    ? `The app is from ${from}.`
+    : "Nobody has checked that the app is what it says it is.";
+  const target = local
+    ? "It runs on this device. Allow it only if you just started this from there."
+    : `Allowing it takes you to ${returns}.`;
+  get("origin").textContent = `${source} ${target}`;
+  get("agent").value = agent;
+  get("owner").textContent = `@${name}/`;
+  show("consent");
 }
 
 function chooseName(current) {
@@ -110,6 +133,7 @@ async function showAccount() {
   get("id").textContent = account.id;
   list("passkeys", account.passkeys, "Remove");
   list("devices", account.devices, "Sign out");
+  list("agents", account.agents, "Remove");
   get("servers").replaceChildren(...account.servers.map((url) => {
     const row = document.createElement("li");
     const link = document.createElement("a");
@@ -195,6 +219,15 @@ listen(get("rename"), "submit", async () => {
   named = true;
   await goOn();
 });
+listen(get("allow"), "submit", async () => {
+  const { go } = await call("agents/allow", { session, request, agent: get("agent").value.trim() });
+  show("done");
+  location.replace(go);
+});
+listen(get("deny"), "click", async () => {
+  const { go } = await call("agents/deny", { request });
+  location.replace(go);
+});
 listen(get("change-name"), "click", () => chooseName(get("who").textContent));
 listen(get("add"), "click", async () => {
   await register();
@@ -228,6 +261,12 @@ if (linking) {
   get("name").value = name;
   if (name) check(name).catch(() => {});
 }
+asked?.then(
+  ({ app, server }) => {
+    get("purpose").textContent = `${app || "An app"} wants to use ${server} for you. Sign in to decide.`;
+  },
+  (error) => (get("problem").textContent = error.message),
+);
 if (recovery) {
   get("purpose").textContent = "Make a passkey on this device to use your account here.";
   get("login").hidden = get("or").hidden = get("name").hidden = get("name-label").hidden = true;

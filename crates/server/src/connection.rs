@@ -3,14 +3,13 @@
 use std::collections::{BTreeSet, HashMap};
 use std::future::pending;
 use std::net::SocketAddr;
-use std::ops::RangeInclusive;
 use std::pin::pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use beamspeak_protocol as pb;
-use beamspeak_protocol::{Body, Envelope, MAX_TEXT_BYTES, Message, Signal};
+use beamspeak_protocol::{Body, Envelope, Message, Signal};
 use ed25519_dalek::{Signature, VerifyingKey};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -25,12 +24,13 @@ use crate::Shared;
 use crate::gateway::Tunnel;
 use crate::history::{self, Keep};
 use crate::hub::{Hub, Member, Outbox, Queues, encode};
-use crate::people::{Directory, People, Principal, is_inbox, is_private};
+use crate::people::{Principal, is_private};
+use crate::talk::{Talker, check_text, or_unsaved};
 use crate::trust::Admitted;
 
 /// How long someone who was removed can stay at most.
-const MEMBER_CHECK: Duration = Duration::from_secs(2);
-const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+pub const MEMBER_CHECK: Duration = Duration::from_secs(2);
+pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Tells clients who have nothing to say from those who are gone.
 pub const PING_INTERVAL: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -40,13 +40,7 @@ const WRITE_BATCH: usize = 64;
 const MAX_NAME_BYTES: usize = 128;
 const MAX_SCOPES: usize = 64;
 const MAX_TUNNELS: usize = 24;
-/// In one conversation.
-const MAX_PEOPLE: usize = 10;
-/// How many people one message can mention.
-const MAX_MENTIONS: usize = 20;
 const MAX_OBJECT_BYTES: usize = 64 * 1024;
-/// From a minute to ten years.
-const KEEP_SECONDS: RangeInclusive<u64> = 60..=10 * 366 * 24 * 60 * 60;
 const MESSAGES_PER_SECOND: f64 = 100.0;
 const MESSAGE_BURST: f64 = 300.0;
 
@@ -55,8 +49,8 @@ type Socket = WebSocketStream<TcpStream>;
 /// Why something was turned down, as told to the client.
 #[derive(Debug)]
 pub struct Refusal {
-    code: &'static str,
-    message: String,
+    pub code: &'static str,
+    pub message: String,
 }
 
 pub fn refuse<T>(code: &'static str, message: impl Into<String>) -> Result<T, Refusal> {
@@ -272,14 +266,13 @@ async fn login(
     let is_owner = shared.config.is_owner(&user);
     shared.hub.lock().unwrap().connect(&member, is_owner);
     Ok(Some(Client {
-        member,
+        talker: Talker { member, shared },
         scopes: BTreeSet::new(),
         voice_scope: None,
         tunnels: HashMap::new(),
         key,
         address: proof.address,
         expires,
-        shared,
     }))
 }
 
@@ -296,7 +289,7 @@ fn is_ours(address: &str, public: &[String], local: SocketAddr) -> bool {
 
 /// A logged-in client. Dropping it leaves every scope.
 struct Client {
-    member: Member,
+    talker: Talker,
     scopes: BTreeSet<String>,
     /// Where they are in voice.
     voice_scope: Option<String>,
@@ -307,32 +300,31 @@ struct Client {
     address: String,
     /// When their pass does.
     expires: Option<SystemTime>,
-    shared: Arc<Shared>,
 }
 
 impl Drop for Client {
     fn drop(&mut self) {
-        let mut hub = self.shared.hub.lock().unwrap();
+        let mut hub = self.talker.shared.hub.lock().unwrap();
         for scope in &self.scopes {
-            hub.leave(scope, &self.member.id);
+            hub.leave(scope, &self.talker.member.id);
         }
-        hub.disconnect(&self.member.id);
+        hub.disconnect(&self.talker.member.id);
         drop(hub);
-        if let Some(relay) = &self.shared.relay {
-            relay.leave(self.member.voice_id);
+        if let Some(relay) = &self.talker.shared.relay {
+            relay.leave(self.talker.member.voice_id);
         }
     }
 }
 
 impl Client {
     async fn run(mut self, mut inbox: Inbox) -> Result<(), Refusal> {
-        let mut limiter = RateLimiter::new();
+        let mut limiter = RateLimiter::new(MESSAGES_PER_SECOND, MESSAGE_BURST);
         let mut check = interval(MEMBER_CHECK);
         loop {
             let request = tokio::select! {
                 request = inbox.next() => request?,
                 _ = check.tick() => {
-                    if self.shared.config.is_welcome(&self.member.user) {
+                    if self.talker.shared.config.is_welcome(&self.talker.member.user) {
                         continue;
                     }
                     return refuse("removed", "you are no longer a member of this server");
@@ -350,7 +342,7 @@ impl Client {
             } else {
                 refuse("rate_limited", "slow down")
             };
-            let outbox = &self.member.outbox;
+            let outbox = &self.talker.member.outbox;
             match result {
                 Ok(()) if quiet => {}
                 Ok(()) => outbox.send(request_id, Body::Ack(pb::Ack {})),
@@ -367,9 +359,9 @@ impl Client {
                 self.tunnels.remove(&tunnel);
             }
             Body::PassRenewal(pb::PassRenewal { pass }) => {
-                let config = &self.shared.config;
+                let config = &self.talker.shared.config;
                 let admitted = config.admit(&self.key, &self.address, &pass, "").await?;
-                if admitted.user != self.member.user {
+                if admitted.user != self.talker.member.user {
                     return refuse("other_user", "that pass belongs to another account");
                 }
                 self.expires = admitted.expires;
@@ -380,9 +372,9 @@ impl Client {
             Body::MembersRequest(_) => self.list_members()?,
             Body::Profile(profile) => {
                 self.publish(Body::Profile(profile))?;
-                if let Some(members) = &self.shared.config.members {
+                if let Some(members) = &self.talker.shared.config.members {
                     // Only the list of members lacks it if this fails.
-                    let Member { user, alias, .. } = &self.member;
+                    let Member { user, alias, .. } = &self.talker.member;
                     let _ = members.set_alias(user, alias, SystemTime::now()).await;
                 }
             }
@@ -390,15 +382,33 @@ impl Client {
                 if update.value.len() > MAX_OBJECT_BYTES {
                     return refuse("invalid_object", "that is too large");
                 }
-                self.shared.change_object(update, &self.member.id).await?;
+                self.talker
+                    .shared
+                    .change_object(update, &self.talker.member.id)
+                    .await?;
             }
             Body::Subscribe(pb::Subscribe { scope, .. }) => self.enter(scope).await?,
-            Body::TextPublish(pb::TextPublish { scope, text }) => self.say(&scope, text).await?,
-            Body::DirectOpen(pb::DirectOpen { people }) => self.open_direct(&people).await?,
-            Body::DirectsRequest(_) => self.list_directs().await?,
-            Body::KeepPublish(update) => self.keep(update).await?,
+            Body::TextPublish(pb::TextPublish { scope, text }) => {
+                if !self.scopes.contains(&scope) {
+                    return refuse("not_in_scope", "subscribe to that scope first");
+                }
+                self.talker.say(&scope, text).await?;
+            }
+            Body::DirectOpen(pb::DirectOpen { people }) => {
+                let direct = self.talker.open_direct(&people).await?;
+                self.talker.member.outbox.send(0, Body::Direct(direct));
+            }
+            Body::DirectsRequest(_) => {
+                let directs = self.talker.directs().await?;
+                let list = Body::DirectList(pb::DirectList { directs });
+                self.talker.member.outbox.send(0, list);
+            }
+            Body::KeepPublish(update) => {
+                self.check_there(&update.scope)?;
+                self.talker.keep(update).await?;
+            }
             Body::HistoryRequest(request) => self.show_history(request).await?,
-            Body::RtcSignal(signal) if self.shared.relay.is_some() => {
+            Body::RtcSignal(signal) if self.talker.shared.relay.is_some() => {
                 self.connect_voice(&signal)?;
             }
             body => self.publish(body)?,
@@ -408,9 +418,9 @@ impl Client {
 
     /// Handles what concerns others in the same scopes.
     fn publish(&mut self, body: Body) -> Result<(), Refusal> {
-        let shared = Arc::clone(&self.shared);
+        let shared = Arc::clone(&self.talker.shared);
         let mut hub = shared.hub.lock().unwrap();
-        let id = &self.member.id;
+        let id = &self.talker.member.id;
         match body {
             Body::Unsubscribe(pb::Unsubscribe { scope, .. }) => {
                 if self.scopes.remove(&scope) {
@@ -431,9 +441,9 @@ impl Client {
                         "that alias is too long or has odd characters",
                     );
                 }
-                self.member.alias = alias;
+                self.talker.member.alias = alias;
                 for scope in &self.scopes {
-                    hub.rename(scope, id, &self.member.alias);
+                    hub.rename(scope, id, &self.talker.member.alias);
                 }
                 Ok(())
             }
@@ -468,7 +478,7 @@ impl Client {
                 }
                 drop(hub);
                 if let Some(relay) = &shared.relay {
-                    relay.leave(self.member.voice_id);
+                    relay.leave(self.talker.member.voice_id);
                 }
                 Ok(())
             }
@@ -485,230 +495,36 @@ impl Client {
 /// Channels and what is said there.
 impl Client {
     async fn enter(&mut self, scope: String) -> Result<(), Refusal> {
-        check_name(&scope)?;
         if self.scopes.contains(&scope) {
             return Ok(());
         }
         if self.scopes.len() == MAX_SCOPES {
             return refuse("too_many_scopes", "leave another scope first");
         }
-        let is_private = is_private(&scope);
-        if is_private && !self.people(&scope).await?.contains(&self.principal()) {
-            return refuse("not_allowed", "that is private");
-        }
+        self.talker.check_entry(&scope).await?;
         // Held to the end, so that no message comes before the event. Without
         // the store, they can at least talk.
-        let mut history = self.history(&scope).await.unwrap_or_default();
-        let shared = &self.shared;
-        let is_owner = shared.config.is_owner(&self.member.user);
-        let member = self.member.clone();
+        let mut history = self.talker.history(&scope).await.unwrap_or_default();
+        let shared = &self.talker.shared;
+        let is_owner = shared.config.is_owner(&self.talker.member.user);
+        let member = self.talker.member.clone();
         shared.hub.lock().unwrap().join(&scope, member, is_owner);
         if let Some(history) = &mut history {
             let event = pb::KeepEvent {
-                writable: is_owner || is_private,
+                writable: is_owner || is_private(&scope),
                 ..describe_keep(&scope, history)
             };
-            self.member.outbox.send(0, Body::KeepEvent(event));
+            self.talker.member.outbox.send(0, Body::KeepEvent(event));
         }
         self.scopes.insert(scope);
         Ok(())
     }
 
-    async fn say(&self, scope: &str, text: String) -> Result<(), Refusal> {
-        check_text(&text)?;
-        if is_inbox(scope) {
-            return refuse("not_allowed", "mention someone, or write to them");
+    fn check_there(&self, scope: &str) -> Result<(), Refusal> {
+        if self.scopes.contains(scope) {
+            return Ok(());
         }
-        let hub = &self.shared.hub;
-        // Before the store has to do anything for them.
-        let is_there = self.scopes.contains(scope);
-        let mut history = match is_there {
-            true => self.history(scope).await?,
-            false => None,
-        };
-        let id = &self.member.id;
-        let event = hub.lock().unwrap().message(scope, id, text, now_ms())?;
-        // Those whom it reaches elsewhere may not know the sender either.
-        let event = pb::TextEvent {
-            user: self.member.user.to_vec().into(),
-            alias: self.member.alias.clone(),
-            ..event
-        };
-        let people = match is_private(scope) {
-            true => Some(self.people(scope).await?),
-            false => None,
-        };
-        let copy = event.clone();
-        let keeps = history.as_mut().is_some_and(|it| it.keep().on);
-        let news = match history.as_mut().filter(|_| keeps) {
-            // Locked until everyone has it, so that numbers arrive in order.
-            Some(history) => or_unsaved(history.add(event).await)?,
-            None => vec![event],
-        };
-        {
-            let hub = hub.lock().unwrap();
-            for event in news {
-                match &people {
-                    Some(people) => hub.tell_people(people, Body::TextEvent(event)),
-                    None => hub.say(event),
-                }
-            }
-        }
-        drop(history);
-        self.mention(copy, people).await;
-        Ok(())
-    }
-
-    /// Copies a message to those it mentions. It has been said already, so
-    /// failures are only for the log.
-    async fn mention(&self, event: pb::TextEvent, people: Option<People>) {
-        let (Some(directory), Some(histories)) = (&self.shared.directory, &self.shared.histories)
-        else {
-            return;
-        };
-        let handles = pb::mentions(&event.text).into_iter().take(MAX_MENTIONS);
-        for handle in handles {
-            let copied = async {
-                let Some(principal) = directory.find(handle).await? else {
-                    return Ok(());
-                };
-                let may_read = match &people {
-                    Some(people) => people.contains(&principal),
-                    None => self.shared.config.is_welcome(&principal.user),
-                };
-                if !may_read || principal == self.principal() {
-                    return Ok(());
-                }
-                let copy = pb::TextEvent {
-                    scope: principal.inbox(),
-                    origin: event.scope.clone(),
-                    ..event.clone()
-                };
-                let mut inbox = histories.open(&copy.scope, now_ms()).await?;
-                let news = match inbox.keep().on {
-                    true => inbox.add(copy).await?,
-                    false => vec![copy],
-                };
-                let hub = self.shared.hub.lock().unwrap();
-                for copy in news {
-                    hub.tell_people(std::slice::from_ref(&principal), Body::TextEvent(copy));
-                }
-                anyhow::Ok(())
-            };
-            if let Err(err) = copied.await {
-                eprintln!("cannot copy a message to {handle}: {err:#}");
-            }
-        }
-    }
-
-    fn principal(&self) -> Principal {
-        Principal::person(self.member.user)
-    }
-
-    fn directory(&self) -> Result<&Directory, Refusal> {
-        match &self.shared.directory {
-            None => refuse("no_store", "this server has nowhere to keep conversations"),
-            Some(_) if self.member.handle.is_empty() => {
-                refuse("no_handle", "you need an account with a name for that")
-            }
-            Some(directory) => Ok(directory),
-        }
-    }
-
-    /// Who may enter a private scope.
-    async fn people(&self, scope: &str) -> Result<People, Refusal> {
-        or_unsaved(self.directory()?.people(scope).await)
-    }
-
-    async fn open_direct(&self, handles: &[String]) -> Result<(), Refusal> {
-        let directory = self.directory()?;
-        if handles.len() >= MAX_PEOPLE {
-            let message = format!("a conversation has room for {MAX_PEOPLE} people");
-            return refuse("too_many_people", message);
-        }
-        let mut people = vec![self.principal()];
-        for handle in handles {
-            let found = or_unsaved(directory.find(handle).await)?;
-            let found = found.filter(|it| self.shared.config.is_welcome(&it.user));
-            let Some(found) = found else {
-                let message = format!("nobody here goes by @{handle}");
-                return refuse("unknown_person", message);
-            };
-            people.push(found);
-        }
-        if people.iter().all(|it| *it == people[0]) {
-            return refuse("nobody_else", "name someone to write to");
-        }
-        let (scope, people, is_new) = or_unsaved(directory.open(people).await)?;
-        let direct = Body::Direct(self.describe_direct(&scope).await?);
-        if is_new {
-            let hub = self.shared.hub.lock().unwrap();
-            hub.tell_people(&people, direct);
-        } else {
-            self.member.outbox.send(0, direct);
-        }
-        Ok(())
-    }
-
-    async fn describe_direct(&self, scope: &str) -> Result<pb::Direct, Refusal> {
-        let directory = self.directory()?;
-        let mut people = Vec::new();
-        for principal in &*self.people(scope).await? {
-            people.push(pb::Person {
-                user: principal.user.to_vec().into(),
-                handle: or_unsaved(directory.handle(principal).await)?,
-            });
-        }
-        let scope = scope.into();
-        Ok(pb::Direct { scope, people })
-    }
-
-    async fn list_directs(&self) -> Result<(), Refusal> {
-        let mut directs = Vec::new();
-        for scope in or_unsaved(self.directory()?.talks(&self.principal()).await)? {
-            let direct = self.describe_direct(&scope).await?;
-            // Opening one may have failed halfway.
-            if !direct.people.is_empty() {
-                directs.push(direct);
-            }
-        }
-        let list = Body::DirectList(pb::DirectList { directs });
-        self.member.outbox.send(0, list);
-        Ok(())
-    }
-
-    async fn keep(&self, update: pb::KeepPublish) -> Result<(), Refusal> {
-        let pb::KeepPublish {
-            scope,
-            keep,
-            seconds,
-        } = update;
-        // Whoever is in a private one may decide.
-        let is_private = is_private(&scope);
-        if !is_private && !self.shared.config.is_owner(&self.member.user) {
-            return refuse("not_allowed", "only the server's owners may do that");
-        }
-        if !self.scopes.contains(&scope) {
-            return refuse("not_subscribed", "enter that channel first");
-        }
-        if seconds != 0 && !KEEP_SECONDS.contains(&seconds) {
-            return refuse("invalid_limit", "that is too short or too long");
-        }
-        let Some(mut history) = self.history(&scope).await? else {
-            return refuse("no_store", "this server has nowhere to keep messages");
-        };
-        let shared = Arc::clone(&self.shared);
-        // Goes on even if the client leaves.
-        let change = tokio::spawn(async move {
-            let seconds = if keep { seconds } else { 0 };
-            let keep = Keep { on: keep, seconds };
-            let result = history.set_keep(keep, now_ms()).await;
-            let event = describe_keep(&scope, &mut history);
-            let is_owner = |user: &[u8; 32]| is_private || shared.config.is_owner(user);
-            shared.hub.lock().unwrap().tell_keep(&event, is_owner);
-            result
-        });
-        or_unsaved(change.await.map_err(Into::into).flatten())
+        refuse("not_subscribed", "enter that channel first")
     }
 
     async fn show_history(&self, request: pb::HistoryRequest) -> Result<(), Refusal> {
@@ -717,10 +533,8 @@ impl Client {
             after,
             before,
         } = request;
-        if !self.scopes.contains(&scope) {
-            return refuse("not_subscribed", "enter that channel first");
-        }
-        let (messages, more) = match self.history(&scope).await? {
+        self.check_there(&scope)?;
+        let (messages, more) = match self.talker.history(&scope).await? {
             Some(mut history) => or_unsaved(history.page(after, before, now_ms()).await)?,
             None => (Vec::new(), false),
         };
@@ -729,20 +543,12 @@ impl Client {
             messages,
             more,
         };
-        self.member.outbox.send(0, Body::History(history));
+        self.talker.member.outbox.send(0, Body::History(history));
         Ok(())
-    }
-
-    /// `None` if this server cannot keep messages.
-    async fn history(&self, scope: &str) -> Result<Option<history::Open>, Refusal> {
-        match &self.shared.histories {
-            Some(histories) => or_unsaved(histories.open(scope, now_ms()).await).map(Some),
-            None => Ok(None),
-        }
     }
 }
 
-fn describe_keep(scope: &str, history: &mut history::Open) -> pb::KeepEvent {
+pub fn describe_keep(scope: &str, history: &mut history::Open) -> pb::KeepEvent {
     let Keep { on, seconds } = history.keep();
     pb::KeepEvent {
         scope: scope.into(),
@@ -753,20 +559,13 @@ fn describe_keep(scope: &str, history: &mut history::Open) -> pb::KeepEvent {
     }
 }
 
-fn or_unsaved<T>(result: anyhow::Result<T>) -> Result<T, Refusal> {
-    result.or_else(|err| {
-        eprintln!("cannot use the message store: {err:#}");
-        refuse("not_saved", "the server cannot reach its stored messages")
-    })
-}
-
 impl Client {
     /// The members, for an owner to change.
     fn members(&self) -> Result<&crate::Members, Refusal> {
-        let config = &self.shared.config;
+        let config = &self.talker.shared.config;
         match &config.members {
             None => refuse("not_allowed", "anyone may join this server"),
-            Some(_) if !config.is_owner(&self.member.user) => {
+            Some(_) if !config.is_owner(&self.talker.member.user) => {
                 refuse("not_allowed", "only the server's owners may do that")
             }
             Some(members) => Ok(members),
@@ -779,7 +578,7 @@ impl Client {
         let Ok(user) = <[u8; 32]>::try_from(user) else {
             return refuse("invalid_user", "that is not a user");
         };
-        if self.shared.config.is_owner(&user) {
+        if self.talker.shared.config.is_owner(&user) {
             return refuse("not_allowed", "owners cannot be removed");
         }
         match members.remove(&user, SystemTime::now()).await {
@@ -791,7 +590,10 @@ impl Client {
     async fn invite(&self) -> Result<(), Refusal> {
         match self.members()?.invite(SystemTime::now()).await {
             Ok(invite) => {
-                self.member.outbox.send(0, Body::Invite(describe(invite)));
+                self.talker
+                    .member
+                    .outbox
+                    .send(0, Body::Invite(describe(invite)));
                 Ok(())
             }
             Err(err) => refuse("no_invite", err.to_string()),
@@ -807,9 +609,9 @@ impl Client {
 
     fn list_members(&self) -> Result<(), Refusal> {
         let list = self.members()?;
-        let present = self.shared.hub.lock().unwrap().users();
+        let present = self.talker.shared.hub.lock().unwrap().users();
         let (members, mut owners) = list.users();
-        for owner in &self.shared.config.owners {
+        for owner in &self.talker.shared.config.owners {
             owners.entry(*owner).or_default();
         }
         let members = members
@@ -834,7 +636,7 @@ impl Client {
                 .map(describe)
                 .collect(),
         };
-        self.member.outbox.send(0, Body::MemberList(list));
+        self.talker.member.outbox.send(0, Body::MemberList(list));
         Ok(())
     }
 
@@ -844,8 +646,8 @@ impl Client {
         if self.tunnels.len() == MAX_TUNNELS {
             return self.refuse_tunnel(tunnel, "too many connections to other servers");
         }
-        let gateway = self.shared.gateway.as_ref();
-        let outbox = self.member.outbox.clone();
+        let gateway = self.talker.shared.gateway.as_ref();
+        let outbox = self.talker.member.outbox.clone();
         match gateway.and_then(|gateway| gateway.open(tunnel, url, outbox)) {
             Some(opened) => drop(self.tunnels.insert(tunnel, opened)),
             None => self.refuse_tunnel(tunnel, "this server does not connect to that one"),
@@ -866,21 +668,21 @@ impl Client {
     fn refuse_tunnel(&self, tunnel: u32, reason: &str) {
         let reason = reason.into();
         let close = pb::GatewayClose { tunnel, reason };
-        self.member.outbox.send(0, Body::GatewayClose(close));
+        self.talker.member.outbox.send(0, Body::GatewayClose(close));
     }
 
     /// Tells the relay where this client is now, if in voice at all.
     fn place(&self, hub: MutexGuard<Hub>) {
-        let Some(relay) = &self.shared.relay else {
+        let Some(relay) = &self.talker.shared.relay else {
             return;
         };
         let scope = self.voice_scope.as_ref();
-        let place = scope.and_then(|scope| hub.place(scope, &self.member.id));
+        let place = scope.and_then(|scope| hub.place(scope, &self.talker.member.id));
         // The relay may be busy, which should not hold up everyone else.
         drop(hub);
         relay.update(|crowd| match place {
-            Some(place) => crowd.place(self.member.voice_id, place),
-            None => crowd.remove(self.member.voice_id),
+            Some(place) => crowd.place(self.talker.member.voice_id, place),
+            None => crowd.remove(self.talker.member.voice_id),
         });
     }
 
@@ -896,8 +698,8 @@ impl Client {
         if self.voice_scope.is_none() {
             return refuse("not_in_voice", "publish a voice stream first");
         }
-        let relay = self.shared.relay.as_ref();
-        let answer = relay.and_then(|relay| relay.join(self.member.voice_id, offer).ok());
+        let relay = self.talker.shared.relay.as_ref();
+        let answer = relay.and_then(|relay| relay.join(self.talker.member.voice_id, offer).ok());
         let Some(answer) = answer else {
             return refuse("invalid_signal", "the relay cannot answer that offer");
         };
@@ -905,31 +707,23 @@ impl Client {
             signal: Some(Signal::AnswerSdp(answer)),
             ..Default::default()
         };
-        self.member.outbox.send(0, Body::RtcSignal(answer));
+        self.talker.member.outbox.send(0, Body::RtcSignal(answer));
         Ok(())
     }
 }
 
 /// Waits forever if there is no end.
-async fn until(end: Option<SystemTime>) {
+pub async fn until(end: Option<SystemTime>) {
     match end {
         Some(end) => sleep(end.duration_since(SystemTime::now()).unwrap_or_default()).await,
         None => pending().await,
     }
 }
 
-fn check_name(name: &str) -> Result<(), Refusal> {
+pub fn check_name(name: &str) -> Result<(), Refusal> {
     if name.is_empty() || name.len() > MAX_NAME_BYTES || name.contains(char::is_control) {
         let message = format!("names must be 1 to {MAX_NAME_BYTES} printable bytes");
         return refuse("invalid_name", message);
-    }
-    Ok(())
-}
-
-fn check_text(text: &str) -> Result<(), Refusal> {
-    if text.is_empty() || text.len() > MAX_TEXT_BYTES {
-        let message = format!("text must be 1 to {MAX_TEXT_BYTES} bytes long");
-        return refuse("invalid_text", message);
     }
     Ok(())
 }
@@ -947,23 +741,33 @@ pub fn now_ms() -> i64 {
     elapsed.unwrap_or_default().as_millis() as i64
 }
 
-struct RateLimiter {
+pub struct RateLimiter {
+    per_second: f64,
+    burst: f64,
     allowance: f64,
     updated: Instant,
 }
 
 impl RateLimiter {
-    fn new() -> Self {
+    pub fn new(per_second: f64, burst: f64) -> Self {
         Self {
-            allowance: MESSAGE_BURST,
+            per_second,
+            burst,
+            allowance: burst,
             updated: Instant::now(),
         }
     }
 
-    fn allow(&mut self) -> bool {
-        let earned = self.updated.elapsed().as_secs_f64() * MESSAGES_PER_SECOND;
+    /// Whether nothing has happened for so long that it may be forgotten.
+    pub fn is_idle(&self) -> bool {
+        let earned = self.updated.elapsed().as_secs_f64() * self.per_second;
+        self.allowance + earned >= self.burst
+    }
+
+    pub fn allow(&mut self) -> bool {
+        let earned = self.updated.elapsed().as_secs_f64() * self.per_second;
         self.updated = Instant::now();
-        self.allowance = (self.allowance + earned).min(MESSAGE_BURST);
+        self.allowance = (self.allowance + earned).min(self.burst);
         let allowed = self.allowance >= 1.0;
         if allowed {
             self.allowance -= 1.0;

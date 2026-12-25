@@ -1091,6 +1091,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "beamspeak-pass",
  "beamspeak-protocol",
  "beamspeak-store",
@@ -1100,7 +1101,9 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tokio",
+ "ureq",
  "webauthn-rs",
 ]
 
@@ -1208,6 +1211,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.23.1",
  "beamspeak-core",
  "beamspeak-pass",
  "beamspeak-protocol",
@@ -1218,7 +1222,12 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "futures-util",
  "getrandom 0.4.4",
+ "httpdate",
+ "hyper",
+ "hyper-util",
+ "percent-encoding",
  "rustls",
+ "serde_json",
  "sha2 0.11.3",
  "tokio",
  "tokio-tungstenite",

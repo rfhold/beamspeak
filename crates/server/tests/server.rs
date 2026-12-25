@@ -4,13 +4,16 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine};
 use beamspeak_core::Identity;
-use beamspeak_pass::Issuer;
+use beamspeak_pass::{AgentToken, Issuer};
 use beamspeak_protocol as pb;
 use beamspeak_protocol::{Body, Envelope, Message, Signal};
 use beamspeak_server::{Config, Members, Server, Trust};
 use beamspeak_store::Store;
 use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::Message as Frame;
@@ -1195,7 +1198,7 @@ async fn people_write_to_each_other_and_mention_each_other() {
     assert_eq!(refused, "no_handle");
     for (people, code) in [
         (&["Zoe"][..], "unknown_person"),
-        (&["claude@Bob"], "unknown_person"),
+        (&["Bob/claude"], "unknown_person"),
         (&["Ann"], "nobody_else"),
         (&["Bob"; 10], "too_many_people"),
     ] {
@@ -1235,12 +1238,16 @@ async fn people_write_to_each_other_and_mention_each_other() {
     assert!(heard.number > 0 && heard.expires_ms > 0);
 
     ann.request(subscribe("lobby")).await.unwrap();
-    ann.request(text("lobby", "@bob and @eve, and @Ann, look"))
+    ann.request(text("lobby", "@bob/eve, @bob and @eve, and @Ann, look"))
         .await
         .unwrap();
     let copy = bob.text().await;
     assert_eq!((&copy.scope, &*copy.origin), (&bob_ready.inbox, "lobby"));
     assert_eq!(eve.text().await.origin, "lobby");
+    // Bob has no agent called Eve, so that meant him, but only once.
+    ann.request(text("lobby", "@bob again")).await.unwrap();
+    let next = bob.text().await;
+    assert_eq!(next.text, "@bob again");
 
     // All of it is there later, for those whom it concerns.
     let url = start(config()).await;
@@ -1258,7 +1265,7 @@ async fn people_write_to_each_other_and_mention_each_other() {
     bob.request(subscribe(scope)).await.unwrap();
     assert_eq!(history(&mut bob, scope).await, [heard]);
     bob.request(subscribe(&bob_ready.inbox)).await.unwrap();
-    assert_eq!(history(&mut bob, &bob_ready.inbox).await, [copy]);
+    assert_eq!(history(&mut bob, &bob_ready.inbox).await, [copy, next]);
     assert_eq!(
         bob.request(text(&bob_ready.inbox, "me")).await.unwrap_err(),
         "not_allowed"
@@ -1271,4 +1278,402 @@ async fn people_write_to_each_other_and_mention_each_other() {
     };
     bob.request(Body::KeepPublish(forget)).await.unwrap();
     assert!(history(&mut bob, scope).await.is_empty());
+}
+
+/// An agent that speaks just enough HTTP.
+struct Agent {
+    host: String,
+    token: String,
+}
+
+const MCP: &str = "2026-07-28";
+
+impl Agent {
+    fn new(issuer: &Issuer, url: &str, account: u8, name: &str, agent: &str, seconds: u64) -> Self {
+        let host = url.strip_prefix("ws://").unwrap().to_string();
+        let expires = SystemTime::now() + Duration::from_secs(seconds);
+        let expires = expires.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        let token = issuer.issue_token(&AgentToken {
+            account: vec![account; 32].into(),
+            name: name.into(),
+            agent: agent.into(),
+            resource: format!("http://{host}/mcp"),
+            expires_ms: expires.as_millis() as u64,
+        });
+        let token = BASE64_URL_SAFE_NO_PAD.encode(token);
+        Self { host, token }
+    }
+
+    async fn open(&self, start: &str, headers: &[(&str, &str)], body: &str) -> TcpStream {
+        let mut tcp = TcpStream::connect(&self.host).await.unwrap();
+        let headers = headers.iter().filter(|(_, value)| !value.is_empty());
+        let headers: String = headers
+            .map(|(name, value)| format!("{name}: {value}\r\n"))
+            .collect();
+        let (host, length) = (&self.host, body.len());
+        let request = format!(
+            "{start} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {length}\r\n{headers}\r\n{body}"
+        );
+        tcp.write_all(request.as_bytes()).await.unwrap();
+        tcp
+    }
+
+    /// The whole answer, as status, headers and body.
+    async fn fetch(
+        &self,
+        start: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, String, Value) {
+        let mut tcp = self.open(start, headers, body).await;
+        let mut answer = String::new();
+        let read = tcp.read_to_string(&mut answer);
+        timeout(TIMEOUT, read).await.unwrap().unwrap();
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        let status = head[9..12].parse().unwrap();
+        let body = serde_json::from_str(body).unwrap_or_default();
+        (status, head.to_lowercase(), body)
+    }
+
+    fn request(method: &str, params: Value) -> String {
+        let mut params = params;
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": MCP,
+            "io.modelcontextprotocol/clientCapabilities": {},
+        });
+        json!({ "jsonrpc": "2.0", "id": "a", "method": method, "params": params }).to_string()
+    }
+
+    async fn ask(&self, method: &str, params: Value) -> Result<Value, i64> {
+        let name = params["name"].as_str().or(params["uri"].as_str());
+        let name = name.unwrap_or_default().to_string();
+        let bearer = format!("Bearer {}", self.token);
+        let headers = [
+            ("Authorization", &*bearer),
+            ("MCP-Protocol-Version", MCP),
+            ("Mcp-Method", method),
+            ("Mcp-Name", &name),
+        ];
+        let body = Self::request(method, params);
+        let (_, _, mut answer) = self.fetch("POST /mcp", &headers, &body).await;
+        assert_eq!(answer["id"], "a", "{answer}");
+        match answer["error"]["code"].as_i64() {
+            Some(code) => Err(code),
+            None => {
+                assert_eq!(answer["result"]["resultType"], "complete");
+                Ok(answer["result"].take())
+            }
+        }
+    }
+
+    async fn read(&self, uri: &str) -> Value {
+        let result = self
+            .ask("resources/read", json!({ "uri": uri }))
+            .await
+            .unwrap();
+        let text = result["contents"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap()
+    }
+
+    /// The URI of what the tool changed, or why it did not.
+    async fn call(&self, tool: &str, arguments: Value) -> Result<String, String> {
+        let params = json!({ "name": tool, "arguments": arguments });
+        let result = self.ask("tools/call", params).await.unwrap();
+        if result["isError"] == true {
+            return Err(result["content"][0]["text"].as_str().unwrap().into());
+        }
+        Ok(result["structuredContent"]["uri"].as_str().unwrap().into())
+    }
+
+    async fn listen(&self, uris: &[&str]) -> Events {
+        let bearer = format!("Bearer {}", self.token);
+        let headers = [
+            ("Authorization", &*bearer),
+            ("MCP-Protocol-Version", MCP),
+            ("Mcp-Method", "subscriptions/listen"),
+        ];
+        let wanted = json!({ "resourcesListChanged": true, "resourceSubscriptions": uris });
+        let body = Self::request("subscriptions/listen", json!({ "notifications": wanted }));
+        let tcp = self.open("POST /mcp", &headers, &body).await;
+        Events(BufReader::new(tcp).lines())
+    }
+}
+
+struct Events(Lines<BufReader<TcpStream>>);
+
+impl Events {
+    async fn next(&mut self) -> Value {
+        loop {
+            let line = timeout(TIMEOUT, self.0.next_line())
+                .await
+                .expect("no event");
+            let line = line.unwrap().expect("the stream ended");
+            if let Some(data) = line.strip_prefix("data: ") {
+                return serde_json::from_str(data).unwrap();
+            }
+        }
+    }
+
+    /// What changed, and the message if that is why.
+    async fn update(&mut self) -> (String, Value) {
+        let mut event = self.next().await;
+        assert_eq!(
+            event["method"], "notifications/resources/updated",
+            "{event}"
+        );
+        let meta = &mut event["params"]["_meta"];
+        assert_eq!(meta["io.modelcontextprotocol/subscriptionId"], "a");
+        let message = meta["io.beamspeak/message"].take();
+        (event["params"]["uri"].as_str().unwrap().into(), message)
+    }
+}
+
+fn with_agents(issuer: &Issuer, store: Store) -> Config {
+    Config {
+        trust: Trust::Only {
+            keys: HashSet::new(),
+            issuers: vec![issuer.public_key()],
+        },
+        store: Some(store),
+        accounts: "https://id.example".into(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn agents_need_a_token_and_the_latest_protocol() {
+    let issuer = Issuer::from_seed([5; 32]);
+    let url = start(with_agents(&issuer, Store::memory().unwrap())).await;
+    let agent = Agent::new(&issuer, &url, 1, "Ann", "scout", 60);
+    let host = &agent.host;
+
+    let place = "/.well-known/oauth-protected-resource/mcp";
+    let (status, _, metadata) = agent.fetch(&format!("GET {place}"), &[], "").await;
+    assert_eq!(status, 200);
+    assert_eq!(metadata["resource"], format!("http://{host}/mcp"));
+    assert_eq!(
+        metadata["authorization_servers"],
+        json!(["https://id.example"])
+    );
+    let (status, head, _) = agent.fetch("POST /mcp", &[], "{}").await;
+    assert_eq!(status, 401);
+    assert!(
+        head.contains(&format!("resource_metadata=\"http://{host}{place}\"")),
+        "{head}"
+    );
+    let elsewhere = Agent::new(&issuer, "ws://other:1", 1, "Ann", "scout", 60);
+    let forged = Agent::new(&Issuer::from_seed([6; 32]), &url, 1, "Ann", "scout", 60);
+    let old = Agent::new(&issuer, &url, 1, "Ann", "scout", 0);
+    for wrong in [elsewhere, forged, old] {
+        let bearer = format!("Bearer {}", wrong.token);
+        let (status, head, _) = agent
+            .fetch("POST /mcp", &[("Authorization", &bearer)], "{}")
+            .await;
+        assert_eq!(status, 401);
+        assert!(head.contains("invalid_token"), "{head}");
+    }
+
+    let bearer = format!("Bearer {}", agent.token);
+    let list = Agent::request("tools/list", json!({}));
+    let legacy = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {} },
+    });
+    let legacy = legacy.to_string();
+    let read = Agent::request("resources/read", json!({ "uri": "beamspeak://me" }));
+    for (version, method, name, origin, body, status, code) in [
+        (MCP, "tools/list", "", "", &*list, 200, 0),
+        ("", "tools/list", "", "", &list, 400, -32020),
+        (MCP, "tools/call", "", "", &list, 400, -32020),
+        ("2025-11-25", "tools/list", "", "", &list, 400, -32020),
+        ("", "", "", "", &legacy, 400, -32022),
+        (MCP, "resources/read", "beamspeak://me", "", &read, 200, 0),
+        (
+            MCP,
+            "resources/read",
+            "=?base64?YmVhbXNwZWFrOi8vbWU=?=",
+            "",
+            &read,
+            200,
+            0,
+        ),
+        (
+            MCP,
+            "resources/read",
+            "beamspeak://people",
+            "",
+            &read,
+            400,
+            -32020,
+        ),
+        (MCP, "tools/list", "", "https://evil.example", &list, 403, 0),
+        (MCP, "tools/list", "", "", "[]", 400, -32600),
+        (MCP, "tools/list", "", "", "{", 400, -32700),
+        (
+            MCP,
+            "x",
+            "",
+            "",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"x\"}",
+            202,
+            0,
+        ),
+    ] {
+        let headers = [
+            ("Authorization", &*bearer),
+            ("MCP-Protocol-Version", version),
+            ("Mcp-Method", method),
+            ("Mcp-Name", name),
+            ("Origin", origin),
+        ];
+        let (found, _, answer) = agent.fetch("POST /mcp", &headers, body).await;
+        let error = answer["error"]["code"].as_i64().unwrap_or_default();
+        assert_eq!(
+            (found, error),
+            (status, code),
+            "{version} {method} {name}: {answer}"
+        );
+        if code == -32022 {
+            assert_eq!(answer["error"]["data"]["supported"], json!([MCP]));
+        }
+    }
+    let (status, ..) = agent
+        .fetch("GET /mcp", &[("Authorization", &bearer)], "")
+        .await;
+    assert_eq!(status, 405);
+    assert_eq!(agent.ask("ping", json!({})).await, Err(-32601));
+    let known = agent.ask("server/discover", json!({})).await.unwrap();
+    assert_eq!(known["supportedVersions"], json!([MCP]));
+    assert!(
+        known["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("@Ann/scout")
+    );
+
+    // Nobody vouches for agents where anyone may join.
+    let url = start(Config::default()).await;
+    let agent = Agent::new(&issuer, &url, 1, "Ann", "scout", 60);
+    assert_eq!(agent.fetch("POST /mcp", &[], "{}").await.0, 404);
+}
+
+#[tokio::test]
+async fn agents_read_write_and_listen() {
+    let issuer = Issuer::from_seed([5; 32]);
+    let url = start(with_agents(&issuer, Store::memory().unwrap())).await;
+    let identity = Identity::generate().unwrap();
+    let expires = SystemTime::now() + Duration::from_secs(60);
+    let pass = issuer.issue(
+        identity.public_key(),
+        Some(([1; 32], "Ann")),
+        &[&url],
+        expires,
+    );
+    let mut ann = Client::connect(&url).await;
+    let hello = ann.hello(&identity).await;
+    ann.send(proof_with_pass(&url, &identity, &hello, &pass))
+        .await;
+    ann.request(subscribe("lobby")).await.unwrap();
+
+    let scout = Agent::new(&issuer, &url, 1, "Ann", "scout", 60);
+    let helper = Agent::new(&issuer, &url, 2, "Bob", "helper", 60);
+    let me = scout.read("beamspeak://me").await;
+    assert_eq!(me, json!({ "handle": "@Ann/scout", "person": "@Ann" }));
+
+    // It can speak without being there.
+    let lobby = "beamspeak://channels/lobby";
+    let sent = scout.call(
+        "send_message",
+        json!({ "channel": "#lobby", "text": "hi @Ann" }),
+    );
+    assert_eq!(sent.await.unwrap(), lobby);
+    let heard = ann.text().await;
+    assert_eq!((&*heard.handle, &*heard.text), ("Ann/scout", "hi @Ann"));
+    assert_eq!(heard.user, vec![1; 32]);
+
+    // While it listens, it is there, and hears what nobody keeps.
+    let hidden = format!("beamspeak://directs/{}", "ab".repeat(32));
+    let mentions = "beamspeak://mentions";
+    let wanted = [
+        lobby,
+        mentions,
+        "beamspeak://directs",
+        &hidden,
+        "beamspeak://me",
+    ];
+    let mut events = scout.listen(&wanted).await;
+    let first = events.next().await;
+    assert_eq!(first["method"], "notifications/subscriptions/acknowledged");
+    let honored = &first["params"]["notifications"];
+    assert_eq!(honored["resourcesListChanged"], true);
+    assert_eq!(
+        honored["resourceSubscriptions"],
+        json!([lobby, mentions, "beamspeak://directs"])
+    );
+    let arrival = ann.presence().await;
+    assert_eq!((&*arrival.handle, arrival.present), ("Ann/scout", true));
+    ann.send(text("lobby", "hello @Ann/scout")).await;
+    let mut updates = [events.update().await, events.update().await];
+    updates.sort_by(|a, b| a.0.cmp(&b.0));
+    let [(place, message), (inbox, mention)] = updates;
+    assert_eq!((&*place, &*inbox), (lobby, mentions));
+    assert_eq!(
+        (&message["from"], &message["text"]),
+        (&json!("@Ann"), &json!("hello @Ann/scout"))
+    );
+    assert_eq!(mention["in"], lobby);
+    let content = scout.read(lobby).await;
+    assert_eq!(content["present"], json!(["@Ann", "@Ann/scout"]));
+    assert_eq!(content["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        scout.read(mentions).await["messages"][0]["text"],
+        "hello @Ann/scout"
+    );
+
+    // Agents of different people write to each other.
+    let written = json!({ "to": ["@Ann/scout", "Ann"], "text": "psst" });
+    let talk = helper.call("send_direct", written).await.unwrap();
+    let list = events.next().await;
+    assert_eq!(list["method"], "notifications/resources/list_changed");
+    assert_eq!(events.update().await.0, "beamspeak://directs");
+    let (_, message) = events.update().await;
+    assert_eq!(
+        (&message["from"], &message["text"]),
+        (&json!("@Bob/helper"), &json!("psst"))
+    );
+    let content = scout.read(&talk).await;
+    assert_eq!(content["with"], json!(["@Ann", "@Bob/helper"]));
+    assert_eq!(
+        (&content["kept"], &content["messages"][0]["text"]),
+        (&json!("30 days"), &json!("psst"))
+    );
+    let listed = scout.ask("resources/list", json!({})).await.unwrap();
+    let listed = listed["resources"].as_array().unwrap();
+    assert!(listed.iter().any(|it| it["uri"] == talk));
+    let stranger = Agent::new(&issuer, &url, 1, "Ann", "other", 60);
+    let denied = stranger.ask("resources/read", json!({ "uri": talk })).await;
+    assert_eq!(denied, Err(-32602));
+    let keeping = json!({ "uri": talk, "days": 0 });
+    assert!(stranger.call("set_keeping", keeping.clone()).await.is_err());
+    scout.call("set_keeping", keeping).await.unwrap();
+    assert_eq!(scout.read(&talk).await["messages"], json!([]));
+    let channel = json!({ "uri": lobby, "days": 1 });
+    assert!(scout.call("set_keeping", channel).await.is_err());
+    let nobody = json!({ "to": ["@Zoe"], "text": "hi" });
+    assert_eq!(
+        scout.call("send_direct", nobody).await.unwrap_err(),
+        "nobody here goes by @Zoe"
+    );
+    let sneaky = json!({ "channel": "direct/ab", "text": "hi" });
+    assert!(scout.call("send_message", sneaky).await.is_err());
+
+    // A stream ends well when its token does.
+    let brief = Agent::new(&issuer, &url, 1, "Ann", "brief", 1);
+    let mut events = brief.listen(&[]).await;
+    events.next().await;
+    let end = events.next().await;
+    assert_eq!(
+        (&end["id"], &end["result"]["resultType"]),
+        (&json!("a"), &json!("complete"))
+    );
 }

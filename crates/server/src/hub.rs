@@ -10,7 +10,6 @@ use beamspeak_relay::{Place, PlayerId};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, mpsc};
 use tokio_tungstenite::tungstenite::Message as Frame;
-use uuid::Uuid;
 
 use crate::connection::{Refusal, refuse};
 use crate::people::Principal;
@@ -91,6 +90,8 @@ pub struct Member {
     pub user: [u8; 32],
     /// What others can mention them by. Empty for none.
     pub handle: String,
+    /// If this is an agent of the user, its name in lower case.
+    pub agent: Option<String>,
     /// The relay's number for them.
     pub voice_id: PlayerId,
     /// What others should call them. May be empty.
@@ -108,11 +109,19 @@ impl Member {
             outbox,
             user,
             handle: String::new(),
+            agent: None,
             voice_id,
             alias: String::new(),
             stream_id: None,
             volume: None,
             pose: None,
+        }
+    }
+
+    pub fn principal(&self) -> Principal {
+        Principal {
+            user: self.user,
+            agent: self.agent.clone(),
         }
     }
 
@@ -176,8 +185,8 @@ pub struct Hub {
 
 struct Client {
     user: [u8; 32],
-    /// Whether others can write to them.
-    has_handle: bool,
+    /// Whether others can write to them, and as whom.
+    principal: Option<Principal>,
     outbox: Outbox,
 }
 
@@ -205,7 +214,7 @@ impl Hub {
         }
         let client = Client {
             user: member.user,
-            has_handle: !member.handle.is_empty(),
+            principal: (!member.handle.is_empty()).then(|| member.principal()),
             outbox: member.outbox.clone(),
         };
         self.clients.insert(member.id.clone(), client);
@@ -215,13 +224,26 @@ impl Hub {
         self.clients.remove(id);
     }
 
-    /// Everyone in any scope, with their alias.
+    /// Everyone in any scope, with their alias, other than agents.
     pub fn users(&self) -> HashMap<[u8; 32], String> {
         let members = self
             .scopes
             .values()
             .flat_map(|scope| scope.members.values());
+        let members = members.filter(|it| it.agent.is_none());
         members.map(|it| (it.user, it.alias.clone())).collect()
+    }
+
+    /// The handles of everyone in a scope who has one.
+    pub fn handles(&self, scope: &str) -> Vec<String> {
+        let members = self.scopes.get(scope).into_iter();
+        let members = members.flat_map(|scope| scope.members.values());
+        let handles = members.map(|it| it.handle.clone());
+        handles.filter(|it| !it.is_empty()).collect()
+    }
+
+    pub fn object(&self, scope: &str, name: &str) -> Option<&[u8]> {
+        Some(&self.objects.get(scope)?.get(name)?.value)
     }
 
     pub fn rename(&mut self, scope_name: &str, id: &str, alias: &str) {
@@ -359,26 +381,6 @@ impl Hub {
         }
     }
 
-    /// What to send out if `id` may say this.
-    pub fn message(
-        &mut self,
-        name: &str,
-        id: &str,
-        text: String,
-        now_ms: i64,
-    ) -> Result<pb::TextEvent, Refusal> {
-        let handle = self.member(name, id)?.handle.clone();
-        Ok(pb::TextEvent {
-            handle,
-            scope: name.into(),
-            event_id: Uuid::new_v4().to_string(),
-            participant_id: id.into(),
-            timestamp_ms: now_ms,
-            text,
-            ..Default::default()
-        })
-    }
-
     pub fn say(&self, event: pb::TextEvent) {
         if let Some(scope) = self.scopes.get(&event.scope) {
             scope.tell_all(Body::TextEvent(event));
@@ -388,18 +390,19 @@ impl Hub {
     /// Tells these people, in whichever scopes they are.
     pub fn tell_people(&self, people: &[Principal], body: Body) {
         let frame = encode(0, body);
-        for client in self.clients.values().filter(|it| it.has_handle) {
-            if people.contains(&Principal::person(client.user)) {
+        for client in self.clients.values() {
+            let principal = client.principal.as_ref();
+            if principal.is_some_and(|it| people.contains(it)) {
                 client.outbox.push(frame.clone());
             }
         }
     }
 
     /// Tells everyone in a scope what it keeps.
-    pub fn tell_keep(&self, event: &pb::KeepEvent, is_owner: impl Fn(&[u8; 32]) -> bool) {
+    pub fn tell_keep(&self, event: &pb::KeepEvent, is_owner: impl Fn(&Member) -> bool) {
         let members = self.scopes.get(&event.scope).into_iter();
         for member in members.flat_map(|scope| scope.members.values()) {
-            let writable = is_owner(&member.user);
+            let writable = is_owner(member);
             let event = pb::KeepEvent {
                 writable,
                 ..event.clone()

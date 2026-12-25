@@ -3,6 +3,7 @@
 // through scripts/test-browser.sh.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -320,6 +321,121 @@ try {
   await until("arrival", async () => (await logged()).includes("joined #"));
   assert.doesNotMatch(await logged(), /kept 1/);
   step("an owner deletes what a channel has kept");
+
+  // Before Bob comes, as Firefox would ask whose passkey to use.
+  // As a program would that knows only the address of the server.
+  const mcp = `${web(PRIVATE)}mcp`;
+  const json = async (response) => ({ status: response.status, body: await response.json().catch(() => null) });
+  const refused = await fetch(mcp, { method: "POST", body: "{}" });
+  assert.equal(refused.status, 401);
+  const described = refused.headers.get("www-authenticate").match(/resource_metadata="([^"]+)"/)[1];
+  const { body: resource } = await json(await fetch(described));
+  assert.equal(resource.resource, mcp);
+  const [issuerUrl] = resource.authorization_servers;
+  const { body: oauth } = await json(await fetch(`${issuerUrl}/.well-known/oauth-authorization-server`));
+  assert.equal(oauth.issuer, issuerUrl);
+  assert.equal(oauth.client_id_metadata_document_supported, true);
+  const callback = "http://127.0.0.1:18839/callback";
+  const { status: registered, body: app } = await json(await fetch(oauth.registration_endpoint, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ client_name: "Test Agent (x)", redirect_uris: ["http://127.0.0.1/callback"] }),
+  }));
+  assert.equal(registered, 201);
+  const verifier = "v".repeat(50);
+  const authorize = (changes = {}) => `${oauth.authorization_endpoint}?${new URLSearchParams({
+    response_type: "code", client_id: app.client_id, redirect_uri: callback, resource: mcp, state: "s 1",
+    code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256", ...changes,
+  })}`;
+  for (const changes of [
+    { redirect_uri: "https://evil.example/" }, { resource: "https://evil.example/mcp" },
+    { code_challenge_method: "plain" }, { client_id: "made-up" },
+  ]) {
+    assert.equal((await fetch(authorize(changes), { redirect: "manual" })).status, 400);
+  }
+  const token = async (fields) => json(await fetch(oauth.token_endpoint, { method: "POST", body: new URLSearchParams(fields) }));
+  const back = async () => {
+    await until("the way back", async () => (await browser.eval("location.href").catch(() => "")).startsWith(callback)
+      || (await browser.eval("document.documentURI").catch(() => "")).includes("18839"));
+    const uri = await browser.eval("document.documentURI");
+    const nested = new URL(uri).searchParams.get("u");
+    return new URL(uri.startsWith("about:") ? nested : uri).searchParams;
+  };
+  await browser.activate();
+  await browser.navigate("about:blank");
+  await browser.navigate(authorize());
+  await shows(browser, "start");
+  await press(browser, "login");
+  await shows(browser, "consent");
+  assert.match(await browser.text("consent"), /Test Agent \(x\) wants to use 127\.0\.0\.1/);
+  assert.equal(await browser.text("owner"), "@Ann/");
+  assert.equal(await browser.eval(`document.getElementById("agent").value`), "test-agent");
+  await browser.eval(`void (document.getElementById("agent").value = "Scout")`);
+  await browser.eval(`document.getElementById("allow").requestSubmit()`);
+  const answer = await back();
+  assert.equal(answer.get("state"), "s 1");
+  assert.equal(answer.get("iss"), issuerUrl);
+  const exchange = {
+    grant_type: "authorization_code", code: answer.get("code"), redirect_uri: callback,
+    client_id: app.client_id, code_verifier: verifier, resource: mcp,
+  };
+  const { status: granted, body: tokens } = await token(exchange);
+  assert.equal(granted, 200, JSON.stringify(tokens));
+  assert.equal((await token(exchange)).body.error, "invalid_grant", "a code works once");
+  const ask = (bearer, method, params = {}) => {
+    const name = params.name ?? params.uri;
+    return fetch(mcp, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${bearer}`, "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        "mcp-protocol-version": "2026-07-28", "mcp-method": method, ...(name ? { "mcp-name": name } : {}),
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 1, method,
+        params: {
+          ...params,
+          _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} },
+        },
+      }),
+    }).then(json);
+  };
+  const me = await ask(tokens.access_token, "resources/read", { uri: "beamspeak://me" });
+  assert.equal(JSON.parse(me.body.result.contents[0].text).handle, "@Ann/scout");
+  const said = await ask(tokens.access_token, "tools/call", {
+    name: "send_message", arguments: { channel: "lobby", text: "I am an agent" },
+  });
+  assert.equal(said.body.result.isError, false);
+  await page.activate();
+  await trouble(page, "I am an agent");
+  step("an agent signs in on the web with a passkey, and speaks");
+
+  const refresh = (refresh_token) => token({ grant_type: "refresh_token", refresh_token, client_id: app.client_id });
+  const renewed = await refresh(tokens.refresh_token);
+  assert.equal(renewed.status, 200, JSON.stringify(renewed.body));
+  assert.notEqual(renewed.body.refresh_token, tokens.refresh_token);
+  assert.equal((await ask(renewed.body.access_token, "tools/list")).body.result.tools.length, 3);
+  await browser.activate();
+  await browser.navigate("about:blank");
+  await browser.navigate(accounts);
+  await shows(browser, "start");
+  await press(browser, "login");
+  await shows(browser, "account");
+  assert.equal(await browser.count("#agents li"), 1);
+  await browser.eval(`void (window.confirm = () => true)`);
+  await browser.eval(`void document.querySelector("#agents li button").click()`);
+  await until("no agents", async () => (await browser.count("#agents li")) === 0);
+  assert.equal((await refresh(renewed.body.refresh_token)).body.error, "invalid_grant");
+  step("an agent renews its access until its person removes it");
+
+  await browser.navigate("about:blank");
+  await browser.navigate(authorize());
+  await shows(browser, "start");
+  await press(browser, "login");
+  await shows(browser, "consent");
+  await press(browser, "deny");
+  assert.equal((await back()).get("error"), "access_denied");
+  step("a person can say no");
 
   // The port sets apart what the two pages store.
   const guest = await firefox.page(web(PUBLIC_WEB));

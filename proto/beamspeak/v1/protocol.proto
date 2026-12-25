@@ -112,6 +112,20 @@ message Pass {
   string name = 5;
 }
 
+// What lets an agent act for someone on one server.
+message AgentToken {
+  // 32 bytes, as in Pass.
+  bytes account = 1;
+  // As in Pass, never empty.
+  string name = 2;
+  // What the person calls the agent, in lower case.
+  string agent = 3;
+  // The only URL that it is for, such as "https://voice.example.com/mcp".
+  string resource = 4;
+  // Unix time in milliseconds.
+  uint64 expires_ms = 5;
+}
+
 message SignedPass {
   // An encoded Pass.
   bytes pass = 1;
@@ -150,7 +164,7 @@ message SessionReady {
 message Person {
   // As in PresenceEvent.
   bytes user = 1;
-  // The name of their account, or AGENT@NAME for an agent of theirs. The server
+  // The name of their account, or NAME/AGENT for an agent of theirs. The server
   // vouches for it.
   string handle = 2;
 }

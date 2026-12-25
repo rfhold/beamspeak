@@ -2,10 +2,11 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
-use beamspeak_accounts::{Account, Config, Store, app, hex, load_issuer};
+use beamspeak_accounts::{Account, Config, Store, app, fetch, hex, load_issuer};
 use beamspeak_store::Turn;
 use clap::{Args, Parser, Subcommand};
 
@@ -105,6 +106,7 @@ async fn main() -> Result<()> {
                 domain: args.domain,
                 servers: args.servers,
                 issuer: issuer()?,
+                fetch: Arc::new(fetch),
             };
             let store = store().await?;
             // Sign-ins that are under way are only in memory.

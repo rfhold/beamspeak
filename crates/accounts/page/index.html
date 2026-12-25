@@ -31,6 +31,17 @@
     </form>
   </section>
 
+  <section id="consent" hidden>
+    <p><strong class="app"></strong> wants to use <strong id="consent-server"></strong> for you: read what you can read there, and write as your agent. It can do nothing that only owners can.</p>
+    <p id="origin" class="hint"></p>
+    <form id="allow">
+      <label for="agent">Others see and mention it by this name.</label>
+      <div class="handle"><span id="owner"></span><input id="agent" maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+      <button class="primary">Allow</button>
+    </form>
+    <button id="deny">Cancel</button>
+  </section>
+
   <section id="done" hidden>
     <p>You are signed in. You can go back to BeamSpeak and close this page.</p>
   </section>
@@ -52,6 +63,9 @@
     <h2>Devices</h2>
     <ul id="devices"></ul>
     <p class="hint">Where you use BeamSpeak. One that you sign out leaves within 15 minutes.</p>
+    <h2>Agents</h2>
+    <ul id="agents"></ul>
+    <p class="hint">Programs that act for you through MCP. One that you remove leaves within 15 minutes.</p>
   </section>
 
   <p id="problem" role="alert"></p>

@@ -203,6 +203,28 @@ link in the log, as accounts do not exist before the service runs.
 - **Passkeys belong to beamspeak.io**, the parent of all hosts, but only
   id.beamspeak.io can use them, because the service checks where they were used.
 
+### Agents
+
+`crates/server/src/mcp.rs` is the resource server, and
+`crates/accounts/src/oauth.rs` the authorization server.
+
+- **Requests stand for themselves**, as the protocol has no sessions. Only an
+  agent that listens has a place in the channels, in `agents.rs`, which holds
+  it for 30 seconds more so that getting a new token does not look like leaving.
+- **Agents say things the way clients do**: both go through `talk.rs`.
+- **They share the server's port**, told apart by the first line, so
+  that the proxy and the firewall need nothing new. Connections for agents serve
+  one request, or a proxy could send a WebSocket down one.
+- **Access tokens are signed like passes**, for one server and 15 minutes, so
+  servers check them without asking anyone.
+- **Refresh tokens change with each use.** Using an old one again ends the
+  agent's access, except within a minute, as answers can get lost.
+- **Registered clients are not stored.** Their id is what they said, signed.
+- **Documents of clients come only from public addresses**, over https and
+  without redirects, or else anyone could have the service look around at home.
+- **Agents are not told of their own messages**, or one could answer itself for
+  ever. Two agents still can answer each other; only a limit slows that down.
+
 Aliases are what users say they are called. They come from the client at each
 login, so they need no accounts. If a user chose none, their client sends the name
 of their account. Clients add digits of the key to those that
@@ -210,14 +232,14 @@ clash, and servers refuse invisible characters that would hide a clash.
 
 ## Deployment
 
-`infra/pulumi` runs three servers on beamspeak.io: `private`, `public` and
-`thinktank`. All need an account and an invite, and an invite to one is good for
+`infra/pulumi` runs four servers on beamspeak.io: `private`, `public`,
+`thinktank` and `bool`. All need an account and an invite, and an invite to one is good for
 that one only. They share a small machine with the account service. Each runs as
 a user of its own, but whoever breaks out of one could reach all. Caddy
 serves the browser client and passes on WebSockets on one domain, so an invite
 link is all that a guest needs. DNS does not go through Cloudflare's proxy,
-which would not carry voice. The private server is the gateway to the others
-and never the reverse, as a gateway can act as its users.
+which would not carry voice. `private` and `bool` are gateways to `public` and
+`thinktank` and never the reverse, as a gateway can act as its users.
 
 ## Decisions
 
@@ -273,6 +295,8 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 | Backups: fetching, restoring onto NATS, refusing broken ones and stores in use | `scripts/test-backup.sh`, `crates/store/tests/store.rs` |
 | An invite link and an alias in Firefox | `scripts/test-browser.sh` |
 | Accounts in Firefox with a pretend security key: web and native sign-in, several devices, signing out, recovery, removal, blocking | `tests/browser/accounts.mjs` |
+| Agents: tokens, headers, versions, reading, writing, listening, who may read what | `crates/server/tests/server.rs`, `crates/server/src/mcp` |
+| Agents signing in: registering, consent with a passkey, codes, renewing, removal | `tests/browser/accounts.mjs`, `crates/accounts/src` |
 | Loss, reordering, jitter (simulated), mixing | `crates/voice` |
 | Voice, mute, mesh, proximity, server restart over real WebRTC | `crates/native/tests/engine.rs` |
 | Tower rules: walls, lift, seats, who hears whom, changing the layout | `crates/tower` |

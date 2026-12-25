@@ -7,12 +7,15 @@
 //! Connections are plain `ws://`. Put a TLS proxy in front for anything
 //! beyond localhost or a trusted network.
 
+mod agents;
 mod connection;
 pub mod gateway;
 mod history;
 mod hub;
+mod mcp;
 mod members;
 mod people;
+mod talk;
 mod trust;
 
 use std::collections::HashSet;
@@ -25,9 +28,10 @@ use anyhow::{Context, Result};
 use beamspeak_protocol::{IceServer, ObjectPublish};
 use beamspeak_relay::{Entrance, Relay};
 use beamspeak_store::{ABSENT, Store};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
+use agents::Agents;
 use connection::{Refusal, refuse};
 use gateway::Gateway;
 use history::Histories;
@@ -176,6 +180,7 @@ struct Shared {
     histories: Option<Histories>,
     /// Only with a store, as people are written to while they are away.
     directory: Option<Directory>,
+    agents: Agents,
 }
 
 impl Shared {
@@ -245,6 +250,7 @@ impl Server {
             last_voice_id: AtomicU32::new(0),
             saving: Default::default(),
             histories: config.store.clone().map(Histories::new),
+            agents: Agents::default(),
             directory: config.store.clone().map(Directory::new),
             config,
             hub: Mutex::new(hub),
@@ -278,7 +284,7 @@ impl Server {
                     // They try again later.
                     Ok(_) if self.shared.config.max_clients.is_some_and(|max| connections.len() >= max) => {}
                     Ok((tcp, _)) => {
-                        connections.spawn(connection::serve(tcp, Arc::clone(&self.shared)));
+                        connections.spawn(welcome(tcp, Arc::clone(&self.shared)));
                     }
                     Err(err) => {
                         // Usually too many open files, which passes.
@@ -289,6 +295,15 @@ impl Server {
                 Some(_) = connections.join_next() => {}
             }
         }
+    }
+}
+
+/// Serves a client or an agent, both of which come to the same port.
+async fn welcome(tcp: TcpStream, shared: Arc<Shared>) {
+    match tokio::time::timeout(connection::LOGIN_TIMEOUT, mcp::is_meant(&tcp)).await {
+        Ok(true) => mcp::serve(tcp, shared).await,
+        Ok(false) => connection::serve(tcp, shared).await,
+        Err(_) => {}
     }
 }
 

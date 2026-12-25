@@ -875,7 +875,8 @@ impl Session {
             self.state.remark = remark;
         } else if let Some(member) = self.state.members.get_mut(&event.participant_id) {
             member.remark = remark;
-        } else if event.number == 0 {
+        } else if event.number == 0 && event.user.is_empty() {
+            // Nobody could tell who that was.
             return;
         }
         if event.number > 0 {

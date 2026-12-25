@@ -1,0 +1,214 @@
+//! Agents that listen. Their requests come one by one, so the server keeps
+//! their place in the channels for them.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use beamspeak_protocol as pb;
+use beamspeak_protocol::{Body, Envelope, Message};
+use beamspeak_tower::{CHANNEL, LAYOUT};
+use tokio::sync::broadcast;
+use tokio_tungstenite::tungstenite::Message as Frame;
+
+use crate::Shared;
+use crate::connection::RateLimiter;
+use crate::hub::{Member, Outbox, Queues};
+use crate::people::Principal;
+
+/// How long an agent stays after it stops listening, as it may only be getting
+/// a new token.
+const LINGER: Duration = Duration::from_secs(30);
+/// How many messages to remember of a scope that does not keep them.
+const MAX_HEARD: usize = 100;
+const MAX_STREAMS: usize = 16;
+const NEWS_CAPACITY: usize = 256;
+const REQUESTS_PER_SECOND: f64 = 5.0;
+const REQUEST_BURST: f64 = 60.0;
+const MAX_IDLE: usize = 1000;
+
+#[derive(Default)]
+pub struct Agents {
+    present: Mutex<HashMap<Principal, Agent>>,
+    limits: Mutex<HashMap<Principal, RateLimiter>>,
+}
+
+struct Agent {
+    member: Member,
+    /// How many streams listen to each scope.
+    scopes: HashMap<String, usize>,
+    streams: usize,
+    heard: HashMap<String, VecDeque<pb::TextEvent>>,
+    news: broadcast::Sender<News>,
+}
+
+/// What an agent may want to know at once.
+#[derive(Debug, Clone)]
+pub enum News {
+    Said(Arc<pb::TextEvent>),
+    /// How long a scope keeps messages has changed.
+    Kept(String),
+    /// There is a new conversation, or a new channel.
+    Listed,
+}
+
+/// Has an agent be in these scopes until dropped, and a bit longer.
+pub struct Listening {
+    shared: Arc<Shared>,
+    principal: Principal,
+    scopes: Vec<String>,
+    pub news: broadcast::Receiver<News>,
+    /// Whether it may stay for that bit.
+    pub lingers: bool,
+}
+
+impl Agents {
+    /// Whether an agent may make another request now.
+    pub fn allow(&self, principal: &Principal) -> bool {
+        let mut limits = self.limits.lock().unwrap();
+        if limits.len() >= MAX_IDLE {
+            limits.retain(|_, limit| !limit.is_idle());
+        }
+        let limit = limits.entry(principal.clone());
+        let new = || RateLimiter::new(REQUESTS_PER_SECOND, REQUEST_BURST);
+        limit.or_insert_with(new).allow()
+    }
+
+    /// The participant that the agent is now, if it listens.
+    pub fn id(&self, principal: &Principal) -> Option<String> {
+        let present = self.present.lock().unwrap();
+        Some(present.get(principal)?.member.id.clone())
+    }
+
+    /// What the agent heard in a scope since it began to listen.
+    pub fn heard(&self, principal: &Principal, scope: &str) -> Vec<pb::TextEvent> {
+        let present = self.present.lock().unwrap();
+        let heard = present.get(principal).and_then(|it| it.heard.get(scope));
+        heard.into_iter().flatten().cloned().collect()
+    }
+}
+
+/// `None` if the agent has too many streams already. `member` is who it becomes
+/// unless it is there.
+pub fn listen(shared: &Arc<Shared>, member: &Member, scopes: Vec<String>) -> Option<Listening> {
+    let principal = member.principal();
+    let mut present = shared.agents.present.lock().unwrap();
+    let agent = present.entry(principal.clone()).or_insert_with(|| {
+        let (outbox, mut queues) = Outbox::new();
+        let mut member = member.clone();
+        member.outbox = outbox;
+        shared.hub.lock().unwrap().connect(&member, false);
+        // It has not asked for how things are, only for what changes.
+        while queues.main.try_recv().is_ok() {}
+        let id = member.id.clone();
+        tokio::spawn(hear(Arc::clone(shared), principal.clone(), id, queues));
+        Agent {
+            member,
+            scopes: HashMap::new(),
+            streams: 0,
+            heard: HashMap::new(),
+            news: broadcast::Sender::new(NEWS_CAPACITY),
+        }
+    });
+    if agent.streams == MAX_STREAMS {
+        return None;
+    }
+    agent.streams += 1;
+    for scope in &scopes {
+        let count = agent.scopes.entry(scope.clone()).or_default();
+        if *count == 0 {
+            let member = agent.member.clone();
+            shared.hub.lock().unwrap().join(scope, member, false);
+        }
+        *count += 1;
+    }
+    Some(Listening {
+        shared: Arc::clone(shared),
+        principal,
+        scopes,
+        news: agent.news.subscribe(),
+        lingers: true,
+    })
+}
+
+/// Takes in what reaches an agent until it is gone.
+async fn hear(shared: Arc<Shared>, principal: Principal, id: String, mut queues: Queues) {
+    while let Some(batch) = queues.main.recv().await {
+        for frame in batch {
+            let Frame::Binary(bytes) = frame else {
+                continue;
+            };
+            let body = Envelope::decode(bytes).ok().and_then(|it| it.body);
+            let mut present = shared.agents.present.lock().unwrap();
+            let Some(agent) = present.get_mut(&principal).filter(|it| it.member.id == id) else {
+                return;
+            };
+            let news = match body {
+                Some(Body::TextEvent(event)) => {
+                    if event.number == 0 {
+                        let heard = agent.heard.entry(event.scope.clone()).or_default();
+                        if heard.len() == MAX_HEARD {
+                            heard.pop_front();
+                        }
+                        heard.push_back(event.clone());
+                    }
+                    // Or it might answer itself for ever.
+                    if event.handle == agent.member.handle {
+                        continue;
+                    }
+                    News::Said(Arc::new(event))
+                }
+                Some(Body::KeepEvent(event)) => News::Kept(event.scope),
+                Some(Body::Direct(_)) => News::Listed,
+                Some(Body::ObjectEvent(it)) if (&*it.scope, &*it.name) == (CHANNEL, LAYOUT) => {
+                    News::Listed
+                }
+                _ => continue,
+            };
+            // Fails only if nobody listens right now.
+            let _ = agent.news.send(news);
+        }
+    }
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        let shared = Arc::clone(&self.shared);
+        let principal = self.principal.clone();
+        let scopes = std::mem::take(&mut self.scopes);
+        if self.lingers
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                tokio::time::sleep(LINGER).await;
+                leave(&shared, &principal, &scopes);
+            });
+        } else {
+            leave(&shared, &principal, &scopes);
+        }
+    }
+}
+
+fn leave(shared: &Shared, principal: &Principal, scopes: &[String]) {
+    let mut present = shared.agents.present.lock().unwrap();
+    let Some(agent) = present.get_mut(principal) else {
+        return;
+    };
+    let mut hub = shared.hub.lock().unwrap();
+    for scope in scopes {
+        let Some(count) = agent.scopes.get_mut(scope) else {
+            continue;
+        };
+        *count -= 1;
+        if *count == 0 {
+            agent.scopes.remove(scope);
+            agent.heard.remove(scope);
+            hub.leave(scope, &agent.member.id);
+        }
+    }
+    agent.streams -= 1;
+    if agent.streams == 0 {
+        hub.disconnect(&agent.member.id);
+        present.remove(principal);
+    }
+}

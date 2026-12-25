@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 axum = "0.8"
+base64 = "0.22"
 beamspeak-pass.workspace = true
 beamspeak-protocol.workspace = true
 beamspeak-store.workspace = true
@@ -16,5 +17,7 @@ qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 tokio.workspace = true
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 webauthn-rs = { version = "0.6.3", features = ["conditional-ui"] }

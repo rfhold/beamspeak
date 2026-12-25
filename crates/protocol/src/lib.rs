@@ -87,7 +87,7 @@ pub fn is_name(text: &str) -> bool {
 }
 
 /// The handles that a text mentions, without the `@` in front: `NAME` for a
-/// person, `AGENT@NAME` for an agent of theirs.
+/// person, `NAME/AGENT` for an agent of theirs.
 pub fn mentions(text: &str) -> Vec<&str> {
     let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
     // Up to the end of the name that starts at `from`.
@@ -109,10 +109,10 @@ pub fn mentions(text: &str) -> Vec<&str> {
         let Some(mut end) = name(start) else {
             continue;
         };
-        if text[end..].starts_with('@')
-            && let Some(owner) = name(end + 1)
+        if text[end..].starts_with('/')
+            && let Some(agent) = name(end + 1)
         {
-            end = owner;
+            end = agent;
         }
         from = end;
         if !found.contains(&&text[start..end]) {
@@ -221,7 +221,8 @@ mod tests {
     fn mentions_are_found_in_text() {
         for (text, expected) in [
             ("@rfhold: look", vec!["rfhold"]),
-            ("ask @claude@rfhold, or @Ann.", vec!["claude@rfhold", "Ann"]),
+            ("ask @rfhold/claude, or @Ann.", vec!["rfhold/claude", "Ann"]),
+            ("@ann/ and @bob/c/d", vec!["ann", "bob"]),
             ("(@ann) @ann", vec!["ann"]),
             ("mail me@example.com", vec![]),
             ("@ @a @@ann é@ann", vec![]),

@@ -5,12 +5,19 @@ use anyhow::{Context, Result, bail, ensure};
 use beamspeak_protocol::is_name;
 use beamspeak_store::{ABSENT, ATTEMPTS, Store as Values};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use webauthn_rs::prelude::{Passkey, Uuid};
 
 use crate::import;
 
 /// The ones linked first make room for more.
 const MAX_DEVICES: usize = 50;
+const MAX_AGENTS: usize = 50;
+/// How long an agent can stay away, in seconds.
+const AGENT_LIFETIME: i64 = 90 * 24 * 60 * 60;
+/// How long the previous token of an agent still works, in seconds, because the
+/// answer with the new one may have been lost.
+const GRACE: i64 = 60;
 
 /// Everything about an account is one value, so that it changes all at once.
 /// Other values lead there from its name, passkeys, devices and recovery codes.
@@ -37,6 +44,29 @@ pub(crate) struct Record {
     pub passkeys: Vec<StoredPasskey>,
     pub devices: Vec<Device>,
     pub recovery: Option<Recovery>,
+    #[serde(default)]
+    pub agents: Vec<Agent>,
+}
+
+/// Something that may act for the account on one server. Several can have the
+/// same name, such as one program on two machines.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Agent {
+    /// Random, 64 hexadecimal digits.
+    pub id: String,
+    pub name: String,
+    /// The program, by its own account.
+    pub app: String,
+    pub client_id: String,
+    pub resource: String,
+    pub added: i64,
+    renewed: i64,
+    /// Digests of the token that gets the next one, and of the one before.
+    token: String,
+    previous: String,
+    /// Makes each token from the one before, so that asking twice at once gets
+    /// the same.
+    seed: String,
 }
 
 /// Times are Unix time in seconds.
@@ -124,6 +154,16 @@ impl Record {
         let devices = self.devices.iter().map(|it| device_key(&it.key));
         passkeys.chain(devices).collect()
     }
+}
+
+impl Agent {
+    fn lasts(&self, now: i64) -> bool {
+        now - self.renewed < AGENT_LIFETIME
+    }
+}
+
+fn digest(secret: &str) -> String {
+    hex(&Sha256::digest(secret))
 }
 
 impl StoredPasskey {
@@ -419,6 +459,103 @@ impl Store {
         self.unlead(&device_key(key), account).await
     }
 
+    pub async fn agents(&self, account: &[u8; 32]) -> Result<Vec<Agent>> {
+        let found = self.load(account).await?;
+        let now = seconds(SystemTime::now());
+        let mut agents = found.map(|(it, _)| it.agents).unwrap_or_default();
+        agents.retain(|it| it.lasts(now));
+        Ok(agents)
+    }
+
+    /// Returns the agent and the token that renews it.
+    pub async fn add_agent(
+        &self,
+        account: &[u8; 32],
+        name: &str,
+        app: &str,
+        client_id: &str,
+        resource: &str,
+    ) -> Result<(Agent, String)> {
+        let now = seconds(SystemTime::now());
+        let (id, secret) = (hex(&crate::random()?), hex(&crate::random()?));
+        let agent = Agent {
+            name: name.into(),
+            app: app.into(),
+            client_id: client_id.into(),
+            resource: resource.into(),
+            added: now,
+            renewed: now,
+            token: digest(&secret),
+            previous: String::new(),
+            seed: hex(&crate::random()?),
+            id,
+        };
+        let added = self.change(account, |record| {
+            record.agents.retain(|it| it.lasts(now));
+            record.agents.push(agent.clone());
+            let extra = record.agents.len().saturating_sub(MAX_AGENTS);
+            record.agents.drain(..extra);
+            Some(())
+        });
+        added.await?.context("there is no such account")?;
+        let token = format!("{}.{}.{secret}", hex(account), agent.id);
+        Ok((agent, token))
+    }
+
+    /// Trades an agent's token for a new one. Whoever comes with an old one
+    /// may have stolen it, or the other one was stolen, so that ends the agent.
+    pub async fn renew_agent(
+        &self,
+        token: &str,
+        client_id: &str,
+        now: SystemTime,
+    ) -> Result<Option<([u8; 32], Agent, String)>> {
+        let mut parts = token.split('.');
+        let (Some(account), Some(id), Some(secret), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Ok(None);
+        };
+        let Some(account) = parse_id(account) else {
+            return Ok(None);
+        };
+        let (now, used) = (seconds(now), digest(secret));
+        let renewed = self.change(&account, |record| {
+            let index = record.agents.iter().position(|it| it.id == id)?;
+            let agent = &mut record.agents[index];
+            if agent.client_id != client_id {
+                return None;
+            }
+            let is_current = agent.token == used;
+            let is_late = agent.previous == used && now - agent.renewed <= GRACE;
+            if !agent.lasts(now) || !is_current && !is_late {
+                record.agents.remove(index);
+                return Some(None);
+            }
+            let next = digest(&format!("{}.{secret}", agent.seed));
+            if is_current {
+                agent.renewed = now;
+                agent.previous = used.clone();
+                agent.token = digest(&next);
+            }
+            Some(Some((agent.clone(), next)))
+        });
+        let renewed = renewed.await?.flatten();
+        Ok(renewed.map(|(agent, next)| {
+            let token = format!("{}.{id}.{next}", hex(&account));
+            (account, agent, token)
+        }))
+    }
+
+    pub async fn remove_agent(&self, account: &[u8; 32], id: &str) -> Result<()> {
+        self.change(account, |record| {
+            record.agents.retain(|it| it.id != id);
+            Some(())
+        })
+        .await?;
+        Ok(())
+    }
+
     /// Makes a code that lets someone add a passkey to this account. Earlier
     /// ones stop working.
     pub async fn add_recovery(&self, account: &[u8; 32], expires: SystemTime) -> Result<String> {
@@ -555,6 +692,36 @@ mod tests {
         assert!(!store.account(&bob).await.unwrap().unwrap().named);
         assert!(store.rename(&bob, "Bob").await.unwrap());
         assert!(store.account(&bob).await.unwrap().unwrap().named);
+    }
+
+    #[tokio::test]
+    async fn a_stolen_token_ends_the_agent() {
+        let (store, ann, _) = store().await;
+        let now = SystemTime::now();
+        let later = now + Duration::from_secs(GRACE as u64 + 2);
+        let add = || store.add_agent(&ann, "claude", "Claude", "app", "https://a/mcp");
+        let renew = async |token: &str, now| {
+            let renewed = store.renew_agent(token, "app", now).await.unwrap();
+            renewed.map(|(_, _, token)| token)
+        };
+        let (_, first) = add().await.unwrap();
+        assert_eq!(store.renew_agent(&first, "other", now).await.unwrap(), None);
+        let second = renew(&first, now).await.unwrap();
+        // The answer was lost, so it asks once more.
+        assert_eq!(renew(&first, now).await.as_ref(), Some(&second));
+        let third = renew(&second, later).await.unwrap();
+        assert_eq!(renew(&first, later).await, None);
+        assert_eq!(renew(&third, later).await, None);
+        assert!(store.agents(&ann).await.unwrap().is_empty());
+
+        let (agent, token) = add().await.unwrap();
+        let next = renew(&token, later).await.unwrap();
+        store.remove_agent(&ann, &agent.id).await.unwrap();
+        assert_eq!(renew(&next, later).await, None);
+        let (_, token) = add().await.unwrap();
+        let too_late = now + Duration::from_secs(AGENT_LIFETIME as u64 + 1);
+        assert_eq!(renew(&token, too_late).await, None);
+        assert_eq!(renew("a.b.c", now).await, None);
     }
 
     #[tokio::test]

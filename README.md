@@ -115,6 +115,25 @@ Both are kept for 30 days unless those whom it concerns choose otherwise.
 
 Whoever runs the server can read what it keeps, private or not.
 
+## Agents
+
+A server with accounts and a store has an MCP endpoint at `/mcp`, for the
+version of 2026-07-28 and no other. Give an AI client its URL, such as
+`https://private.example.com/mcp`: it opens the browser, where you sign in with
+your passkey and choose what the agent is called. As `@YOU/NAME` it can then
+
+- read channels, its private conversations and what mentions it, as resources,
+- write to channels, people and other agents with tools,
+- hear of new messages with `subscriptions/listen`. While it listens to a
+  channel, it is shown there and hears what is said even if nothing is kept.
+
+It can go where you can on that one server, but never does what only owners can.
+Remove it on the account service's page, which takes effect within 15 minutes.
+
+The client must be allowed to come back to where it says, which it states either
+in a document at its `client_id` (CIMD) or by registering (DCR). A proxy in front
+of the server has to pass on `/mcp` and `/.well-known/oauth-protected-resource`.
+
 ## Several servers
 
 With `--tower`, a server offers others to everyone who connects to it. The
@@ -365,6 +384,8 @@ servers and Caddy, and the names lead to all three.
 - What people say they are called proves nothing, unlike the name of an account.
   Anyone can choose any alias, or make a key that starts with
   the same 8 digits as another.
+- An agent can read all that its person can in channels, and what it reads may
+  try to talk it into something. Its messages show that it is an agent.
 - Whoever gets hold of an unused invite link can use it, and whoever sees the
   server's log before you can become the owner.
 - Whoever has the account service's `issuer.key` can be anyone on its servers.

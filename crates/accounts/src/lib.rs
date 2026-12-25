@@ -4,8 +4,10 @@
 //! the keys of their devices, on this service's page. Linked devices get passes,
 //! which servers accept without asking this service.
 
+mod clients;
 mod expiring;
 mod import;
+mod oauth;
 mod store;
 
 use std::sync::{Arc, Mutex};
@@ -25,6 +27,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use webauthn_rs::prelude::*;
 
+use clients::Clients;
+pub use clients::{Fetch, fetch};
 use expiring::Expiring;
 pub use store::{Account, Store, hex, parse_hex};
 
@@ -46,6 +50,8 @@ pub struct Config {
     /// The servers that passes are for.
     pub servers: Vec<String>,
     pub issuer: Issuer,
+    /// How to get what apps say about themselves: with [`fetch`].
+    pub fetch: Fetch,
 }
 
 /// What the account of someone without a name is called.
@@ -66,6 +72,11 @@ struct Service {
     sessions: Mutex<Expiring<[u8; 32]>>,
     /// Devices to link, and to which account.
     codes: Mutex<Expiring<([u8; 32], Link)>>,
+    /// Where agents find those servers.
+    resources: Vec<String>,
+    clients: Clients,
+    requests: Mutex<Expiring<oauth::Request>>,
+    grants: Mutex<Expiring<oauth::Grant>>,
 }
 
 struct Registration {
@@ -88,7 +99,12 @@ pub fn app(config: Config, store: Store) -> Result<Router> {
         .rp_name("BeamSpeak")
         .build()?;
     let origin = |server: &String| Some(format!("https://{}", server.strip_prefix("wss://")?));
+    let resource = |server: &String| Some(format!("http{}/mcp", server.strip_prefix("ws")?));
     let service = Service {
+        resources: config.servers.iter().filter_map(resource).collect(),
+        clients: Clients::new(config.fetch),
+        requests: Mutex::new(Expiring::new(oauth::REQUEST_LIFETIME)),
+        grants: Mutex::new(Expiring::new(CODE_LIFETIME)),
         store,
         url: config.url,
         issuer: config.issuer,
@@ -134,6 +150,7 @@ pub fn app(config: Config, store: Store) -> Result<Router> {
         .route("/api/devices/remove", post(remove_device))
         .route("/api/approve", post(approve))
         .route("/api/pass", post(pass))
+        .merge(oauth::routes())
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(axum::middleware::map_response(protect))
         .with_state(Arc::new(service));
@@ -416,7 +433,19 @@ async fn account(State(service): Shared, Json(request): Json<Session>) -> Answer
         name: it.name,
         added: it.added,
     });
+    let agents = service.store.agents(&account.id).await?.into_iter();
+    let agents = agents.map(|it| Item {
+        name: format!(
+            "@{}/{} on {}",
+            account.name,
+            it.name,
+            oauth::host(&it.resource)
+        ),
+        id: it.id,
+        added: it.added,
+    });
     Ok(Json(json!({
+        "agents": agents.collect::<Vec<_>>(),
         "id": hex(&account.id),
         "name": account.name,
         "passkeys": passkeys.collect::<Vec<_>>(),

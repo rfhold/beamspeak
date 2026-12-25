@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::hex;
 
-const DIRECT: &str = "direct/";
+pub const DIRECT: &str = "direct/";
 const INBOX: &str = "inbox/";
 /// How many conversations to remember without asking the store.
 const MAX_KNOWN: usize = 1000;
@@ -62,7 +62,7 @@ impl Principal {
     }
 }
 
-fn parse_user(text: &str) -> Option<[u8; 32]> {
+pub fn parse_user(text: &str) -> Option<[u8; 32]> {
     if text.len() != 64 || !text.is_ascii() {
         return None;
     }
@@ -98,6 +98,15 @@ impl Directory {
         Ok(())
     }
 
+    /// Remembers an agent, so that others can mention it.
+    pub async fn meet_agent(&self, principal: &Principal) -> Result<()> {
+        let key = format!("agent.{}", principal.key());
+        if self.store.get(&key).await?.is_none() {
+            self.store.set(&key, b"").await?;
+        }
+        Ok(())
+    }
+
     async fn text(&self, key: &str) -> Result<Option<String>> {
         let entry = self.store.get(key).await?;
         let text = entry.map(|it| String::from_utf8(it.value));
@@ -107,9 +116,9 @@ impl Directory {
 
     /// Whom a handle belongs to, if they were ever here.
     pub async fn find(&self, handle: &str) -> Result<Option<Principal>> {
-        let (agent, name) = match handle.split_once('@') {
-            Some((agent, name)) => (Some(agent.to_ascii_lowercase()), name),
-            None => (None, handle),
+        let (name, agent) = match handle.split_once('/') {
+            Some((name, agent)) => (name, Some(agent.to_ascii_lowercase())),
+            None => (handle, None),
         };
         let names = [Some(name), agent.as_deref()];
         if !names.into_iter().flatten().all(beamspeak_protocol::is_name) {
@@ -142,7 +151,7 @@ impl Directory {
     pub async fn handle(&self, principal: &Principal) -> Result<String> {
         let name = self.name(&principal.user).await?.unwrap_or_default();
         Ok(match &principal.agent {
-            Some(agent) => format!("{agent}@{name}"),
+            Some(agent) => format!("{name}/{agent}"),
             None => name,
         })
     }
@@ -216,7 +225,7 @@ mod tests {
         directory.meet(&ann.user, "Ann").await.unwrap();
         assert_eq!(directory.find("ANN").await.unwrap(), Some(ann.clone()));
         assert_eq!(directory.find("bob").await.unwrap(), None);
-        assert_eq!(directory.find("claude@ann").await.unwrap(), None);
+        assert_eq!(directory.find("ann/claude").await.unwrap(), None);
         assert_eq!(directory.find("a.b").await.unwrap(), None);
         directory.meet(&ann.user, "Anna").await.unwrap();
         assert_eq!(directory.find("ann").await.unwrap(), None);

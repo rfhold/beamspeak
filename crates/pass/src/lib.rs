@@ -9,6 +9,7 @@ use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use beamspeak_protocol as pb;
+pub use beamspeak_protocol::AgentToken;
 use beamspeak_protocol::Message;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
@@ -51,6 +52,55 @@ impl Issuer {
             signature: signature.to_vec().into(),
         };
         signed.encode_to_vec()
+    }
+}
+
+impl Issuer {
+    /// Signs `data`, which [`open`] returns for the same purpose only.
+    pub fn seal(&self, purpose: &str, data: &[u8]) -> Vec<u8> {
+        let signature = self.0.sign(&payload(purpose, data));
+        [&signature.to_bytes(), data].concat()
+    }
+
+    /// Lets an agent act for someone at one URL.
+    pub fn issue_token(&self, token: &AgentToken) -> Vec<u8> {
+        self.seal(AGENT, &token.encode_to_vec())
+    }
+}
+
+const AGENT: &str = "agent";
+
+fn payload(purpose: &str, data: &[u8]) -> Vec<u8> {
+    [b"beamspeak-", purpose.as_bytes(), b"-v1\0", data].concat()
+}
+
+/// What one of the issuers sealed for this purpose.
+pub fn open<'a>(purpose: &str, sealed: &'a [u8], issuers: &[VerifyingKey]) -> Option<&'a [u8]> {
+    let (signature, data) = sealed.split_first_chunk::<64>()?;
+    let signature = Signature::from_bytes(signature);
+    let payload = payload(purpose, data);
+    let vouches = |issuer: &VerifyingKey| issuer.verify_strict(&payload, &signature).is_ok();
+    issuers.iter().any(vouches).then_some(data)
+}
+
+/// Whether a token is good for the server at `resource`.
+pub fn check_token(
+    token: &[u8],
+    issuers: &[VerifyingKey],
+    resource: &str,
+    now: SystemTime,
+) -> Result<AgentToken, Problem> {
+    let data = open(AGENT, token, issuers).ok_or(Problem::UnknownIssuer)?;
+    let token = AgentToken::decode(data).map_err(|_| Problem::Malformed)?;
+    let now = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    if token.account.len() != 32 || !pb::is_name(&token.name) || !pb::is_name(&token.agent) {
+        Err(Problem::Malformed)
+    } else if token.resource != resource {
+        Err(Problem::OtherServer)
+    } else if u128::from(token.expires_ms) <= now.as_millis() {
+        Err(Problem::Expired)
+    } else {
+        Ok(token)
     }
 }
 
@@ -167,6 +217,34 @@ mod tests {
         assert_eq!(forged, Err(Problem::UnknownIssuer));
         assert_eq!(check(b"junk", &USER, HERE, now), Err(Problem::Malformed));
         assert_eq!(check(b"", &USER, HERE, now), Err(Problem::Malformed));
+    }
+
+    #[test]
+    fn a_token_works_only_at_its_server() {
+        let issuer = Issuer::from_seed([5; 32]);
+        let trusted = [issuer.public_key()];
+        let here = "https://world1.example/mcp";
+        let token = AgentToken {
+            account: vec![9; 32].into(),
+            name: "Ann".into(),
+            agent: "claude".into(),
+            resource: here.into(),
+            expires_ms: 1000,
+        };
+        let sealed = issuer.issue_token(&token);
+        let check = |sealed: &[u8], resource, seconds| {
+            let now = UNIX_EPOCH + Duration::from_secs(seconds);
+            check_token(sealed, &trusted, resource, now)
+        };
+        assert_eq!(check(&sealed, here, 0), Ok(token.clone()));
+        assert_eq!(check(&sealed, here, 1), Err(Problem::Expired));
+        let elsewhere = check(&sealed, "https://world2.example/mcp", 0);
+        assert_eq!(elsewhere, Err(Problem::OtherServer));
+        let other = issuer.seal("client", &token.encode_to_vec());
+        assert_eq!(check(&other, here, 0), Err(Problem::UnknownIssuer));
+        let forged = Issuer::from_seed([6; 32]).issue_token(&token);
+        assert_eq!(check(&forged, here, 0), Err(Problem::UnknownIssuer));
+        assert_eq!(check(b"junk", here, 0), Err(Problem::UnknownIssuer));
     }
 
     #[test]
