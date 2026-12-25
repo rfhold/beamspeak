@@ -5,6 +5,7 @@ use bevy::prelude::*;
 
 use crate::camera::Zoom;
 use crate::look::{MUTED, PANEL, RAISED};
+use crate::phone::Phone;
 
 const RADIUS: f32 = 60.0;
 const KNOB: f32 = 26.0;
@@ -82,10 +83,17 @@ fn build(mut commands: Commands) {
         .with_child((Knob, knob, BackgroundColor(MUTED), Pickable::IGNORE));
 }
 
-fn push(touches: Res<Touches>, window: Single<&Window>, mut stick: ResMut<Stick>) {
+fn push(
+    touches: Res<Touches>,
+    window: Single<&Window>,
+    phone: Res<Phone>,
+    mut stick: ResMut<Stick>,
+) {
     let middle = Vec2::new(LEFT + RADIUS, window.height() - bottom(&window) - RADIUS);
     let landed = touches
         .iter_just_pressed()
+        // The phone covers it.
+        .filter(|_| !(phone.is_out() && window.width() < window.height()))
         .find(|touch| touch.start_position().distance(middle) < RADIUS + SLACK);
     if let (None, Some(touch)) = (stick.finger, landed) {
         stick.finger = Some(touch.id());

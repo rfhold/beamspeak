@@ -93,6 +93,8 @@ Voice is Opus, announced as `opus/48000/2`.
 
 Meters in a right-handed space with +Y up and -Z forward. `sequence` must
 increase; older updates are dropped.
+`on_phone` says that someone is looking at their phone, so that others can show
+them that way.
 
 Without a position there is still `VoicePublish.volume`, for someone whose
 client knows how far away they are. Everyone else plays them that loud.
@@ -142,6 +144,19 @@ it asks for those `before` the first one it has. `KeepEvent` comes before any
 something. The same message may come both ways and is told by its number.
 
 `UtteranceEvent`s are never kept.
+
+## Private conversations
+
+`DirectOpen` names people by handle and is answered with a `Direct`. Its `scope`
+is used like a channel: subscribe to it, write there and talk there. Nobody else
+can enter it.
+
+- Messages reach everyone in it wherever they are. So do `DirectRead`, for one's
+  other devices, and `DirectCall`, which says who is in voice there.
+- `DirectsRequest` lists the conversations. One is unread if `newest` is greater
+  than `read`.
+- A participant has one voice. For a call beside voice elsewhere, open a second
+  connection with `GatewayOpen` and the server's own address.
 
 ## Unused so far
 

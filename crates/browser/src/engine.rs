@@ -45,6 +45,10 @@ pub struct Engine {
     pub state: watch::Receiver<State>,
     /// See [`Client::voice`].
     pub voice: watch::Receiver<State>,
+    /// See [`Client::phone`].
+    pub phone: watch::Receiver<Option<State>>,
+    /// See [`Client::call`].
+    pub call: watch::Receiver<Option<State>>,
     pub chat: mpsc::UnboundedReceiver<Chat>,
     /// People on the servers being visited.
     pub guests: watch::Receiver<Vec<Guest>>,
@@ -70,6 +74,8 @@ impl Engine {
         client.set_invite(invite.unwrap_or_default());
         let (state_sender, state) = watch::channel(client.state().clone());
         let (voice_sender, voice) = watch::channel(client.voice().clone());
+        let (phone_sender, phone) = watch::channel(None);
+        let (call_sender, call) = watch::channel(None);
         let (chat_sender, chat) = mpsc::unbounded_channel();
         let (guests_sender, guests) = watch::channel(Vec::new());
         let (access_sender, access) = watch::channel(BTreeMap::new());
@@ -84,6 +90,8 @@ impl Engine {
             spatial: config.hearing.is_some(),
             state: state_sender,
             voice: voice_sender,
+            phone: phone_sender,
+            call: call_sender,
             chat: chat_sender,
             guests: guests_sender,
             access: access_sender,
@@ -109,6 +117,8 @@ impl Engine {
         Ok(Self {
             state,
             voice,
+            phone,
+            call,
             chat,
             guests,
             access,
@@ -166,6 +176,8 @@ struct Driver {
     spatial: bool,
     state: watch::Sender<State>,
     voice: watch::Sender<State>,
+    phone: watch::Sender<Option<State>>,
+    call: watch::Sender<Option<State>>,
     chat: mpsc::UnboundedSender<Chat>,
     guests: watch::Sender<Vec<Guest>>,
     access: watch::Sender<BTreeMap<String, Status>>,
@@ -318,8 +330,8 @@ impl Handle {
 
     /// Has sound and the microphone open only while they are needed.
     fn follow_voice(&self, driver: &mut Driver) {
-        let state = driver.client.voice();
-        let (in_voice, muted) = (state.in_voice, state.muted);
+        let in_voice = driver.client.is_talking();
+        let muted = driver.client.voice().muted;
         if !in_voice {
             driver.close_context();
         } else if driver.context.is_none() {
@@ -399,6 +411,8 @@ impl Driver {
         share(&self.access, &self.client.access());
         share(&self.guests, &self.client.guests());
         share(&self.state, self.client.state());
+        share(&self.phone, &self.client.phone().cloned());
+        share(&self.call, &self.client.call().cloned());
         share(&self.voice, self.client.voice());
     }
 

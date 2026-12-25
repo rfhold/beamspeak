@@ -10,7 +10,7 @@ use beamspeak_voice::proximity::{Gains, Hearing, Pose};
 use crate::accounts::{Grant, PassProblem};
 use crate::identity::Identity;
 use crate::invite::parse_server;
-use crate::session::{Call, Output, Session, TICK};
+use crate::session::{Call, Output, Past, Session, TICK};
 use crate::state::{Limit, Member, State, Status};
 
 /// A channel on some server.
@@ -52,6 +52,14 @@ pub struct Client {
     /// The URL of the server that the user looks at.
     shown: String,
     visits: Vec<Visit>,
+    /// Private conversations: the one that the user looks at, and the one where
+    /// they are in voice. Each is a connection of its own, so that neither
+    /// disturbs the channel they are in.
+    phones: Vec<Visit>,
+    /// The one that the user looks at.
+    phone: Option<Destination>,
+    /// What the user has seen of conversations that are closed.
+    pasts: HashMap<Destination, Past>,
     outputs: VecDeque<Output>,
     ticks: u64,
     last_tunnel: u32,
@@ -107,6 +115,9 @@ impl Client {
             behind: Vec::new(),
             shown: url.into(),
             visits: Vec::new(),
+            phones: Vec::new(),
+            phone: None,
+            pasts: HashMap::new(),
             outputs: VecDeque::new(),
             ticks: 0,
             last_tunnel: 0,
@@ -131,7 +142,30 @@ impl Client {
     /// The server where the user is in voice. While they are not, the one that
     /// they look at.
     pub fn voice(&self) -> &State {
-        self.at(self.talking()).state()
+        match self.call() {
+            Some(call) if self.hearing.is_none() => call,
+            _ => self.at(self.talking()).state(),
+        }
+    }
+
+    /// The private conversation that the user looks at, if any. Its channel is
+    /// the scope.
+    pub fn phone(&self) -> Option<&State> {
+        let wanted = self.phone.as_ref()?;
+        let mut phones = self.phones.iter();
+        let phone = phones.find(|it| it.destination == *wanted);
+        phone.map(|it| it.session.state())
+    }
+
+    /// Whether the user is in voice anywhere, and so needs sound.
+    pub fn is_talking(&self) -> bool {
+        self.voice().in_voice || self.call().is_some()
+    }
+
+    /// The private conversation where the user is in voice, if any.
+    pub fn call(&self) -> Option<&State> {
+        let mut states = self.phones.iter().map(|it| it.session.state());
+        states.find(|it| it.in_voice)
     }
 
     /// Everyone met on visits. People in the main channel are left out, and so
@@ -169,7 +203,11 @@ impl Client {
             let links = visit.session.listeners().into_iter();
             links.map(|link| number(visit.tunnel, link))
         });
-        main.chain(visits).collect()
+        let phones = self.phones.iter().flat_map(|phone| {
+            let links = phone.session.listeners().into_iter();
+            links.map(|link| number(phone.tunnel, link))
+        });
+        main.chain(visits).chain(phones).collect()
     }
 
     /// How loud everyone's voice should play, by their number: see
@@ -183,7 +221,11 @@ impl Client {
             let gains = if met.chosen { met.gains } else { Gains::SILENT };
             Some((number(met.visit.tunnel, source), gains))
         });
-        main.chain(met).collect()
+        let phones = self.phones.iter().flat_map(|phone| {
+            let gains = phone.session.gains();
+            gains.map(|(source, gains)| (number(phone.tunnel, source), gains))
+        });
+        main.chain(met).chain(phones).collect()
     }
 
     /// How it goes with each server being visited, by URL. They let the user
@@ -314,6 +356,7 @@ impl Client {
     /// Looks at the server at `url`, opening it if necessary, in this channel to
     /// begin with. Tries again if it had turned the user away.
     pub fn show(&mut self, url: &str, channel: &str) {
+        self.phone = None;
         self.shown = url.into();
         match self.place(url) {
             Some(index) => {
@@ -349,6 +392,13 @@ impl Client {
         }
         self.behind
             .retain(|visit| urls.contains(&visit.destination.url));
+        for phone in &mut self.phones {
+            let url = &phone.destination.url;
+            if !urls.contains(url) && *url != self.host_url {
+                phone.session.set_voice(false);
+                self.phone.take_if(|it| it.url == *url);
+            }
+        }
         if self.place(&self.shown).is_none() {
             self.shown.clone_from(&self.host_url);
         }
@@ -387,6 +437,91 @@ impl Client {
         self.settle();
     }
 
+    /// Looks at the private conversation with these people, by handle, on the
+    /// server that the user looks at. It appears once the server knows it.
+    pub fn open_direct(&mut self, people: &[String]) {
+        self.main_mut().open_direct(people);
+        self.settle();
+    }
+
+    /// Looks at the private conversation with this scope.
+    pub fn show_direct(&mut self, scope: &str) {
+        let destination = Destination {
+            url: self.shown.clone(),
+            channel: scope.into(),
+        };
+        self.phone = Some(destination.clone());
+        if !self.phones.iter().any(|it| it.destination == destination) {
+            // Everyone in a call is right at the ear.
+            let mut session = Session::new(self.identity.clone(), None);
+            session.set_server(&destination.url);
+            session.know_direct(scope, self.state().directs.get(scope));
+            if let Some(past) = self.pasts.remove(&destination) {
+                session.resume(scope, past);
+            }
+            session.join(scope);
+            session.set_alias(&self.alias);
+            session.set_muted(self.host.state().muted);
+            session.set_captions(self.host.state().captioning);
+            self.phones.push(Visit::new(destination, session));
+        }
+        self.settle();
+    }
+
+    /// Stops looking at a private conversation. A call goes on.
+    pub fn close_direct(&mut self) {
+        self.phone = None;
+        self.settle();
+    }
+
+    fn phone_mut(&mut self) -> Option<&mut Session> {
+        let wanted = self.phone.as_ref()?;
+        let mut phones = self.phones.iter_mut();
+        let phone = phones.find(|it| it.destination == *wanted);
+        phone.map(|it| &mut it.session)
+    }
+
+    /// As [`Self::say`], in the private conversation.
+    pub fn say_direct(&mut self, text: &str) {
+        if let Some(phone) = self.phone_mut() {
+            phone.say(text);
+        }
+        self.settle();
+    }
+
+    pub fn set_direct_keep(&mut self, limit: Limit) {
+        if let Some(phone) = self.phone_mut() {
+            phone.set_keep(limit);
+        }
+        self.settle();
+    }
+
+    pub fn load_earlier_direct(&mut self) {
+        if let Some(phone) = self.phone_mut() {
+            phone.load_earlier();
+        }
+        self.settle();
+    }
+
+    /// Joins voice in the private conversation that the user looks at, or hangs
+    /// up wherever they are in one. There is only one call at a time. In a world
+    /// with proximity voice, people nearby go on hearing the user.
+    pub fn set_call(&mut self, on: bool) {
+        let shown = self.phone.clone().filter(|_| on);
+        for phone in &mut self.phones {
+            let wanted = Some(&phone.destination) == shown.as_ref();
+            phone.session.set_voice(wanted);
+        }
+        if self.hearing.is_none() && self.call().is_some() {
+            self.hang_up_channels();
+        }
+        self.settle();
+    }
+
+    fn hang_up_channels(&mut self) {
+        self.open().for_each(|session| session.set_voice(false));
+    }
+
     pub fn say(&mut self, text: &str) {
         self.main_mut().say(text);
         self.settle();
@@ -413,7 +548,7 @@ impl Client {
     /// Turns transcribing what the user says on or off. This only records the
     /// wish; whoever has the microphone calls [`Self::caption`].
     pub fn set_captions(&mut self, on: bool) {
-        self.open().for_each(|session| session.set_captions(on));
+        self.sessions().for_each(|session| session.set_captions(on));
         self.captioned = None;
     }
 
@@ -445,6 +580,14 @@ impl Client {
     }
 
     fn publish_utterance(&mut self, id: u64, text: &str, spoken: bool) {
+        let mut phones = self.phones.iter_mut().map(|it| &mut it.session);
+        if spoken && let Some(call) = phones.find(|it| it.state().in_voice) {
+            call.utter(id, text, true);
+            if self.hearing.is_none() {
+                // Nobody else hears that either.
+                return self.settle();
+            }
+        }
         let secluded = self.secluded;
         let main = self.at_mut(self.talking());
         if secluded {
@@ -462,6 +605,10 @@ impl Client {
     /// else, or leaves it wherever they are.
     pub fn set_voice(&mut self, in_voice: bool) {
         let shown = self.place(&self.shown);
+        if self.hearing.is_none() {
+            let phones = self.phones.iter_mut();
+            phones.for_each(|it| it.session.set_voice(false));
+        }
         if in_voice {
             self.main_mut().set_voice(true);
         }
@@ -476,7 +623,7 @@ impl Client {
     }
 
     pub fn set_muted(&mut self, muted: bool) {
-        self.open().for_each(|session| session.set_muted(muted));
+        self.sessions().for_each(|session| session.set_muted(muted));
     }
 
     /// See [`Session::set_alias`]. It is the same everywhere.
@@ -533,6 +680,11 @@ impl Client {
     pub fn set_pose(&mut self, pose: Pose) {
         self.pose = Some(pose);
         self.main_mut().set_pose(pose);
+    }
+
+    /// See [`Session::set_on_phone`].
+    pub fn set_on_phone(&mut self, on_phone: bool) {
+        self.main_mut().set_on_phone(on_phone);
     }
 
     /// Changes something that a channel on the host shares.
@@ -607,7 +759,12 @@ impl Client {
     /// Returns how long to wait before connecting again, if that is worth it.
     pub fn closed(&mut self, reason: &str) -> Option<Duration> {
         let delay = self.host.closed(reason);
-        for visit in self.behind.iter_mut().chain(&mut self.visits) {
+        for visit in self
+            .behind
+            .iter_mut()
+            .chain(&mut self.visits)
+            .chain(&mut self.phones)
+        {
             visit.tunnel_closed(reason, &mut self.host, &mut self.outputs);
             visit.due = Some(0);
         }
@@ -624,7 +781,11 @@ impl Client {
             }
             Some(Body::GatewayClose(close)) => {
                 let now = self.ticks;
-                let mut visits = self.behind.iter_mut().chain(&mut self.visits);
+                let mut visits = self
+                    .behind
+                    .iter_mut()
+                    .chain(&mut self.visits)
+                    .chain(&mut self.phones);
                 if let Some(visit) = visits.find(|it| is(close.tunnel, it.tunnel)) {
                     let reason = &close.reason;
                     let delay = visit.tunnel_closed(reason, &mut self.host, &mut self.outputs);
@@ -656,7 +817,12 @@ impl Client {
             voices.map(|it| it & u64::from(u32::MAX)).collect()
         };
         self.host.set_speaking(me, &of(0));
-        for visit in self.behind.iter_mut().chain(&mut self.visits) {
+        for visit in self
+            .behind
+            .iter_mut()
+            .chain(&mut self.visits)
+            .chain(&mut self.phones)
+        {
             visit.session.set_speaking(me, &of(visit.tunnel));
         }
         self.notice_secluded();
@@ -670,6 +836,9 @@ impl Client {
     }
 
     pub fn set_audio(&mut self, description: String) {
+        for phone in &mut self.phones {
+            phone.session.set_audio(description.clone());
+        }
         self.at_mut(self.talking()).set_audio(description);
     }
 
@@ -694,7 +863,11 @@ impl Client {
     }
 
     fn sessions(&mut self) -> impl Iterator<Item = &mut Session> {
-        let visits = self.behind.iter_mut().chain(&mut self.visits);
+        let visits = self
+            .behind
+            .iter_mut()
+            .chain(&mut self.visits)
+            .chain(&mut self.phones);
         std::iter::once(&mut self.host).chain(visits.map(|visit| &mut visit.session))
     }
 
@@ -728,7 +901,12 @@ impl Client {
     pub fn tick(&mut self) {
         self.ticks += 1;
         self.host.tick();
-        for visit in self.behind.iter_mut().chain(&mut self.visits) {
+        for visit in self
+            .behind
+            .iter_mut()
+            .chain(&mut self.visits)
+            .chain(&mut self.phones)
+        {
             visit.session.tick();
         }
         self.settle();
@@ -745,18 +923,28 @@ impl Client {
     }
 
     fn visit_by(&mut self, tunnel: u32) -> Option<&mut Visit> {
-        let mut visits = self.behind.iter_mut().chain(&mut self.visits);
+        let mut visits = self
+            .behind
+            .iter_mut()
+            .chain(&mut self.visits)
+            .chain(&mut self.phones);
         visits.find(|visit| is(tunnel, visit.tunnel))
     }
 
     /// Deals with the consequences of any change.
     fn settle(&mut self) {
-        let in_voice = self.voice().in_voice;
+        self.settle_phones();
+        let in_voice = self.at(self.talking()).state().in_voice;
         for visit in &mut self.visits {
             visit.session.set_voice(in_voice);
         }
         if self.host.state().is_online() {
-            for visit in self.behind.iter_mut().chain(&mut self.visits) {
+            for visit in self
+                .behind
+                .iter_mut()
+                .chain(&mut self.visits)
+                .chain(&mut self.phones)
+            {
                 if visit.due.is_some_and(|due| due <= self.ticks) {
                     self.last_tunnel += 1;
                     visit.open(self.last_tunnel, &self.host_url, &mut self.host);
@@ -772,8 +960,56 @@ impl Client {
         for visit in &mut self.visits {
             visit.flush(false, &mut self.host, &mut self.outputs);
         }
+        // They get what is new themselves.
+        let phones = self
+            .phones
+            .iter()
+            .filter(|it| it.session.state().is_online());
+        let open: HashSet<_> = phones.map(|it| it.destination.clone()).collect();
+        let is_double = |output: &Output| match output {
+            Output::Chat(chat) => open.contains(&Destination {
+                url: chat.server.clone(),
+                channel: chat.channel.clone(),
+            }),
+            _ => false,
+        };
         while let Some(output) = self.host.poll() {
             self.outputs.push_back(output);
+        }
+        self.outputs.retain(|output| !is_double(output));
+        for phone in &mut self.phones {
+            phone.session.follow(&self.host.state().status);
+            phone.flush(true, &mut self.host, &mut self.outputs);
+        }
+        while let Some(output) = self.host.poll() {
+            self.outputs.push_back(output);
+        }
+    }
+
+    /// Opens what the user asked for, and closes what they are done with.
+    fn settle_phones(&mut self) {
+        if let Some(scope) = self.main_mut().take_opened() {
+            self.show_direct(&scope);
+        }
+        if let Some(wanted) = self.phone.clone() {
+            if let Some(phone) = self.phone_mut() {
+                phone.read_direct(&wanted.channel, true);
+            }
+            let place = self.place(&wanted.url);
+            self.at_mut(place).read_direct(&wanted.channel, false);
+        }
+        let mut index = 0;
+        while index < self.phones.len() {
+            let phone = &mut self.phones[index];
+            let is_shown = Some(&phone.destination) == self.phone.as_ref();
+            if is_shown || phone.session.state().in_voice {
+                index += 1;
+                continue;
+            }
+            phone.hang_up("", &mut self.host, &mut self.outputs);
+            let mut phone = self.phones.remove(index);
+            let past = phone.session.take_past();
+            self.pasts.insert(phone.destination, past);
         }
     }
 }
@@ -1466,5 +1702,130 @@ mod tests {
         let (requests, sent) = drain(&mut client);
         assert_eq!(requests, 0);
         assert!(sent.iter().any(|body| matches!(body, Body::AuthProof(_))));
+    }
+
+    fn direct(newest: u64, read: u64) -> pb::Direct {
+        let person = |handle: &str| pb::Person {
+            handle: handle.into(),
+            ..Default::default()
+        };
+        pb::Direct {
+            scope: "direct/1".into(),
+            people: vec![person("Ann"), person("Bob")],
+            newest,
+            read,
+        }
+    }
+
+    fn named() -> Body {
+        Body::SessionReady(pb::SessionReady {
+            participant_id: "m".into(),
+            relayed_voices: 8,
+            handle: "Ann".into(),
+            inbox: "inbox/1".into(),
+            ..Default::default()
+        })
+    }
+
+    fn with_directs(hearing: Option<Hearing>) -> World {
+        let mut world = World::new(Client::new(identity(7), HOST, hearing));
+        world.client.join("tower");
+        world.client.opened();
+        world.host_sends(named());
+        let directs = vec![direct(5, 3)];
+        world.host_sends(Body::DirectList(pb::DirectList { directs }));
+        world
+    }
+
+    #[test]
+    fn a_conversation_opens_beside_the_channel_and_counts_as_read() {
+        let mut world = with_directs(None);
+        assert!(
+            world
+                .host
+                .contains(&Body::DirectsRequest(pb::DirectsRequest {}))
+        );
+        let unread = |world: &World| world.client.state().directs["direct/1"].is_unread();
+        assert!(unread(&world));
+        world.client.open_direct(&["@bob".into()]);
+        world.collect();
+        assert!(world.client.phone().is_none());
+        world.host_sends(Body::Direct(direct(5, 3)));
+        assert_eq!(world.client.phone().unwrap().channel, "direct/1");
+        assert_eq!(world.client.state().channel, "tower");
+        let (&tunnel, (url, _)) = world.tunnels.iter().next().unwrap();
+        assert_eq!(url, HOST);
+        world.from(tunnel, named());
+        let directs = vec![direct(5, 3)];
+        world.from(tunnel, Body::DirectList(pb::DirectList { directs }));
+        assert_eq!(world.client.phone().unwrap().title(), "Bob");
+        let read = pb::DirectRead {
+            scope: "direct/1".into(),
+            number: 5,
+        };
+        let sent = &world.tunnels[&tunnel].1;
+        assert!(sent.contains(&Body::DirectRead(read.clone())));
+        world.host_sends(Body::DirectRead(read));
+        assert!(!unread(&world));
+
+        // Nobody keeps this, and it reaches both connections.
+        let text = |text: &str| {
+            Body::TextEvent(pb::TextEvent {
+                scope: "direct/1".into(),
+                handle: "Bob".into(),
+                user: vec![9; 32].into(),
+                text: text.into(),
+                ..Default::default()
+            })
+        };
+        let heard = |world: &mut World| {
+            let outputs = std::mem::take(&mut world.outputs).into_iter();
+            let is_text = |it: &Output| {
+                matches!(it, Output::Chat(chat)
+                    if chat.channel == "direct/1" && matches!(chat.entry, crate::Entry::Message { .. }))
+            };
+            outputs.filter(is_text).count()
+        };
+        world.host_sends(text("hi"));
+        world.from(tunnel, text("hi"));
+        assert_eq!(heard(&mut world), 1);
+        assert!(!unread(&world));
+        world.client.close_direct();
+        world.collect();
+        assert!(world.tunnels.is_empty());
+        world.host_sends(text("are you there"));
+        assert_eq!(heard(&mut world), 1);
+        assert!(unread(&world));
+    }
+
+    #[test]
+    fn a_call_goes_on_while_the_user_looks_elsewhere() {
+        let falloff = Falloff {
+            near: 1.0,
+            far: 10.0,
+        };
+        for hearing in [None, Some(falloff.into())] {
+            let mut world = with_directs(hearing);
+            world.client.set_voice(true);
+            world.client.show_direct("direct/1");
+            world.collect();
+            let tunnel = *world.tunnels.keys().next().unwrap();
+            world.from(tunnel, named());
+            // Reading does not end voice in the channel.
+            assert!(world.client.voice().in_voice && world.client.call().is_none());
+            world.client.set_call(true);
+            world.collect();
+            assert_eq!(world.client.call().unwrap().channel, "direct/1");
+            // Only in 3D do people nearby go on hearing the user.
+            assert_eq!(world.client.state().in_voice, hearing.is_some());
+            world.client.close_direct();
+            world.collect();
+            assert!(world.client.phone().is_none() && world.client.call().is_some());
+            assert_eq!(world.tunnels.len(), 1);
+            world.client.set_call(false);
+            world.collect();
+            assert!(world.client.call().is_none() && world.tunnels.is_empty());
+            assert_eq!(world.client.state().in_voice, hearing.is_some());
+        }
     }
 }

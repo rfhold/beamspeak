@@ -1,0 +1,545 @@
+//! The user's phone, for private conversations and calls.
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
+
+use beamspeak_core::{Entry, is_direct};
+use bevy::prelude::*;
+
+use crate::hud::{Action, button, panel, show_face};
+use crate::look::{Fonts, LINE, MUTED, PANEL, SYSTEM, TEXT, name_color};
+use crate::touch::TouchScreen;
+use crate::world::{Client, Person, Player, Typing};
+
+const CONVERSATIONS_LISTED: usize = 7;
+const NEARBY_LISTED: usize = 4;
+/// The text client shows more.
+const MESSAGES_KEPT: usize = 24;
+const LETTERS_SHOWN: usize = 600;
+
+/// What is on it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum View {
+    /// It is in the pocket.
+    #[default]
+    Away,
+    List,
+    /// The conversation with this scope.
+    Chat(String),
+}
+
+#[derive(Resource, Default)]
+pub struct Phone {
+    view: View,
+    /// With whom the user wants to talk, until the server has found them.
+    wanted: Option<BTreeSet<String>>,
+    /// Why that did not work.
+    problem: String,
+    /// The latest of each conversation, by scope.
+    messages: HashMap<String, VecDeque<Entry>>,
+    /// Counts changes of these.
+    version: u64,
+    /// What the rows of the list stand for: scopes, and handles of people nearby.
+    listed: Vec<String>,
+    nearby: Vec<String>,
+}
+
+impl Phone {
+    pub fn is_out(&self) -> bool {
+        self.view != View::Away
+    }
+
+    fn turn_to(&mut self, view: View, typing: &mut Typing) {
+        // What was meant for one place must not get to another.
+        typing.0 = None;
+        self.view = view;
+        self.wanted = None;
+        self.problem.clear();
+    }
+
+    /// Takes it out, or puts it away. A call goes on.
+    pub fn toggle(&mut self, client: &Client, typing: &mut Typing) {
+        if self.is_out() {
+            self.turn_to(View::Away, typing);
+            client.0.update(|client| client.close_direct());
+            return;
+        }
+        let call = client.0.call.borrow().as_ref().map(|it| it.channel.clone());
+        match call {
+            Some(scope) => self.show(scope, client, typing),
+            None => self.turn_to(View::List, typing),
+        }
+    }
+
+    /// From a conversation to the list, and from there into the pocket.
+    pub fn back(&mut self, client: &Client, typing: &mut Typing) {
+        if let View::Chat(_) = self.view {
+            self.turn_to(View::List, typing);
+            client.0.update(|client| client.close_direct());
+        } else if self.is_out() {
+            self.toggle(client, typing);
+        }
+    }
+
+    fn show(&mut self, scope: String, client: &Client, typing: &mut Typing) {
+        self.turn_to(View::Chat(scope.clone()), typing);
+        client.0.update(move |client| client.show_direct(&scope));
+    }
+
+    pub fn show_listed(&mut self, index: usize, client: &Client, typing: &mut Typing) {
+        if let Some(scope) = self.listed.get(index).cloned() {
+            self.show(scope, client, typing);
+        }
+    }
+
+    pub fn write_to_nearby(&mut self, index: usize, client: &Client) {
+        if let Some(handle) = self.nearby.get(index).cloned() {
+            self.write_to(&handle, client);
+        }
+    }
+
+    fn write_to(&mut self, names: &str, client: &Client) {
+        let names = names.split([' ', ',']);
+        let names = names.map(|it| it.trim_start_matches('@').to_string());
+        let people: Vec<_> = names.filter(|it| !it.is_empty()).collect();
+        self.wanted = Some(people.iter().map(|it| it.to_lowercase()).collect());
+        self.problem.clear();
+        client.0.update(move |client| client.open_direct(&people));
+    }
+
+    /// Joins voice in the conversation in view, or leaves it.
+    pub fn talk(&self, client: &Client) {
+        let View::Chat(scope) = self.view.clone() else {
+            return;
+        };
+        client.0.update(move |client| {
+            let shown = client.phone().filter(|phone| phone.channel == scope);
+            if let Some(in_voice) = shown.map(|phone| phone.in_voice) {
+                client.set_call(!in_voice);
+            }
+        });
+    }
+
+    /// Whether what the user has typed can be sent.
+    pub fn is_ready(&self, client: &Client) -> bool {
+        match &self.view {
+            View::Chat(scope) => (client.0.phone.borrow().as_ref())
+                .is_some_and(|phone| phone.channel == *scope && phone.is_online()),
+            _ => client.0.state.borrow().is_online(),
+        }
+    }
+
+    /// Does what the user typed the line for: writes to a conversation, begins
+    /// one, or says something nearby.
+    pub fn enter(&mut self, line: String, client: &Client) {
+        if line.is_empty() {
+            return;
+        }
+        match self.view.clone() {
+            View::Away => client.0.update(move |client| client.utter(&line)),
+            View::List => self.write_to(&line, client),
+            View::Chat(scope) => client.0.update(move |client| {
+                if client.phone().is_some_and(|it| it.channel == scope) {
+                    client.say_direct(&line);
+                }
+            }),
+        }
+    }
+
+    /// What typing is for now.
+    pub fn purpose(&self, client: &Client) -> String {
+        match self.view {
+            View::Away => "say something nearby".into(),
+            View::List => "write to someone by @name".into(),
+            View::Chat(_) => {
+                let phone = client.0.phone.borrow();
+                let name = phone.as_ref().map(|it| it.title()).unwrap_or_default();
+                format!("write to {name}")
+            }
+        }
+    }
+
+    /// The words on the button that takes it out.
+    pub fn news(&self, client: &Client) -> (&'static str, bool) {
+        let state = client.0.state.borrow();
+        let mut others = state.directs.values();
+        if self.is_out() {
+            ("Put phone away (P)", false)
+        } else if client.0.call.borrow().is_some() {
+            ("In a call (P)", true)
+        } else if others.clone().any(|it| !it.talking.is_empty()) {
+            ("Someone is calling (P)", true)
+        } else if others.any(|it| it.is_unread()) {
+            ("New message (P)", true)
+        } else {
+            ("Phone (P)", false)
+        }
+    }
+}
+
+#[derive(Component)]
+struct Screen;
+
+pub fn plugin(app: &mut App) {
+    app.init_resource::<Phone>()
+        .add_systems(Startup, build)
+        .add_systems(Update, (receive, place, show, tell).chain());
+}
+
+fn build(mut commands: Commands) {
+    commands
+        .spawn((Screen, panel(), GlobalZIndex(1)))
+        .insert((
+            BackgroundColor(PANEL.with_alpha(1.0)),
+            BorderColor::all(LINE),
+        ))
+        .entry::<Node>()
+        .and_modify(|mut node| {
+            node.display = Display::None;
+            node.overflow = Overflow::clip();
+            node.border_radius = BorderRadius::all(px(26));
+            node.border = UiRect::all(px(3));
+            node.padding = UiRect::all(px(14));
+            node.row_gap = px(6);
+        });
+}
+
+/// Lets people nearby see it.
+fn tell(phone: Res<Phone>, client: NonSend<Client>, mut told: Local<bool>) {
+    let is_out = phone.is_out();
+    if is_out != *told {
+        *told = is_out;
+        client.0.update(move |client| client.set_on_phone(is_out));
+    }
+}
+
+/// Beside the character, or over everything but the buttons on small screens.
+fn place(
+    phone: Res<Phone>,
+    touch: Res<TouchScreen>,
+    windows: Query<&Window>,
+    mut screen: Single<&mut Node, With<Screen>>,
+) {
+    let display = if phone.is_out() {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    let upright = (windows.iter().next()).is_some_and(|it| it.width() < it.height());
+    let (width, height, bottom) = match (touch.0, upright) {
+        (true, true) => (percent(94), percent(66), px(190)),
+        (true, false) => (px(320), percent(70), px(84)),
+        (false, _) => (px(330), percent(64), px(120)),
+    };
+    let right = if touch.0 && upright {
+        percent(3)
+    } else {
+        px(16)
+    };
+    let now = (display, width, height, bottom, right);
+    let node = &mut **screen;
+    if (
+        node.display,
+        node.width,
+        node.height,
+        node.bottom,
+        node.right,
+    ) != now
+    {
+        (
+            node.display,
+            node.width,
+            node.height,
+            node.bottom,
+            node.right,
+        ) = now;
+    }
+}
+
+fn receive(mut client: NonSendMut<Client>, mut phone: ResMut<Phone>, mut typing: ResMut<Typing>) {
+    while let Ok(chat) = client.0.chat.try_recv() {
+        if is_direct(&chat.channel) {
+            let messages = phone.messages.entry(chat.channel).or_default();
+            if !chat.earlier {
+                messages.push_back(chat.entry);
+            } else if messages.len() < MESSAGES_KEPT {
+                messages.push_front(chat.entry);
+            }
+            if messages.len() > MESSAGES_KEPT {
+                messages.pop_front();
+            }
+            phone.version += 1;
+        } else if let (Some(_), Entry::Notice(why)) = (&phone.wanted, chat.entry) {
+            phone.wanted = None;
+            phone.problem = why;
+        }
+    }
+    let found = phone.wanted.as_ref().and_then(|wanted| {
+        let shown = client.0.phone.borrow();
+        let shown = shown.as_ref()?;
+        let direct = shown.directs.get(&shown.channel)?;
+        let people: BTreeSet<_> = direct.people.iter().map(|it| it.to_lowercase()).collect();
+        (people == *wanted).then(|| shown.channel.clone())
+    });
+    if let Some(scope) = found {
+        phone.turn_to(View::Chat(scope), &mut typing);
+    }
+}
+
+/// What the screen shows, to draw it again only when that changes.
+#[derive(Debug, Clone, PartialEq, Default)]
+enum Content {
+    #[default]
+    Nothing,
+    List {
+        /// Each with what is new there.
+        directs: Vec<(String, &'static str)>,
+        more: usize,
+        nearby: Vec<String>,
+        /// What came of writing to someone.
+        note: String,
+    },
+    Chat {
+        title: String,
+        note: String,
+        talk: &'static str,
+        version: u64,
+    },
+}
+
+fn content(
+    client: &Client,
+    phone: &mut Phone,
+    people: &Query<&Person, Without<Player>>,
+) -> Content {
+    let state = client.0.state.borrow();
+    match &phone.view {
+        View::Away => Content::Nothing,
+        View::List => {
+            let all = state.listed_directs();
+            let more = all.len().saturating_sub(CONVERSATIONS_LISTED);
+            let shown = &all[..all.len() - more];
+            let directs = shown.iter().map(|(_, direct)| {
+                let news = if !direct.talking.is_empty() {
+                    "in a call"
+                } else if direct.is_unread() {
+                    "new"
+                } else {
+                    ""
+                };
+                (direct.name(), news)
+            });
+            let directs = directs.collect();
+            let known = |handle: &str| all.iter().any(|(_, it)| it.people == [handle]);
+            // People on other servers may be unknown here.
+            let here = people.iter().filter(|it| it.guest_of.is_none());
+            let handles = here.map(|it| it.member.handle.clone());
+            let handles: BTreeSet<_> = handles
+                .filter(|it| !it.is_empty() && *it != state.handle && !known(it))
+                .collect();
+            let nearby: Vec<_> = handles.into_iter().take(NEARBY_LISTED).collect();
+            let note = match &phone.wanted {
+                Some(_) => "Looking for them".into(),
+                None => phone.problem.clone(),
+            };
+            phone.listed = shown.iter().map(|(scope, _)| scope.to_string()).collect();
+            phone.nearby.clone_from(&nearby);
+            Content::List {
+                directs,
+                more,
+                nearby,
+                note,
+            }
+        }
+        View::Chat(scope) => {
+            let shown = client.0.phone.borrow();
+            let shown = shown.as_ref().filter(|it| it.channel == *scope);
+            let direct = state.directs.get(scope);
+            let ringing = direct.is_some_and(|it| !it.talking.is_empty());
+            let in_call = shown.is_some_and(|it| it.in_voice);
+            let online = shown.is_some_and(|it| it.is_online());
+            Content::Chat {
+                title: direct.map(|it| it.name()).unwrap_or_default(),
+                note: match shown {
+                    Some(it) if in_call => it.voice_summary(),
+                    Some(it) if !online => it.status.label().into(),
+                    _ if ringing => "Waiting for you in a call".into(),
+                    _ => String::new(),
+                },
+                talk: match (in_call, ringing) {
+                    (true, _) => "Hang up",
+                    (false, true) => "Join call",
+                    (false, false) => "Call",
+                },
+                version: phone.version,
+            }
+        }
+    }
+}
+
+fn show(
+    mut commands: Commands,
+    client: NonSend<Client>,
+    mut phone: ResMut<Phone>,
+    people: Query<&Person, Without<Player>>,
+    screen: Single<Entity, With<Screen>>,
+    fonts: Res<Fonts>,
+    mut shown: Local<Content>,
+) {
+    let now = content(&client, phone.bypass_change_detection(), &people);
+    if now == *shown {
+        return;
+    }
+    let mut screen = commands.entity(*screen);
+    screen.despawn_related::<Children>();
+    screen.with_children(|screen| match &now {
+        Content::Nothing => {}
+        Content::List {
+            directs,
+            more,
+            nearby,
+            note,
+        } => {
+            heading(screen, "Private", "", None, &fonts);
+            for (index, (name, news)) in directs.iter().enumerate() {
+                let color = if news.is_empty() { MUTED } else { TEXT };
+                person(screen, Action::Direct(index), name, news, color, &fonts);
+            }
+            if *more > 0 {
+                words(screen, &format!("and {more} more"), MUTED, &fonts);
+            }
+            if !nearby.is_empty() {
+                words(screen, "In the tower", MUTED, &fonts);
+            }
+            for (index, name) in nearby.iter().enumerate() {
+                person(screen, Action::WriteTo(index), name, "", MUTED, &fonts);
+            }
+            if directs.is_empty() && nearby.is_empty() {
+                words(screen, "Nobody has written yet.", MUTED, &fonts);
+            }
+            words(screen, note, SYSTEM, &fonts);
+        }
+        Content::Chat {
+            title, note, talk, ..
+        } => {
+            heading(screen, title, note, Some(talk), &fonts);
+            let View::Chat(scope) = &phone.view else {
+                return;
+            };
+            let column = Node {
+                flex_direction: FlexDirection::Column,
+                // The latest are at the bottom, and older ones leave at the top.
+                justify_content: JustifyContent::FlexEnd,
+                flex_grow: 1.0,
+                flex_basis: px(0),
+                min_height: px(0),
+                overflow: Overflow::clip(),
+                row_gap: px(3),
+                ..default()
+            };
+            screen.spawn(column).with_children(|column| {
+                let mut previous: Option<&Entry> = None;
+                for entry in phone.messages.get(scope).into_iter().flatten() {
+                    let continues = previous.is_some_and(|it| entry.continues(it));
+                    previous = Some(entry);
+                    match entry {
+                        Entry::Notice(text) => words(column, text, MUTED, &fonts),
+                        Entry::Message { name, text, .. } => {
+                            if !continues {
+                                words(column, name, name_color(name), &fonts);
+                            }
+                            let text: String = text.chars().take(LETTERS_SHOWN).collect();
+                            words(column, &text, TEXT, &fonts);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    *shown = now;
+}
+
+fn words(parent: &mut ChildSpawnerCommands, text: &str, color: Color, fonts: &Fonts) {
+    if !text.is_empty() {
+        let fixed = Node {
+            flex_shrink: 0.0,
+            ..default()
+        };
+        parent.spawn((
+            fixed,
+            Text::new(text),
+            fonts.regular(14.0),
+            TextColor(color),
+        ));
+    }
+}
+
+fn key(parent: &mut ChildSpawnerCommands, action: Action, label: &str, fonts: &Fonts) {
+    let words = (Text::new(label), fonts.bold(14.0), TextColor(TEXT));
+    parent.spawn(button(action)).with_child(words);
+}
+
+fn heading(
+    parent: &mut ChildSpawnerCommands,
+    title: &str,
+    note: &str,
+    talk: Option<&str>,
+    fonts: &Fonts,
+) {
+    let row = Node {
+        align_items: AlignItems::Center,
+        column_gap: px(6),
+        flex_shrink: 0.0,
+        ..default()
+    };
+    parent.spawn(row).with_children(|row| {
+        if talk.is_some() {
+            key(row, Action::Back, "<", fonts);
+        }
+        let title_node = Node {
+            flex_grow: 1.0,
+            flex_basis: px(0),
+            min_width: px(0),
+            overflow: Overflow::clip(),
+            ..default()
+        };
+        let words = (Text::new(title), fonts.bold(17.0), TextColor(TEXT));
+        row.spawn(title_node).with_child(words);
+        match talk {
+            Some(label) => key(row, Action::Talk, label, fonts),
+            None => key(row, Action::Back, "Close", fonts),
+        }
+    });
+    words(parent, note, SYSTEM, fonts);
+}
+
+fn person(
+    parent: &mut ChildSpawnerCommands,
+    action: Action,
+    name: &str,
+    news: &str,
+    color: Color,
+    fonts: &Fonts,
+) {
+    let mut row = parent.spawn(button(action));
+    row.entry::<Node>().and_modify(|mut node| {
+        node.align_items = AlignItems::Center;
+        node.column_gap = px(10);
+        node.flex_shrink = 0.0;
+    });
+    row.with_children(|row| {
+        show_face(row, name);
+        let space = Node {
+            flex_grow: 1.0,
+            ..default()
+        };
+        row.spawn((
+            space,
+            Text::new(name),
+            fonts.regular(15.0),
+            TextColor(color),
+        ));
+        if !news.is_empty() {
+            row.spawn((Text::new(news), fonts.regular(13.0), TextColor(SYSTEM)));
+        }
+    });
+}

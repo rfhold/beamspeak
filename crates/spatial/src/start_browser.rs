@@ -9,9 +9,11 @@ use beamspeak_browser::{
 use beamspeak_core::parse_server;
 use beamspeak_tower::{CHANNEL, HEARING};
 use bevy::prelude::*;
+use bevy::render::error_handler::{RenderErrorHandler, RenderErrorPolicy};
 use wasm_bindgen::prelude::*;
 use web_sys::{HtmlInputElement, UrlSearchParams};
 
+use crate::phone::Phone;
 use crate::touch::TouchScreen;
 use crate::world::Client;
 
@@ -29,6 +31,11 @@ pub fn run() {
                 primary_window: Some(window),
                 ..default()
             }));
+            // Bevy ends then, which would look as if everything froze.
+            app.insert_resource(RenderErrorHandler(|error, _, _| {
+                show_problem(&format!("The tower cannot be drawn: {}", error.description));
+                RenderErrorPolicy::StopRendering
+            }));
             app.world_mut().spawn(Camera3d::default());
             let touch = document()
                 .body()
@@ -39,12 +46,15 @@ pub fn run() {
             crate::add_client(&mut app, engine, sign_in);
             app.run();
         }
-        Err(problem) => {
-            if let Some(element) = document().get_element_by_id("problem") {
-                element.set_text_content(Some(&problem));
-                element.set_class_name("");
-            }
-        }
+        Err(problem) => show_problem(&problem),
+    }
+}
+
+fn show_problem(problem: &str) {
+    if let Some(element) = document().get_element_by_id("problem") {
+        element.set_text_content(Some(problem));
+        element.set_class_name("");
+        let _ = element.remove_attribute("hidden");
     }
 }
 
@@ -81,17 +91,27 @@ fn listen_for_words() -> Words {
     }
 }
 
-fn say(words: NonSend<Words>, client: NonSend<Client>) {
+fn say(words: NonSend<Words>, client: NonSend<Client>, mut phone: ResMut<Phone>) {
+    if let Some(field) = &words.field {
+        let purpose = phone.purpose(&client);
+        let mut letters = purpose.chars();
+        let first = letters.next().map(|it| it.to_ascii_uppercase());
+        let hint: String = first.into_iter().chain(letters).collect();
+        if field.placeholder() != hint {
+            field.set_placeholder(&hint);
+            let _ = field.set_attribute("aria-label", &hint);
+            // What was meant for one place must not get to another.
+            field.set_value("");
+        }
+    }
     let Some(field) = words.field.as_ref().filter(|_| words.done.take()) else {
         return;
     };
     // What cannot be sent stays, so that it can be sent later.
-    if client.0.state.borrow().is_online() {
+    if phone.is_ready(&client) {
         let line = field.value().trim().to_string();
         field.set_value("");
-        if !line.is_empty() {
-            client.0.update(|client| client.utter(&line));
-        }
+        phone.enter(line, &client);
     }
 }
 

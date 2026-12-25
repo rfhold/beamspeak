@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use beamspeak_browser::{Standing, default_server, window};
 use beamspeak_core::{
     Chat, Earlier, Entry, Keep, Limit, LinkPhase, MAX_TEXT_BYTES, Member, NAME_DOTS, Roster, State,
-    Status, clean_alias, hex, name_dots, name_hue, parse_server,
+    Status, clean_alias, hex, is_direct, name_dots, name_hue, parse_server,
 };
 use beamspeak_tower::{Layout, Site};
 use wasm_bindgen::prelude::*;
@@ -43,6 +43,8 @@ pub struct Page {
     state: Option<State>,
     /// The same for where the user is in voice.
     voice: Option<State>,
+    /// The private conversation that takes the place of the channel, if any.
+    phone: Option<State>,
 }
 
 /// What the user looks at.
@@ -104,6 +106,7 @@ impl Page {
             roster: None,
             state: None,
             voice: None,
+            phone: None,
         }
     }
 
@@ -155,15 +158,32 @@ impl Page {
         site.map(|site| site.lobby.clone()).unwrap_or_default()
     }
 
-    /// The server where the user is in voice.
-    pub fn talking_at(&self) -> String {
-        let voice = self.voice.as_ref();
-        voice.map(|voice| voice.server.clone()).unwrap_or_default()
+    /// The server and channel where the user is in voice.
+    pub fn talking_at(&self) -> Option<(String, String)> {
+        let voice = self.voice.as_ref()?;
+        Some((voice.server.clone(), voice.channel.clone()))
+    }
+
+    /// Whether that is a private conversation.
+    pub fn is_private(&self) -> bool {
+        self.phone.is_some()
+    }
+
+    /// The server in view.
+    pub fn server(&self) -> String {
+        let state = self.state.as_ref();
+        state.map(|state| state.server.clone()).unwrap_or_default()
+    }
+
+    /// Where the messages in view are.
+    fn chat(&self) -> Option<&State> {
+        self.phone.as_ref().or(self.state.as_ref())
     }
 
     /// Goes back to the first screen, explaining the problem if there was one.
     pub fn close(&mut self, problem: &str) {
         self.state = None;
+        self.phone = None;
         get::<Element>("problem").set_text_content(Some(problem));
         self.reveal(false);
         let options = get::<Element>("options").has_attribute("open");
@@ -190,6 +210,7 @@ impl Page {
         set_text(&get("servers-problem"), "");
         if let Some(state) = self.state.clone() {
             self.show_place(&state);
+            self.show_directs(&state);
         }
         for (_, _, field) in pages.iter().filter(|(other, ..)| *other == view) {
             focus(field);
@@ -233,10 +254,20 @@ impl Page {
         self.state.is_none()
     }
 
-    pub fn show(&mut self, state: &State, voice: &State) {
+    pub fn show(&mut self, state: &State, voice: &State, phone: Option<&State>) {
+        let chat = phone.unwrap_or(state);
+        if self.chat().is_none_or(|old| old.keep != chat.keep) {
+            show_keep(chat.keep);
+        }
         let old = self.state.replace(state.clone());
-        if old.as_ref().is_none_or(|old| old.keep != state.keep) {
-            show_keep(state.keep);
+        let old_phone = std::mem::replace(&mut self.phone, phone.cloned());
+        let scope = |phone: Option<&State>| phone.map(|it| it.channel.clone());
+        let same_phone = scope(old_phone.as_ref()) == scope(phone);
+        let same_directs = old.as_ref().is_some_and(|old| {
+            (&old.directs, old.has_directs) == (&state.directs, state.has_directs)
+        });
+        if !same_phone || !same_directs {
+            self.show_directs(state);
         }
         self.voice = Some(voice.clone());
         for channel in &state.mentioned {
@@ -246,15 +277,19 @@ impl Page {
             (&old.server, &old.channel, &old.mentioned)
                 == (&state.server, &state.channel, &state.mentioned)
         };
-        if !old.is_some_and(is_same) {
+        if !(old.is_some_and(is_same) && same_phone) {
             // It may be one that the server's owner removed from the list.
             self.list_channel(&state.channel);
             self.show_place(state);
         } else {
             self.show_strip(state);
         }
-        self.log((state.server.clone(), state.channel.clone()))
-            .offer_earlier(state.earlier);
+        self.log((chat.server.clone(), chat.channel.clone()))
+            .offer_earlier(chat.earlier);
+        // Its people may become known later.
+        if let Some(phone) = phone {
+            show_title(&phone.title(), true);
+        }
         let status = get::<Element>("status");
         status.set_class_name(match state.status {
             Status::Online => "online",
@@ -263,10 +298,14 @@ impl Page {
             Status::SignIn(_) => "",
         });
         set_text(&status, state.status.label());
-        let trouble = state.status.trouble();
+        let status = match state.status.trouble() {
+            Some(_) => &state.status,
+            None => &chat.status,
+        };
+        let trouble = status.trouble();
         let notice = get::<HtmlElement>("notice");
         notice.set_hidden(trouble.is_none());
-        notice.set_class_name(match state.status {
+        notice.set_class_name(match status {
             Status::Refused(_) => "refused",
             // Often over at once.
             Status::Offline(_) => "late",
@@ -276,13 +315,15 @@ impl Page {
         get::<HtmlElement>("sign-in").set_hidden(!sign_in);
         get::<HtmlElement>("redeem").set_hidden(!state.needs_invite);
         set_text(&get("trouble"), &trouble.unwrap_or_default());
-        set_text(&get("count"), &state.head_count());
-        self.show_people(state);
+        let count = phone.map_or_else(|| state.head_count(), |_| "Private".into());
+        set_text(&get("count"), &count);
+        self.show_people(chat);
         self.show_controls(state, voice);
+        show_call(state, voice, phone);
         self.show_managing(state);
         show_invite(state);
         self.show_roster(state);
-        show_captions(state);
+        show_captions(chat);
         self.check_message();
     }
 
@@ -299,7 +340,7 @@ impl Page {
         for channel in &self.channels_of(server) {
             let button = create("button", "");
             set(&button, "data-channel", channel);
-            if channel == name && self.view == View::Chat {
+            if channel == name && self.view == View::Chat && self.phone.is_none() {
                 set(&button, "aria-current", "true");
             }
             append(&button, &create("i", "icon hash"));
@@ -318,9 +359,9 @@ impl Page {
             append(&list, &item);
         }
         mention::hide();
-        set_text(&get("title"), name);
-        get::<HtmlTextAreaElement>("text").set_placeholder(&format!("Message #{name}"));
-        let shown = (server.clone(), name.clone());
+        let chat = self.phone.as_ref().unwrap_or(state);
+        show_title(&chat.title(), self.phone.is_some());
+        let shown = (chat.server.clone(), chat.channel.clone());
         self.log(shown.clone());
         for (place, log) in &self.logs {
             let _ = log
@@ -328,6 +369,41 @@ impl Page {
                 .toggle_attribute_with_force("hidden", *place != shown);
         }
         get::<HtmlElement>("latest").set_hidden(true);
+    }
+
+    /// The user's private conversations, and a way to begin one.
+    fn show_directs(&self, state: &State) {
+        get::<HtmlElement>("private").set_hidden(!state.has_directs);
+        let shown = self.phone.as_ref().filter(|_| self.view == View::Chat);
+        let list = get::<Element>("directs");
+        list.set_text_content(None);
+        for (scope, direct) in state.listed_directs() {
+            let name = direct.name();
+            let button = create("button", "");
+            set(&button, "data-scope", scope);
+            set(&button, "title", &name);
+            if shown.is_some_and(|phone| phone.channel == *scope) {
+                set(&button, "aria-current", "true");
+            }
+            append(&button, &person_dots(&name));
+            append(&button, &labelled("span", "", &name));
+            let note = if !direct.talking.is_empty() {
+                append(&button, &create("i", "levels"));
+                ", in a call"
+            } else if direct.is_unread() {
+                button.set_class_name("unread");
+                append(&button, &create("i", "pip"));
+                ", new messages"
+            } else {
+                ""
+            };
+            if !note.is_empty() {
+                append(&button, &labelled("span", "unseen", note));
+            }
+            let item = create("li", "");
+            append(&item, &button);
+            append(&list, &item);
+        }
     }
 
     /// The servers to choose from, if there is a choice.
@@ -449,7 +525,18 @@ impl Page {
             append(&people, &labelled("h2", "", &heading));
             let list = create("ul", "");
             for member in members {
-                append(&list, &person(member));
+                let item = person(member);
+                let is_other = !member.handle.is_empty() && member.handle != state.handle;
+                if is_other && state.has_directs && !is_direct(&state.channel) {
+                    let button = create("button", "");
+                    set(&button, "data-handle", &member.handle);
+                    set(&button, "title", "Write in private");
+                    let label = format!("Write to {} in private", member.name);
+                    set(&button, "aria-label", &label);
+                    append(&button, &create("i", "icon message"));
+                    append(&item, &button);
+                }
+                append(&list, &item);
             }
             append(&people, &list);
         }
@@ -521,7 +608,12 @@ impl Page {
     }
 
     fn show_controls(&self, state: &State, voice: &State) {
-        let elsewhere = voice.in_voice && voice.server != state.server;
+        let in_call = is_direct(&voice.channel);
+        let in_view = match &self.phone {
+            Some(phone) if in_call => phone.channel == voice.channel,
+            _ => !in_call,
+        };
+        let elsewhere = voice.in_voice && !(voice.server == state.server && in_view);
         let me = get::<Element>("me");
         me.set_text_content(None);
         append(&me, &avatar(&voice.me()));
@@ -533,14 +625,20 @@ impl Page {
         get::<HtmlElement>("return").set_hidden(!elsewhere);
         if elsewhere {
             let name = self.site(&voice.server).map_or("", |site| &site.name);
-            let place = format!("{name} #{}", voice.channel);
-            label_button(&get("return"), "", "voice", &place);
+            if in_call {
+                label_button(&get("return"), "", "call", &voice.title());
+            } else {
+                let place = format!("{name} #{}", voice.channel);
+                label_button(&get("return"), "", "voice", &place);
+            }
         }
         let here = get::<HtmlButtonElement>("talk-here");
-        here.set_hidden(!elsewhere);
+        // A conversation has its own button.
+        here.set_hidden(!elsewhere || self.phone.is_some());
         here.set_disabled(!state.is_online());
 
         let button = get::<HtmlButtonElement>("voice");
+        button.set_hidden(!voice.in_voice && self.phone.is_some());
         button.set_disabled(!voice.in_voice && !state.is_online());
         if voice.in_voice {
             label_button(&button, "danger", "hang-up", "Leave");
@@ -585,12 +683,12 @@ impl Page {
     /// The limit with this label, if the user stands by it. It is not shown
     /// until the server agrees.
     pub fn chosen_limit(&self, label: &str) -> Option<Limit> {
-        let state = self.state.as_ref()?;
+        let state = self.chat()?;
         let keep = state.keep?;
         let mut limits = limits(keep.limit).into_iter();
         let limit = limits.find(|limit| limit.label() == label)?;
         let question = match limit {
-            Limit::Nothing => "Delete all messages that this channel has kept, for everyone?",
+            Limit::Nothing => "Delete all messages that were kept here, for everyone?",
             _ => "Delete the messages that are older than that, for everyone?",
         };
         let sure = limit >= keep.limit || window().confirm_with_message(question).unwrap_or(false);
@@ -598,7 +696,7 @@ impl Page {
     }
 
     pub fn offer_mentions(&self) {
-        if let Some(state) = &self.state {
+        if let Some(state) = self.chat() {
             mention::offer(state);
         }
     }
@@ -615,7 +713,7 @@ impl Page {
             hint.set_class_name("");
             set_text(&hint, "Markdown works. Shift+Enter starts a new line.");
         }
-        let online = self.state.as_ref().is_some_and(State::is_online);
+        let online = self.chat().is_some_and(State::is_online);
         let ready = length > 0 && excess == 0 && online;
         get::<HtmlButtonElement>("send").set_disabled(!ready);
         ready
@@ -636,8 +734,9 @@ impl Page {
     }
 
     pub fn scroll_to_latest(&self) {
-        let place = self.state.as_ref();
-        let place = place.map(|it| (it.server.clone(), it.channel.clone()));
+        let place = self
+            .chat()
+            .map(|it| (it.server.clone(), it.channel.clone()));
         if let Some(log) = place.and_then(|place| self.logs.get(&place)) {
             // The column is reversed, so this is its end.
             log.scroller.set_scroll_top(0);
@@ -778,6 +877,39 @@ fn row(entry: &Entry, heading: bool) -> Element {
     }
     append(&row, &markdown::draw(text, mentions));
     row
+}
+
+/// Names the channel or conversation in view.
+fn show_title(name: &str, private: bool) {
+    set_text(&get("title"), name);
+    let (icon, mark) = if private {
+        ("message", "")
+    } else {
+        ("hash", "#")
+    };
+    get::<Element>("kind").set_class_name(&format!("icon {icon}"));
+    let words = format!("Message {mark}{name}");
+    get::<HtmlTextAreaElement>("text").set_placeholder(&words);
+}
+
+/// Lets the user talk in the private conversation in view.
+fn show_call(state: &State, voice: &State, phone: Option<&State>) {
+    let button = get::<HtmlButtonElement>("call");
+    button.set_hidden(phone.is_none());
+    let Some(phone) = phone else {
+        return;
+    };
+    button.set_disabled(!phone.in_voice && !phone.is_online());
+    let direct = state.directs.get(&phone.channel);
+    let ringing = direct.is_some_and(|it| !it.talking.is_empty());
+    match (phone.in_voice, ringing) {
+        (true, _) => label_button(&button, "danger", "hang-up", "Hang up"),
+        (false, true) => label_button(&button, "primary", "call", "Join call"),
+        (false, false) => label_button(&button, "", "call", "Call"),
+    }
+    let moves = voice.in_voice && !phone.in_voice;
+    let hint = if moves { "Moves your voice here" } else { "F2" };
+    set(&button, "title", hint);
 }
 
 /// For owners: a link to send to someone.

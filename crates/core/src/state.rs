@@ -31,6 +31,10 @@ pub struct State {
     /// The handles of those who wrote what is shown of this channel. They may be
     /// away.
     pub writers: BTreeSet<String>,
+    /// The user's private conversations, by scope.
+    pub directs: BTreeMap<String, Direct>,
+    /// Whether the user can write to people in private here.
+    pub has_directs: bool,
     /// Whether the user may invite others to this server.
     pub can_invite: bool,
     /// A link that lets one person in, once asked for.
@@ -58,6 +62,30 @@ pub struct State {
     pub relay: Option<Link>,
     /// Everyone else in the channel, by participant id.
     pub members: BTreeMap<String, Member>,
+}
+
+/// A private conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Direct {
+    /// The handles of everyone but the user.
+    pub people: Vec<String>,
+    /// The number of the latest message, and of the latest that the user read.
+    pub newest: u64,
+    pub read: u64,
+    /// Whether there is something new that nobody keeps.
+    pub fresh: bool,
+    /// Which of the people are in voice there.
+    pub talking: Vec<String>,
+}
+
+impl Direct {
+    pub fn name(&self) -> String {
+        self.people.join(", ")
+    }
+
+    pub fn is_unread(&self) -> bool {
+        self.fresh || self.newest > self.read
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,6 +190,8 @@ pub struct Member {
     /// Their account, or else their public key. Stays the same everywhere.
     pub user: [u8; 32],
     pub pose: Option<Pose>,
+    /// Whether they are looking at their phone.
+    pub on_phone: bool,
     pub in_voice: bool,
     pub speaking: bool,
     /// How loud they should be, if not fully.
@@ -274,7 +304,32 @@ pub enum LinkPhase {
     Failed,
 }
 
+/// Whether this is a private conversation rather than a channel.
+pub fn is_direct(channel: &str) -> bool {
+    channel.starts_with("direct/")
+}
+
 impl State {
+    /// What to call the current channel or conversation.
+    pub fn title(&self) -> String {
+        match self.directs.get(&self.channel) {
+            Some(direct) => direct.name(),
+            None if is_direct(&self.channel) => String::new(),
+            None => self.channel.clone(),
+        }
+    }
+
+    /// The conversations in the order to list them: whatever wants attention
+    /// first, then by name.
+    pub fn listed_directs(&self) -> Vec<(&String, &Direct)> {
+        let mut directs: Vec<_> = self.directs.iter().collect();
+        directs.sort_by_cached_key(|(_, it)| {
+            let calm = it.talking.is_empty() && !it.is_unread();
+            (calm, it.name().to_lowercase())
+        });
+        directs
+    }
+
     /// Whether the user is let in, or will be once there is a connection.
     pub fn is_admitted(&self) -> bool {
         !matches!(self.status, Status::Refused(_) | Status::SignIn(_))

@@ -6,11 +6,14 @@ use beamspeak_core::{NAME_DOTS, name_dots, voice_level};
 use bevy::prelude::*;
 
 use crate::look::{Dotted, LINE, PLATE, Paint, SYSTEM, YOU, glowing, matte, name_color, part};
+use crate::phone::Phone;
 use crate::world::{Person, Player};
 
 /// How far people move before a step is complete.
 const STRIDE: f32 = 1.1;
 const TURN_RATE: f32 = 10.0;
+/// How high the neck is.
+const NECK: f32 = 1.06;
 
 pub fn plugin(app: &mut App) {
     app.init_resource::<Shared>()
@@ -29,6 +32,7 @@ struct Shared {
     /// The dots of a face that are not lit.
     grid: Handle<Mesh>,
     ring: Handle<Mesh>,
+    device: Handle<Mesh>,
     unlit: Handle<Paint>,
     speaking: Handle<Paint>,
     own: Handle<Paint>,
@@ -46,12 +50,14 @@ impl FromWorld for Shared {
         let head = meshes.add(rounded_slab(FACE, 0.13, 0.16));
         let grid = meshes.add(balls(0.016, face(|_, _| true)));
         let ring = meshes.add(balls(0.045, around));
+        let device = meshes.add(Cuboid::new(0.24, 0.4, 0.035));
         let mut materials = world.resource_mut::<Assets<Paint>>();
         Self {
             torso,
             head,
             grid,
             ring,
+            device,
             unlit: materials.add(glowing(LINE, 0.5)),
             speaking: materials.add(glowing(SYSTEM, 3.0)),
             own: materials.add(glowing(YOU, 1.2)),
@@ -99,7 +105,13 @@ fn merged(meshes: impl Iterator<Item = Mesh>) -> Mesh {
 #[derive(Component)]
 struct Figure {
     body: Entity,
+    head: Entity,
+    /// The phone in their hands.
+    device: Entity,
     ring: Entity,
+    facing: Quat,
+    /// From 0 to 1, how much they are bent over the phone.
+    hunch: f32,
     was_at: Vec3,
     walked: f32,
     /// From 0 to 1, how much they are walking now.
@@ -131,10 +143,26 @@ fn dress(
         let body = commands.spawn(body).id();
         commands.entity(body).with_children(|body| {
             body.spawn(piece(&shared.torso, &skin, 0.54, 0.0));
-            body.spawn(piece(&shared.head, &skin, 1.38, 0.0));
-            body.spawn(piece(&shared.grid, &shared.unlit, 1.38, 0.08));
-            body.spawn(piece(&dots, &lit, 1.38, 0.08));
         });
+        let neck = (Transform::from_xyz(0.0, NECK, 0.0), Visibility::default());
+        let head = commands.spawn(neck).id();
+        commands.entity(head).with_children(|head| {
+            let middle = 1.38 - NECK;
+            head.spawn(piece(&shared.head, &skin, middle, 0.0));
+            head.spawn(piece(&shared.grid, &shared.unlit, middle, 0.08));
+            head.spawn(piece(&dots, &lit, middle, 0.08));
+        });
+        // Its screen faces them.
+        let held = Transform::from_xyz(0.0, 0.8, 0.46).with_rotation(Quat::from_rotation_x(-0.7));
+        let device = commands
+            .spawn((
+                Mesh3d(shared.device.clone()),
+                MeshMaterial3d(shared.own.clone()),
+                held,
+                Visibility::Hidden,
+            ))
+            .id();
+        commands.entity(body).add_children(&[head, device]);
         let ring = commands
             .spawn((
                 Mesh3d(shared.ring.clone()),
@@ -146,7 +174,11 @@ fn dress(
         commands.entity(entity).add_children(&[body, ring]);
         commands.entity(entity).insert(Figure {
             body,
+            head,
+            device,
             ring,
+            facing: Quat::IDENTITY,
+            hunch: 0.0,
             was_at: at.translation,
             walked: 0.0,
             pace: 0.0,
@@ -183,11 +215,13 @@ fn show_speaking(
 /// People turn to where they walk, with a spring in their step.
 fn animate(
     time: Res<Time>,
-    mut people: Query<(&Transform, &mut Figure)>,
+    phone: Res<Phone>,
+    mut people: Query<(&Transform, &mut Figure, &Person, Option<&Player>)>,
     mut bodies: Query<&mut Transform, Without<Figure>>,
+    mut devices: Query<&mut Visibility>,
 ) {
     let seconds = time.delta_secs().max(0.001);
-    for (at, mut figure) in &mut people {
+    for (at, mut figure, person, player) in &mut people {
         let moved = (at.translation - figure.was_at).with_y(0.0);
         figure.was_at = at.translation;
         // Being moved elsewhere is not walking.
@@ -195,6 +229,19 @@ fn animate(
         figure.walked += distance;
         let pace = (distance / seconds / 3.0).min(1.0);
         figure.pace += (pace - figure.pace) * (12.0 * seconds).min(1.0);
+        let on_phone = person.member.on_phone || player.is_some() && phone.is_out();
+        let hunch = if on_phone { 1.0 } else { 0.0 };
+        figure.hunch += (hunch - figure.hunch) * (9.0 * seconds).min(1.0);
+        if let Ok(mut device) = devices.get_mut(figure.device) {
+            device.set_if_neq(match on_phone {
+                true => Visibility::Inherited,
+                false => Visibility::Hidden,
+            });
+        }
+        if let Ok(mut head) = bodies.get_mut(figure.head) {
+            let bent = Quat::from_rotation_x(0.55 * figure.hunch);
+            head.set_if_neq(head.with_rotation(bent));
+        }
         let Ok(mut body) = bodies.get_mut(figure.body) else {
             continue;
         };
@@ -202,8 +249,9 @@ fn animate(
             // Never so far that nobody can tell who they are.
             let facing = Quat::from_rotation_y(moved.normalize().x * 0.75);
             let progress = (TURN_RATE * seconds).min(1.0);
-            body.rotation = body.rotation.slerp(facing, progress);
+            figure.facing = figure.facing.slerp(facing, progress);
         }
+        body.rotation = figure.facing * Quat::from_rotation_x(0.28 * figure.hunch);
         let step = figure.walked / STRIDE * std::f32::consts::PI;
         body.translation.y = step.sin().abs() * 0.09 * figure.pace;
     }

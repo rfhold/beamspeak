@@ -63,7 +63,7 @@ impl BeamSpeak {
         let message = self.message.read(cx);
         let (value, caret) = (message.value(), message.cursor());
         let typed = open_mention(value.get(..caret)?)?;
-        let found = self.state.as_ref()?.suggest(typed);
+        let found = self.in_view()?.suggest(typed);
         let is_open = !self.completion.dismissed && !found.is_empty();
         is_open.then(|| (typed.to_string(), found))
     }

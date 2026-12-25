@@ -24,7 +24,7 @@ use crate::Shared;
 use crate::gateway::Tunnel;
 use crate::history::{self, Keep};
 use crate::hub::{Hub, Member, Outbox, Queues, encode};
-use crate::people::{Principal, is_private};
+use crate::people::{People, Principal, is_private};
 use crate::talk::{Talker, check_text, or_unsaved};
 use crate::trust::Admitted;
 
@@ -268,6 +268,7 @@ async fn login(
     Ok(Some(Client {
         talker: Talker { member, shared },
         scopes: BTreeSet::new(),
+        people: HashMap::new(),
         voice_scope: None,
         tunnels: HashMap::new(),
         key,
@@ -291,6 +292,8 @@ fn is_ours(address: &str, public: &[String], local: SocketAddr) -> bool {
 struct Client {
     talker: Talker,
     scopes: BTreeSet<String>,
+    /// Who else is in the private ones among those.
+    people: HashMap<String, People>,
     /// Where they are in voice.
     voice_scope: Option<String>,
     /// Connections to other servers.
@@ -307,6 +310,9 @@ impl Drop for Client {
         let mut hub = self.talker.shared.hub.lock().unwrap();
         for scope in &self.scopes {
             hub.leave(scope, &self.talker.member.id);
+        }
+        if let Some(scope) = &self.voice_scope {
+            self.tell_call(&hub, scope);
         }
         hub.disconnect(&self.talker.member.id);
         drop(hub);
@@ -400,8 +406,18 @@ impl Client {
             }
             Body::DirectsRequest(_) => {
                 let directs = self.talker.directs().await?;
+                let hub = self.talker.shared.hub.lock().unwrap();
+                let calls = directs.iter().map(|it| hub.call(&it.scope));
+                let calls: Vec<_> = calls.filter(|it| !it.talking.is_empty()).collect();
+                drop(hub);
                 let list = Body::DirectList(pb::DirectList { directs });
                 self.talker.member.outbox.send(0, list);
+                for call in calls {
+                    self.talker.member.outbox.send(0, Body::DirectCall(call));
+                }
+            }
+            Body::DirectRead(pb::DirectRead { scope, number }) => {
+                self.talker.read(&scope, number).await?;
             }
             Body::KeepPublish(update) => {
                 self.check_there(&update.scope)?;
@@ -427,6 +443,7 @@ impl Client {
                     hub.leave(&scope, id);
                     if self.voice_scope.as_ref() == Some(&scope) {
                         self.voice_scope = None;
+                        self.tell_call(&hub, &scope);
                         // Their connection stays, as they may be on their way
                         // to another scope.
                         self.place(hub);
@@ -468,13 +485,16 @@ impl Client {
                 let previous = self.voice_scope.replace(scope.clone());
                 if let Some(previous) = previous.filter(|previous| *previous != scope) {
                     hub.stop_voice(&previous, id);
+                    self.tell_call(&hub, &previous);
                 }
+                self.tell_call(&hub, &scope);
                 self.place(hub);
                 Ok(())
             }
             Body::VoiceStop(_) => {
                 if let Some(scope) = self.voice_scope.take() {
                     hub.stop_voice(&scope, id);
+                    self.tell_call(&hub, &scope);
                 }
                 drop(hub);
                 if let Some(relay) = &shared.relay {
@@ -502,6 +522,10 @@ impl Client {
             return refuse("too_many_scopes", "leave another scope first");
         }
         self.talker.check_entry(&scope).await?;
+        if is_private(&scope) {
+            let people = self.talker.people(&scope).await?;
+            self.people.insert(scope.clone(), people);
+        }
         // Held to the end, so that no message comes before the event. Without
         // the store, they can at least talk.
         let mut history = self.talker.history(&scope).await.unwrap_or_default();
@@ -518,6 +542,13 @@ impl Client {
         }
         self.scopes.insert(scope);
         Ok(())
+    }
+
+    /// Tells the people of a conversation who is in voice there.
+    fn tell_call(&self, hub: &Hub, scope: &str) {
+        if let Some(people) = self.people.get(scope) {
+            hub.tell_people(people, Body::DirectCall(hub.call(scope)));
+        }
     }
 
     fn check_there(&self, scope: &str) -> Result<(), Refusal> {

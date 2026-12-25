@@ -48,6 +48,8 @@ message Envelope {
     Direct direct = 48;
     DirectsRequest directs_request = 49;
     DirectList direct_list = 50;
+    DirectRead direct_read = 51;
+    DirectCall direct_call = 52;
   }
 }
 
@@ -181,6 +183,24 @@ message Direct {
   string scope = 1;
   // Including the recipient.
   repeated Person people = 2;
+  // The number of the latest message that is kept, and of the latest that the
+  // recipient has read. Zero for none.
+  uint64 newest = 3;
+  uint64 read = 4;
+}
+
+// The sender has read a conversation up to this message. Passed on to all of
+// their connections.
+message DirectRead {
+  string scope = 1;
+  uint64 number = 2;
+}
+
+// Who is in voice in a conversation now, by handle. Reaches everyone in it,
+// wherever they are.
+message DirectCall {
+  string scope = 1;
+  repeated string talking = 2;
 }
 
 // Asks for all conversations of the sender. Answered with one DirectList. Later
@@ -350,6 +370,8 @@ message SpatialUpdate {
   Vector3 position = 2;
   Quaternion orientation = 3;
   uint64 sequence = 4;
+  // Whether they are looking at their phone, for others to see.
+  bool on_phone = 5;
 }
 
 message SpatialEvent {
@@ -358,6 +380,7 @@ message SpatialEvent {
   Vector3 position = 3;
   Quaternion orientation = 4;
   uint64 sequence = 5;
+  bool on_phone = 6;
 }
 
 // May be repeated with the same stream to change the volume.

@@ -1,19 +1,21 @@
 //! Where you are, where you can go, and your own voice.
 
-use beamspeak_core::{State, Status};
+use beamspeak_core::{Member, State, Status, is_direct};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Context, Div, ElementId, FontWeight, Stateful, TestSupportExt, div, px};
+use gpui_kit::{
+    AnyElement, App, Context, Div, ElementId, FontWeight, Stateful, TestSupportExt, div, px,
+};
 
 use crate::app::{BeamSpeak, View};
 use crate::assets::Glyph;
-use crate::dots::activity;
+use crate::dots::{activity, levels};
 use crate::mention::mark;
 use crate::people::avatar;
-use crate::theme::{bright, lit, you};
+use crate::theme::{bright, lit, system, you};
 
 impl BeamSpeak {
     pub(crate) fn sidebar(
@@ -100,7 +102,8 @@ impl BeamSpeak {
         let muted = theme.muted_foreground;
         let channels = self.channels_of(&state.server);
         let channels = channels.iter().enumerate().map(|(index, name)| {
-            let current = *name == state.channel && self.view == View::Chat;
+            let shown = self.view == View::Chat && self.phone.is_none();
+            let current = *name == state.channel && shown;
             let target = name.clone();
             let called = state.mentioned.contains(name);
             place(("channel", index), Glyph::Hash, name, current, cx)
@@ -123,6 +126,51 @@ impl BeamSpeak {
                     .appearance(false)
                     .prefix(Icon::new(Glyph::Plus).small().text_color(muted)),
             )
+            .children(self.direct_list(state, cx))
+    }
+
+    /// The user's private conversations, and a way to begin one.
+    fn direct_list(&self, state: &State, cx: &mut Context<Self>) -> Option<Div> {
+        if !state.has_directs {
+            return None;
+        }
+        let muted = cx.theme().muted_foreground;
+        let shown = self.phone.as_ref().filter(|_| self.view == View::Chat);
+        let directs = state.listed_directs().into_iter().enumerate();
+        let directs = directs.map(|(index, (scope, direct))| {
+            let name = direct.name();
+            let person = Member {
+                name: name.clone(),
+                ..Default::default()
+            };
+            let current = shown.is_some_and(|phone| phone.channel == *scope);
+            let face = avatar(&person, px(18.), cx).into_any_element();
+            let sign = if !direct.talking.is_empty() {
+                Some(levels(self.seconds()).into_any_element())
+            } else {
+                let pip = div().flex_none().size(px(8.)).rounded_full().bg(system());
+                direct.is_unread().then(|| pip.into_any_element())
+            };
+            let target = scope.clone();
+            row(("direct", index), face, &name, current, cx)
+                .when(sign.is_some(), |row| {
+                    row.text_color(bright()).child(div().flex_1())
+                })
+                .children(sign)
+                .on_click(cx.listener(move |this, _, _, cx| this.show_direct(&target, cx)))
+                .test_support()
+        });
+        let directs: Vec<_> = directs.collect();
+        let heading = div().pt_3().px_2().pb_1().text_sm().text_color(muted);
+        let section = v_flex().gap_0p5().child(heading.child("Private"));
+        Some(
+            section.children(directs).child(
+                Input::new(&self.new_person)
+                    .aria_label("Write to someone in private, by name")
+                    .appearance(false)
+                    .prefix(Icon::new(Glyph::Plus).small().text_color(muted)),
+            ),
+        )
     }
 
     /// Leads owners to what they manage.
@@ -199,6 +247,10 @@ impl BeamSpeak {
                     .then(|| activity(6, self.seconds())),
             );
         if !voice.in_voice {
+            // A conversation has its own button.
+            if self.phone.is_some() {
+                return panel.child(myself);
+            }
             return panel.child(myself).child(
                 Button::new("voice")
                     .primary()
@@ -215,25 +267,33 @@ impl BeamSpeak {
         } else {
             (Glyph::Mic, "Mute")
         };
-        let elsewhere = (voice.server != state.server).then(|| {
+        let in_call = is_direct(&voice.channel);
+        let in_view = match &self.phone {
+            Some(phone) if in_call => phone.channel == voice.channel,
+            _ => !in_call,
+        };
+        let elsewhere = (voice.server != state.server || !in_view).then(|| {
             let name = self.site(&voice.server).map_or("", |site| &site.name);
-            let there = voice.server.clone();
+            let (glyph, place) = match in_call {
+                true => (Glyph::Call, voice.title()),
+                false => (Glyph::Voice, format!("{name} #{}", voice.channel)),
+            };
             v_flex()
                 .gap_2()
                 .child(
                     Button::new("return")
-                        .icon(Glyph::Voice)
-                        .label(format!("{name} #{}", voice.channel))
+                        .icon(glyph)
+                        .label(place)
                         .tooltip("Go there")
-                        .on_click(cx.listener(move |this, _, _, cx| this.show(&there, cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.go_to_voice(cx))),
                 )
-                .child(
+                .children(self.phone.is_none().then(|| {
                     Button::new("talk-here")
                         .label("Talk here")
                         .tooltip("Moves your voice to this server")
                         .disabled(!state.is_online())
-                        .on_click(cx.listener(|this, _, _, _| this.talk_here())),
-                )
+                        .on_click(cx.listener(|this, _, _, _| this.talk_here()))
+                }))
         });
         panel.child(myself).children(elsewhere).child(
             h_flex()
@@ -276,10 +336,22 @@ fn place(
     current: bool,
     cx: &App,
 ) -> Stateful<Div> {
+    let icon = Icon::new(glyph).small();
+    let icon = icon.when(current, |icon| icon.text_color(you()));
+    row(id, icon.into_any_element(), name, current, cx)
+}
+
+/// The same with any picture in front.
+fn row(
+    id: impl Into<ElementId>,
+    icon: AnyElement,
+    name: &str,
+    current: bool,
+    cx: &App,
+) -> Stateful<Div> {
     let theme = cx.theme();
     let (hover, panel) = (theme.accent, theme.sidebar);
     let label = div().min_w_0().truncate().child(name.to_string());
-    let icon = Icon::new(glyph).small();
     let row = h_flex()
         .id(id)
         .relative()
@@ -294,7 +366,7 @@ fn place(
         row.text_color(bright())
             .font_weight(FontWeight::MEDIUM)
             .child(lit())
-            .child(plated(div()).child(icon.text_color(you())))
+            .child(plated(div()).child(icon))
             .child(plated(label).px_1p5())
     } else {
         row.text_color(theme.muted_foreground)

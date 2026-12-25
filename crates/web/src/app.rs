@@ -7,7 +7,7 @@ use beamspeak_browser::{
     Config, Engine, SignIn, Standing, leave, load_alias, load_identity, look_up, parse_hex,
     returned, save_alias, window,
 };
-use beamspeak_core::{Client, Identity, Status, TICK, hex, parse_server};
+use beamspeak_core::{Client, Identity, Status, TICK, hex, is_direct, parse_server};
 use beamspeak_tower::{CHANNEL, LAYOUT, Layout};
 use gloo_timers::callback::{Interval, Timeout};
 use wasm_bindgen::JsCast;
@@ -70,6 +70,14 @@ impl Handle {
         };
         on_submit("connect", |app| app.connect(None));
         on_submit("new-channel", Self::enter_channel);
+        on_submit("new-direct", |app| {
+            let people = page::take("person");
+            let people = people
+                .split([' ', ','])
+                .map(String::from)
+                .collect::<Vec<_>>();
+            app.write_to(&people);
+        });
         on_submit("composer", Self::say);
         on_submit("redeem", |app| {
             let invite = page::take("invite-link");
@@ -115,10 +123,21 @@ impl Handle {
             app.update(|client| client.set_voice(true))
         });
         on("return", "click", |app| {
-            let server = app.0.borrow().page.talking_at();
-            app.show(&server);
+            let place = app.0.borrow().page.talking_at();
+            if let Some((server, channel)) = place {
+                if !is_direct(&channel) {
+                    app.show(&server, &channel);
+                    return;
+                }
+                if server != app.0.borrow().page.server() {
+                    let lobby = app.0.borrow().page.lobby(&server);
+                    app.show(&server, &lobby);
+                }
+                app.show_direct(&channel);
+            }
         });
         on("mute", "click", Self::toggle_mute);
+        on("call", "click", Self::toggle_call);
         let app = self.clone();
         menu::on_choose("microphone", move |id| {
             menu::choose("microphone", &id);
@@ -130,7 +149,12 @@ impl Handle {
         menu::on_choose("keep", move |choice| {
             let limit = app.0.borrow().page.chosen_limit(&choice);
             if let Some(limit) = limit {
-                app.update(|client| client.set_keep(limit));
+                // As the user saw it: it must never affect another place.
+                let private = app.0.borrow().page.is_private();
+                app.update(|client| match private {
+                    true => client.set_direct_keep(limit),
+                    false => client.set_keep(limit),
+                });
             }
         });
         on("text", "input", |app| {
@@ -156,7 +180,7 @@ impl Handle {
             app.0.borrow().page.scroll_to_latest();
         });
 
-        for id in ["voice", "mute", "send", "latest"] {
+        for id in ["voice", "mute", "call", "send", "latest"] {
             // Whoever is typing can go on.
             listen(id, "mousedown", |event: Event| event.prevent_default());
         }
@@ -174,9 +198,22 @@ impl Handle {
             app.join(&button.get_attribute("data-channel").unwrap_or_default());
         });
         on_button("strip", |app, button| {
-            app.show(&button.get_attribute("data-server").unwrap_or_default());
+            let server = button.get_attribute("data-server").unwrap_or_default();
+            let lobby = app.0.borrow().page.lobby(&server);
+            app.show(&server, &lobby);
         });
-        on_button("logs", |app, _| app.update(Client::load_earlier));
+        on_button("directs", |app, button| {
+            app.show_direct(&button.get_attribute("data-scope").unwrap_or_default());
+        });
+        on_button("people", |app, button| {
+            app.write_to(&[button.get_attribute("data-handle").unwrap_or_default()]);
+        });
+        on_button("logs", |app, _| {
+            app.update(|client| match client.phone() {
+                Some(_) => client.load_earlier_direct(),
+                None => client.load_earlier(),
+            });
+        });
         on_button("server-list", Self::manage_server);
         on_button("roster-lists", |app, button| {
             if let Some(link) = button.get_attribute("data-link") {
@@ -308,15 +345,36 @@ impl Handle {
 
     fn join(&self, channel: &str) {
         self.turn_to(View::Chat);
-        self.update(|client| client.join(channel));
+        self.update(|client| {
+            client.close_direct();
+            client.join(channel);
+        });
         page::focus("text");
     }
 
-    /// Goes to the server at this URL.
-    fn show(&self, server: &str) {
+    /// Goes to the private conversation with this scope.
+    fn show_direct(&self, scope: &str) {
         self.turn_to(View::Chat);
-        let channel = self.0.borrow().page.lobby(server);
-        self.update(|client| client.show(server, &channel));
+        self.update(|client| client.show_direct(scope));
+        page::focus("text");
+    }
+
+    /// Goes to the private conversation with these people, once the server has
+    /// found them.
+    fn write_to(&self, people: &[String]) {
+        self.turn_to(View::Chat);
+        self.update(|client| {
+            // The channel is where it says if there is no such person.
+            client.close_direct();
+            client.open_direct(people);
+        });
+        page::focus("text");
+    }
+
+    /// Goes to a channel of the server at this URL.
+    fn show(&self, server: &str, channel: &str) {
+        self.turn_to(View::Chat);
+        self.update(|client| client.show(server, channel));
         page::focus("text");
     }
 
@@ -369,16 +427,33 @@ impl Handle {
     }
 
     fn say(&self) {
+        // As the user saw it: private words must never get into a channel.
+        let private = self.0.borrow().page.is_private();
         let text = self.0.borrow().page.take_message();
         if let Some(text) = text {
-            self.update(|client| client.say(&text));
+            self.update(|client| match private {
+                true => client.say_direct(&text),
+                false => client.say(&text),
+            });
         }
     }
 
     fn toggle_voice(&self) {
         self.update(|client| {
             let in_voice = !client.voice().in_voice && client.state().is_online();
-            client.set_voice(in_voice);
+            if in_voice && client.phone().is_some() {
+                client.set_call(true);
+            } else {
+                client.set_voice(in_voice);
+            }
+        });
+    }
+
+    /// Joins voice in the private conversation in view, or leaves it.
+    fn toggle_call(&self) {
+        self.update(|client| {
+            let there = client.phone().is_some_and(|phone| phone.in_voice);
+            client.set_call(!there);
         });
     }
 
@@ -435,10 +510,14 @@ impl App {
         }
         // Fails only without an engine.
         let changed = engine.state.has_changed().unwrap_or(false)
-            || engine.voice.has_changed().unwrap_or(false);
+            || engine.voice.has_changed().unwrap_or(false)
+            || engine.phone.has_changed().unwrap_or(false);
         if changed || self.page.is_blank() {
             let state = engine.state.borrow_and_update().clone();
-            self.page.show(&state, &engine.voice.borrow_and_update());
+            let phone = engine.phone.borrow_and_update().clone();
+            let voice = engine.voice.borrow_and_update();
+            self.page.show(&state, &voice, phone.as_ref());
+            drop(voice);
             match state.status {
                 Status::Online => self.sign_in = false,
                 Status::SignIn(_) if std::mem::take(&mut self.sign_in) => sign_in(engine),

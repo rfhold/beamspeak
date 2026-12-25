@@ -398,6 +398,18 @@ impl Hub {
         }
     }
 
+    /// Who is in voice in a conversation.
+    pub fn call(&self, scope: &str) -> pb::DirectCall {
+        let members = self.scopes.get(scope).into_iter();
+        let members = members.flat_map(|scope| scope.members.values());
+        let talking = members.filter(|it| it.stream_id.is_some());
+        let talking: BTreeSet<_> = talking.map(|it| it.handle.clone()).collect();
+        pb::DirectCall {
+            scope: scope.into(),
+            talking: talking.into_iter().collect(),
+        }
+    }
+
     /// Tells everyone in a scope what it keeps.
     pub fn tell_keep(&self, event: &pb::KeepEvent, is_owner: impl Fn(&Member) -> bool) {
         let members = self.scopes.get(&event.scope).into_iter();
@@ -453,6 +465,7 @@ impl Hub {
             position: update.position,
             orientation: update.orientation,
             sequence: update.sequence,
+            on_phone: update.on_phone,
         };
         member.pose = Some(event.clone());
         self.scopes[&update.scope].tell_others(id, Body::SpatialEvent(event));

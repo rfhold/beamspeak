@@ -4,7 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use beamspeak_core::{
-    Chat, Entry, Identity, Keep, Limit, Member, OpenInvite, Person, Roster, Session, State, Status,
+    Chat, Direct, Entry, Identity, Keep, Limit, Member, OpenInvite, Person, Roster, Session, State,
+    Status,
 };
 use beamspeak_desktop::{Icons, Start, Update};
 use beamspeak_tower::Layout;
@@ -100,6 +101,7 @@ fn main() -> gpui_kit::Result<()> {
         ("quiet", 1080., Some(quiet)),
         ("limits", 1080., Some(state.clone())),
         ("mentions", 1080., Some(state.clone())),
+        ("private", 1080., Some(state.clone())),
         ("offline", 640., Some(offline)),
         ("members", 1080., Some(owner.clone())),
         ("elsewhere", 1080., Some(elsewhere)),
@@ -118,6 +120,7 @@ fn state() -> State {
     let session = Session::new(Identity::from_seed([7; 32]), None);
     let member = |name: &str, in_voice, speaking| Member {
         name: name.into(),
+        handle: name.into(),
         in_voice,
         speaking,
         ..Default::default()
@@ -134,6 +137,23 @@ fn state() -> State {
         handle: "Robin".into(),
         mentioned: ["music".to_string()].into(),
         writers: ["Zoe", "Robin/helper", "Zack"].map(String::from).into(),
+        has_directs: true,
+        directs: [
+            ("direct/1", "Ann", 0, false),
+            ("direct/2", "Zoe", 1, false),
+            ("direct/3", "Robin/helper", 0, true),
+        ]
+        .map(|(scope, person, newest, talking)| {
+            let people = vec![person.to_string()];
+            let direct = Direct {
+                talking: if talking { people.clone() } else { Vec::new() },
+                people,
+                newest,
+                ..Default::default()
+            };
+            (scope.to_string(), direct)
+        })
+        .into(),
         in_voice: true,
         speaking: true,
         audio: "microphone live".into(),
@@ -183,7 +203,17 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
             server: HOME.into(),
             ..state.clone()
         };
+        let mut channel = "lobby";
+        let phone = path.ends_with("private.png").then(|| {
+            channel = "direct/1";
+            let mut phone = state.clone();
+            phone.channel = channel.into();
+            phone.in_voice = false;
+            phone.members.clear();
+            Box::new(phone)
+        });
         let _ = updates.unbounded_send(Update::State(Box::new(state), Box::new(voice)));
+        let _ = updates.unbounded_send(Update::Phone(phone));
         for (index, (name, text)) in (0..).zip(CHAT) {
             let entry = Entry::Message {
                 name: name.into(),
@@ -191,7 +221,7 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
                 timestamp_ms: 1_800_000_000_000 + index * 60_000,
                 mentions: text.contains("**@robin").then(|| "Robin".into()),
             };
-            let channel = "lobby".into();
+            let channel = channel.into();
             let server = server.clone();
             let _ = updates.unbounded_send(Update::Chat(Chat {
                 server,

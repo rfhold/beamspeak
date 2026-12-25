@@ -214,8 +214,20 @@ async fn serve(args: Args, store: Option<Store>) -> Result<()> {
     if layout.is_some() && store.is_none() {
         println!("no store: changes to the tower are lost when this stops");
     }
-    let on_change = layout.is_some().then(|| lead_to(args.neighbors.clone()));
-    let neighbors = args.neighbors;
+    let mut neighbors = args.neighbors;
+    let mut trusted_gateways = args.trusted_gateways;
+    // Private conversations are a second connection, which clients open through
+    // the server itself.
+    if store.is_some() && !args.accounts.is_empty() {
+        let own = public_url.clone();
+        let own = own.unwrap_or_else(|| format!("ws://{}", args.addr));
+        let closed = members.is_some() || !matches!(trust, Trust::Anyone);
+        if closed || !trusted_gateways.is_empty() {
+            trusted_gateways.extend(beamspeak_protocol::address(&own));
+        }
+        neighbors.push(own);
+    }
+    let on_change = layout.is_some().then(|| lead_to(neighbors.clone()));
     let voice_address = args.voice_address.unwrap_or_else(own_address);
     let voice_port = args.voice_port.unwrap_or(args.addr.port());
     let gateway_port = args.gateway_port.or_else(|| match voice_port {
@@ -250,7 +262,7 @@ async fn serve(args: Args, store: Option<Store>) -> Result<()> {
         addresses: args.addresses,
         ice_servers: args.ice_servers,
         gateway: (layout.is_some() || !gateway.neighbors.is_empty()).then_some(gateway),
-        trusted_gateways: (!args.trusted_gateways.is_empty()).then_some(args.trusted_gateways),
+        trusted_gateways: (!trusted_gateways.is_empty()).then_some(trusted_gateways),
         objects: layout.as_ref().map(tower_objects).unwrap_or_default(),
         owners: args.owners.iter().copied().collect(),
         on_change,

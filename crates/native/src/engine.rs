@@ -55,6 +55,10 @@ pub struct Engine {
     pub state: watch::Receiver<State>,
     /// See [`Client::voice`].
     pub voice: watch::Receiver<State>,
+    /// See [`Client::phone`].
+    pub phone: watch::Receiver<Option<State>>,
+    /// See [`Client::call`].
+    pub call: watch::Receiver<Option<State>>,
     pub chat: mpsc::UnboundedReceiver<Chat>,
     /// People on the servers being visited.
     pub guests: watch::Receiver<Vec<Guest>>,
@@ -81,6 +85,8 @@ impl Engine {
         }
         let (state_sender, state) = watch::channel(client.state().clone());
         let (voice_sender, voice) = watch::channel(client.voice().clone());
+        let (phone_sender, phone) = watch::channel(None);
+        let (call_sender, call) = watch::channel(None);
         let (chat_sender, chat) = mpsc::unbounded_channel();
         let (guests_sender, guests) = watch::channel(Vec::new());
         let (access_sender, access) = watch::channel(BTreeMap::new());
@@ -117,6 +123,8 @@ impl Engine {
             client,
             state: state_sender,
             voice: voice_sender,
+            phone: phone_sender,
+            call: call_sender,
             chat: chat_sender,
             guests: guests_sender,
             access: access_sender,
@@ -127,6 +135,7 @@ impl Engine {
             links: HashMap::new(),
             mixer,
             wanted,
+            told: None,
         };
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -154,6 +163,8 @@ impl Engine {
         Ok(Self {
             state,
             voice,
+            phone,
+            call,
             chat,
             guests,
             access,
@@ -218,6 +229,8 @@ struct Driver {
     client: Client,
     state: watch::Sender<State>,
     voice: watch::Sender<State>,
+    phone: watch::Sender<Option<State>>,
+    call: watch::Sender<Option<State>>,
     chat: mpsc::UnboundedSender<Chat>,
     guests: watch::Sender<Vec<Guest>>,
     access: watch::Sender<BTreeMap<String, Status>>,
@@ -227,6 +240,8 @@ struct Driver {
     links: HashMap<u64, mpsc::Sender<LinkCommand>>,
     mixer: Arc<Mutex<Mixer>>,
     wanted: std::sync::mpsc::Sender<Wanted>,
+    /// What the audio thread was told last.
+    told: Option<Wanted>,
 }
 
 impl Driver {
@@ -359,7 +374,7 @@ impl Driver {
     }
 
     /// Shares the new state with everyone who depends on it.
-    fn publish(&self) {
+    fn publish(&mut self) {
         // Outside of the lock, which the audio thread needs.
         let gains = self.client.gains();
         self.mixer.lock().unwrap().set_gains(gains);
@@ -367,16 +382,19 @@ impl Driver {
         share(&self.access, &self.client.access());
         share(&self.guests, &self.client.guests());
         share(&self.state, self.client.state());
+        share(&self.phone, &self.client.phone().cloned());
+        share(&self.call, &self.client.call().cloned());
         let state = self.client.voice();
-        let wanted = |state: &State| Wanted {
-            in_voice: state.in_voice,
+        share(&self.voice, state);
+        let wanted = Wanted {
+            in_voice: self.client.is_talking(),
             muted: state.muted,
             captions: state.captioning,
         };
-        if wanted(&self.voice.borrow()) != wanted(state) {
-            let _ = self.wanted.send(wanted(state));
+        if self.told != Some(wanted) {
+            self.told = Some(wanted);
+            let _ = self.wanted.send(wanted);
         }
-        share(&self.voice, state);
     }
 
     /// Connects to the server after `delay`.

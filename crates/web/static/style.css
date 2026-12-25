@@ -105,12 +105,14 @@ a:hover { color: var(--bright); }
 .icon.mic-off { --icon: url(icons/mic-off.svg); }
 .icon.voice { --icon: url(icons/audio-lines.svg); }
 .icon.hang-up { --icon: url(icons/phone-off.svg); }
+.icon.message { --icon: url(icons/message-circle.svg); }
+.icon.call { --icon: url(icons/phone.svg); }
 .icon.failed { --icon: url(icons/triangle-alert.svg); color: var(--failed); }
 
 /* Dots: the name, and a field that lights up where you are. */
 .wordmark { display: block; width: 318px; height: 42px; background: var(--you); mask: url(icons/wordmark.svg) center / contain no-repeat; }
-#channels [aria-current], #managing button[aria-current="page"] { position: relative; isolation: isolate; color: var(--bright); }
-#channels [aria-current]::before, #managing button[aria-current="page"]::before {
+#places [aria-current], #managing button[aria-current="page"] { position: relative; isolation: isolate; color: var(--bright); }
+#places [aria-current]::before, #managing button[aria-current="page"]::before {
   content: ""; position: absolute; z-index: -1; inset: 0; border-left: 3px solid var(--you); border-radius: 2px;
   background: radial-gradient(circle, rgb(from var(--you) r g b / 0.62) 1px, transparent 1.35px) 3px 0 / 6px 6px;
   mask: linear-gradient(90deg, #000, transparent 62%);
@@ -199,21 +201,26 @@ i.busy::after { content: none; }
 #status.refused::before { background: var(--failed); }
 
 #places { flex: 1; min-height: 0; overflow-y: auto; padding: 0.5rem; }
-#channels { display: grid; gap: 2px; }
-#channels button { width: 100%; height: 34px; gap: 0.4rem; justify-content: start; padding: 0 0.5rem; font-size: 1rem; color: var(--muted); background: none; border: 0; }
-#channels span { line-height: 1.4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#channels button:hover { color: var(--bright); background: var(--hover); }
-#channels [aria-current], #channels [aria-current]:hover { background: none; }
-#channels [aria-current] .icon { color: var(--you); }
+#places ul { display: grid; gap: 2px; }
+#places ul button { width: 100%; height: 34px; gap: 0.4rem; justify-content: start; padding: 0 0.5rem; font-size: 1rem; color: var(--muted); background: none; border: 0; }
+#places ul span { line-height: 1.4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#places ul button:hover { color: var(--bright); background: var(--hover); }
+#places ul [aria-current], #places ul [aria-current]:hover { background: none; }
+#places ul [aria-current] .icon { color: var(--you); }
 /* Keeps the words readable over the dots. */
-#channels [aria-current] span, #managing button[aria-current="page"] span { padding: 1px 6px; margin-left: -6px; border-radius: 5px; background: var(--panel); }
-#channels .icon, #new-channel .icon { width: 0.875rem; height: 0.875rem; color: var(--faint); }
-#new-channel { display: flex; align-items: center; padding-left: 10px; }
+#places ul [aria-current] span, #managing button[aria-current="page"] span { padding: 1px 6px; margin-left: -6px; border-radius: 5px; background: var(--panel); }
+#places .icon { width: 0.875rem; height: 0.875rem; color: var(--faint); }
+#places form { display: flex; align-items: center; padding-left: 10px; }
 /* Bare until it is used; the caret shows that it has focus. */
-#new-channel input { padding: 0 6px; background: none; border: 0; outline: 0; }
+#places form input { padding: 0 6px; background: none; border: 0; outline: 0; }
 
-#channels .mark { flex: none; margin-left: auto; padding: 0 0.4rem; border-radius: 6px; background: var(--you); color: #000; font: 500 0.75rem/1.25rem Noto Sans, system-ui, sans-serif; }
-#channels .mark::before { content: "@"; }
+#places ul .mark { flex: none; margin-left: auto; padding: 0 0.4rem; border-radius: 6px; background: var(--you); color: #000; font: 500 0.75rem/1.25rem Noto Sans, system-ui, sans-serif; }
+#places ul .mark::before { content: "@"; }
+#private { margin-top: 0.75rem; }
+#private h2 { padding: 0 0.5rem 0.25rem; font-size: 0.875rem; font-weight: 400; color: var(--muted); }
+#directs .avatar { width: 24px; height: 24px; padding: 2px; border: 0; border-radius: 7px; }
+#directs .unread { color: var(--bright); }
+#directs .pip { flex: none; width: 8px; height: 8px; margin-left: auto; border-radius: 50%; background: var(--system); }
 #managing { flex: none; padding: 0.5rem; border-top: 1px solid var(--border); }
 #managing button { width: 100%; height: 34px; gap: 0.6rem; justify-content: start; padding: 0 0.5rem 0 0.75rem; font-size: 1rem; color: var(--muted); background: none; border: 0; }
 #managing button:hover { color: var(--bright); background: var(--hover); }
@@ -264,6 +271,9 @@ i.busy::after { content: none; }
 #kept { margin-left: auto; flex: none; font-size: 0.875rem; color: var(--muted); }
 #keep { margin-left: auto; flex: none; }
 #keep button { min-width: 10.5rem; }
+#call { flex: none; margin-left: auto; }
+:is(#keep, #kept):not([hidden]) ~ #call { margin-left: 0.5rem; }
+#call .icon { color: inherit; }
 /* It is at the bottom. */
 #microphone { min-width: 0; }
 #microphone ul { top: auto; bottom: calc(100% + 4px); right: auto; left: 0; max-width: min(24rem, 90vw); }
@@ -277,6 +287,10 @@ i.busy::after { content: none; }
 #trouble { flex: 1; min-width: 0; }
 #redeem { flex: 1; display: flex; gap: 0.5rem; }
 #redeem button { flex: none; }
+#people li button { flex: none; width: 1.75rem; height: 1.75rem; margin-left: auto; padding: 0; color: var(--muted); background: none; border: 0; }
+#people li button:hover { color: var(--bright); background: var(--hover); }
+#people li i + button, #people li i + .unseen + button { margin-left: 0; }
+@media (hover: hover) { #people li:not(:hover) button:not(:focus-visible) { opacity: 0; } }
 #people li.speaking { color: var(--system); }
 
 #notice.refused { --note: var(--failed); }
@@ -382,8 +396,10 @@ i.busy::after { content: none; }
   #strip .unread::before { width: 8px; height: 5px; }
   #place { background: var(--panel); }
   #places { order: 1; flex: none; display: flex; align-items: center; overflow-x: auto; background: var(--panel); }
-  #channels { display: flex; }
-  #new-channel input { width: 9rem; }
+  #places ul { display: flex; }
+  #private { display: flex; align-items: center; margin: 0; border-left: 1px solid var(--border); }
+  #private[hidden], #private h2 { display: none; }
+  #places form input { width: 9rem; }
   #people { order: 2; width: auto; display: flex; gap: 0.8rem; overflow-x: auto; padding: 0 1rem; border-left: 0; border-block: 1px solid var(--border); }
   #people h2 { flex: none; }
   #people ul { display: flex; gap: 0.9rem; }
@@ -395,7 +411,9 @@ i.busy::after { content: none; }
   .managed li div { flex-basis: 60%; }
   #return { grid-column: 1 / -1; }
   #chat header { height: auto; padding: 0.4rem 1rem; }
-  #chat header > :not(#keep, #kept), #chat header:has(> #keep[hidden]):has(> #kept[hidden]) { display: none; }
+  #chat header > :not(#keep, #kept, #call), #chat header:has(> #keep[hidden]):has(> #kept[hidden]):has(> #call[hidden]) { display: none; }
+  /* The strips mark the channel in view, but a conversation may be out of sight there. */
+  #chat header:has(> .message) > :is(#kind, #title) { display: block; }
   #managing { order: 4; display: flex; background: var(--panel); }
   #controls { order: 4; grid-template-columns: 1fr auto; align-items: center; padding-block: 0.5rem; background: var(--panel); }
   #microphone { grid-row: 2; grid-column: 1 / -1; }

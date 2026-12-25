@@ -25,8 +25,23 @@ use crate::theme::{bright, name_color, system, you};
 const SEND_SIZE: f32 = 36.75;
 
 impl BeamSpeak {
-    pub(crate) fn chat(&self, state: &State, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(crate) fn chat(
+        &self,
+        main: &State,
+        voice: &State,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let theme = cx.theme();
+        let state = self.phone.as_ref().unwrap_or(main);
+        let (glyph, count) = match self.phone {
+            Some(_) => (Glyph::Message, "Private".into()),
+            None => (Glyph::Hash, state.head_count()),
+        };
+        // Without the server, there is no conversation either.
+        let troubled = match main.status.trouble() {
+            Some(_) => main,
+            None => state,
+        };
         let heading = h_flex()
             .h(px(60.))
             .flex_none()
@@ -34,7 +49,7 @@ impl BeamSpeak {
             .gap_2()
             .border_b_1()
             .border_color(theme.border)
-            .child(Icon::new(Glyph::Hash).text_color(theme.muted_foreground))
+            .child(Icon::new(glyph).text_color(theme.muted_foreground))
             .child(
                 div()
                     .min_w_0()
@@ -42,7 +57,7 @@ impl BeamSpeak {
                     .text_lg()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(bright())
-                    .child(state.channel.clone()),
+                    .child(state.title()),
             )
             .child(
                 div()
@@ -50,19 +65,40 @@ impl BeamSpeak {
                     .pl_2()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(state.head_count()),
+                    .child(count),
             )
             .child(div().flex_1())
-            .children(state.keep.and_then(|keep| self.keep(keep, cx)));
+            .children(state.keep.and_then(|keep| self.keep(keep, cx)))
+            .children(self.call_button(main, voice, cx));
         v_flex()
             .flex_1()
             .min_w_0()
             .h_full()
             .child(heading)
-            .children(self.trouble(state, cx))
+            .children(self.trouble(troubled, cx))
             .child(div().flex_1().min_h_0().children(self.messages(state, cx)))
             .children(captions(state, cx))
             .child(self.composer(state, cx))
+    }
+
+    /// Lets the user talk in the private conversation in view.
+    fn call_button(&self, main: &State, voice: &State, cx: &mut Context<Self>) -> Option<Button> {
+        let phone = self.phone.as_ref()?;
+        let direct = main.directs.get(&phone.channel);
+        let ringing = direct.is_some_and(|it| !it.talking.is_empty());
+        let button = Button::new("call").small();
+        let button = match (phone.in_voice, ringing) {
+            (true, _) => button.danger().icon(Glyph::HangUp).label("Hang up"),
+            (false, true) => button.primary().icon(Glyph::Call).label("Join call"),
+            (false, false) => button.icon(Glyph::Call).label("Call"),
+        };
+        let moves = voice.in_voice && !phone.in_voice;
+        Some(
+            button
+                .disabled(!phone.in_voice && !phone.is_online())
+                .tooltip(if moves { "Moves your voice here" } else { "F2" })
+                .on_click(cx.listener(|this, _, _, _| this.toggle_call())),
+        )
     }
 
     /// Everyone sees when messages are kept, and owners can change it.

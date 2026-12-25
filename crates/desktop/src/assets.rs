@@ -57,6 +57,8 @@ icons! {
     Mic "mic"
     MicOff "mic-off"
     HangUp "phone-off"
+    Message "message-circle"
+    Call "phone"
     Plus "plus"
     Send "send"
     Server "server"

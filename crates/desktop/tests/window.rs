@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use beamspeak_core::{
-    Chat, Earlier, Entry, Identity, Keep, Limit, MAX_TEXT_BYTES, OpenInvite, Person, Roster,
-    Session, State, Status,
+    Chat, Direct, Earlier, Entry, Identity, Keep, Limit, MAX_TEXT_BYTES, OpenInvite, Person,
+    Roster, Session, State, Status,
 };
 use beamspeak_desktop::{Command, Icons, Start, Update};
 use beamspeak_tower::Layout;
@@ -185,6 +185,53 @@ fn mentions_are_completed_with_keys_or_the_mouse() {
     // The channel is listed because of the mention.
     tester.act(|window, cx| window.click(("channel", 2usize), cx));
     assert_eq!(tester.command(), Some(Command::Join("later".into())));
+}
+
+#[test]
+fn private_conversations_open_beside_the_channels() {
+    let mut tester = Tester::online();
+    let bob = Direct {
+        people: vec!["Bob".into()],
+        newest: 1,
+        ..Default::default()
+    };
+    let main = State {
+        handle: "Ann".into(),
+        has_directs: true,
+        directs: [("direct/1".to_string(), bob)].into(),
+        ..state()
+    };
+    tester.update(at(&main));
+    tester.act(|window, cx| window.click(("direct", 0usize), cx));
+    let shown = Command::ShowDirect("direct/1".into());
+    assert_eq!(tester.command(), Some(shown.clone()));
+    let phone = State {
+        channel: "direct/1".into(),
+        ..main.clone()
+    };
+    tester.update(Update::Phone(Some(Box::new(phone.clone()))));
+    tester.act(|window, cx| window.input("psst", cx));
+    tester.act(|window, cx| window.press("enter", cx));
+    assert_eq!(tester.command(), Some(Command::SayDirect("psst".into())));
+    tester.act(|window, cx| window.click("call", cx));
+    assert_eq!(tester.command(), Some(Command::SetCall(true)));
+
+    // The call goes on in the channel, and leads back.
+    let call = State {
+        in_voice: true,
+        ..phone.clone()
+    };
+    let away = Update::State(Box::new(main.clone()), Box::new(call));
+    tester.update(away);
+    tester.update(Update::Phone(None));
+    tester.act(|window, cx| window.click("return", cx));
+    assert_eq!(tester.command(), Some(shown));
+    tester.act(|window, cx| window.input("hello all", cx));
+    tester.act(|window, cx| window.press("enter", cx));
+    assert_eq!(tester.command(), Some(Command::Say("hello all".into())));
+    tester.update(Update::Phone(Some(Box::new(phone))));
+    tester.act(|window, cx| window.click(("channel", 0usize), cx));
+    assert_eq!(tester.command(), Some(Command::Join("lobby".into())));
 }
 
 #[test]

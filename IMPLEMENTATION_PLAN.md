@@ -84,6 +84,16 @@ is a SQLite file, or a bucket in NATS JetStream for several machines.
   what mentions someone is in one that starts with `inbox/`. Only the server
   makes them, and it lets in only those whom they belong to. The same people
   always get the same one. What is said there reaches them wherever they are.
+- **Each open conversation is a connection of its own**, through the server
+  itself as if that were a neighbour. So a call can go on beside voice in the
+  tower, although a participant has only one voice, and the relay needs no
+  special case.
+- **Clients name the conversation they write to**, never just "the one in view",
+  so that private words cannot land in a channel.
+- **What someone has read is kept by the server**, so it is the same on all their
+  devices.
+- **In 3D a call does not end voice nearby**: whoever stands next to someone on
+  the phone hears them.
 - **A mention is a copy**, made only for people who could have read the original.
 - **The files of earlier versions are only read**, once, into a new store.
 - **A lease says who is active**, if the store is shared. Its holder stops a few
@@ -301,6 +311,7 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 | Kept messages: pages, limits, catching up, who may change what | `crates/server/src/history.rs`, `crates/server/tests/server.rs`, `crates/core/src/session.rs`, `tests/browser/accounts.mjs`, `crates/desktop/tests/window.rs` |
 | Private conversations and mentions: who may read them, and that they last | `crates/server/src/people.rs`, `crates/server/tests/server.rs` |
 | Mentions stand out, mark other channels, and are completed while typing | `crates/core/src/session.rs`, `crates/desktop/tests/window.rs`, `tests/browser/accounts.mjs` |
+| Private conversations: what is unread, calls, and the phone in 3D | `crates/server/tests/server.rs`, `crates/core/src/client.rs`, `crates/desktop/tests/window.rs`, `tests/browser/accounts.mjs` |
 | Taking over from a killed server and NATS server, and from one that stops: reconnecting, voice, every message that was seen is kept once and in order | `scripts/test-standby.sh` |
 | Backups: fetching, restoring onto NATS, refusing broken ones and stores in use | `scripts/test-backup.sh`, `crates/store/tests/store.rs` |
 | An invite link and an alias in Firefox | `scripts/test-browser.sh` |

@@ -10,6 +10,7 @@ use bevy::prelude::*;
 
 use crate::arrange::Arranging;
 use crate::look::{FAILED, Fonts, MUTED, PANEL, RAISED, SYSTEM, TEXT, YOU, name_color};
+use crate::phone::Phone;
 use crate::start;
 use crate::touch::TouchScreen;
 use crate::world::{Access, Client, Person, Player, Tower, Typing, in_earshot};
@@ -42,7 +43,7 @@ pub fn plugin(app: &mut App) {
 
 /// What a button or key does.
 #[derive(Component, Debug, Clone, Copy, PartialEq)]
-enum Action {
+pub enum Action {
     Voice,
     Mute,
     Captions,
@@ -57,6 +58,16 @@ enum Action {
     SignIn,
     /// Go to the client without 3D.
     Text,
+    /// Take out the phone, or put it away.
+    Phone,
+    /// Leave what is on the phone.
+    Back,
+    /// Open a conversation, by its place in the list.
+    Direct(usize),
+    /// Begin one with someone in the tower.
+    WriteTo(usize),
+    /// Join or leave voice in the conversation on the phone.
+    Talk,
 }
 
 #[derive(Component)]
@@ -81,7 +92,7 @@ struct SayText;
 #[derive(Component)]
 struct ButtonText(Action);
 
-fn panel() -> impl Bundle {
+pub fn panel() -> impl Bundle {
     (
         Node {
             position_type: PositionType::Absolute,
@@ -205,6 +216,7 @@ fn build(mut commands: Commands, fonts: Res<Fonts>, touch: Res<TouchScreen>) {
                     Action::Voice,
                     Action::Mute,
                     Action::Captions,
+                    Action::Phone,
                     Action::Call,
                     Action::Up,
                     Action::Down,
@@ -222,7 +234,7 @@ fn build(mut commands: Commands, fonts: Res<Fonts>, touch: Res<TouchScreen>) {
         });
 }
 
-fn button(action: Action) -> impl Bundle {
+pub fn button(action: Action) -> impl Bundle {
     (
         action,
         Hovered::default(),
@@ -242,6 +254,7 @@ struct Controls<'w, 's> {
     tower: Res<'w, Tower>,
     typing: ResMut<'w, Typing>,
     arranging: ResMut<'w, Arranging>,
+    phone: ResMut<'w, Phone>,
     player: Single<'w, 's, &'static Transform, With<Player>>,
 }
 
@@ -260,7 +273,7 @@ impl Controls<'_, '_> {
         let last = self.tower.layout.floors.len().saturating_sub(1);
         match action {
             Action::Voice => state.in_voice || state.is_online(),
-            Action::Mute => state.in_voice,
+            Action::Mute => state.in_voice || self.client.0.call.borrow().is_some(),
             // Browsers have nothing to recognize speech with.
             Action::Captions => state.in_voice && cfg!(not(target_arch = "wasm32")),
             Action::Up => self.on_lift() && self.tower.destination() < last,
@@ -275,6 +288,9 @@ impl Controls<'_, '_> {
             Action::SignIn => matches!(state.status, Status::SignIn(_)),
             Action::Text => start::HAS_TEXT_CLIENT,
             Action::Lift(_) => state.is_online(),
+            Action::Phone => state.has_directs || self.phone.is_out(),
+            Action::Talk => self.phone.is_ready(&self.client),
+            Action::Back | Action::Direct(_) | Action::WriteTo(_) => true,
         }
     }
 
@@ -301,6 +317,11 @@ impl Controls<'_, '_> {
             Action::Say => self.typing.0 = Some(String::new()),
             Action::SignIn => self.client.0.sign_in(),
             Action::Text => start::open_text_client(),
+            Action::Phone => self.phone.toggle(client, &mut self.typing),
+            Action::Back => self.phone.back(client, &mut self.typing),
+            Action::Direct(index) => self.phone.show_listed(index, client, &mut self.typing),
+            Action::WriteTo(index) => self.phone.write_to_nearby(index, client),
+            Action::Talk => self.phone.talk(client),
         }
     }
 }
@@ -330,6 +351,8 @@ fn press_keys(mut events: MessageReader<KeyboardInput>, mut controls: Controls) 
             KeyCode::KeyE => Some(Action::Call),
             KeyCode::KeyT => Some(Action::Arrange),
             KeyCode::KeyX => Some(Action::Text),
+            KeyCode::KeyP => Some(Action::Phone),
+            KeyCode::Escape if controls.phone.is_out() => Some(Action::Back),
             KeyCode::Enter | KeyCode::NumpadEnter if controls.offers(Action::SignIn) => {
                 Some(Action::SignIn)
             }
@@ -341,7 +364,7 @@ fn press_keys(mut events: MessageReader<KeyboardInput>, mut controls: Controls) 
             continue;
         }
         // What cannot be sent stays, so that it can be sent later.
-        let ready = !event.repeat && controls.client.0.state.borrow().is_online();
+        let ready = !event.repeat && controls.phone.is_ready(&controls.client);
         let Some(line) = &mut controls.typing.0 else {
             continue;
         };
@@ -349,9 +372,7 @@ fn press_keys(mut events: MessageReader<KeyboardInput>, mut controls: Controls) 
             Key::Enter if ready => {
                 let line = std::mem::take(line).trim().to_string();
                 controls.typing.0 = None;
-                if !line.is_empty() {
-                    controls.client.0.update(move |client| client.utter(&line));
-                }
+                controls.phone.enter(line, &controls.client);
             }
             Key::Escape => controls.typing.0 = None,
             Key::Backspace => drop(line.pop()),
@@ -432,7 +453,7 @@ fn dot(size: f32, color: Color) -> impl Bundle {
 }
 
 /// The dots that go with a name.
-fn show_face(parent: &mut ChildSpawnerCommands, name: &str) {
+pub fn show_face(parent: &mut ChildSpawnerCommands, name: &str) {
     const PITCH: f32 = 4.0;
     let side = px(PITCH * NAME_DOTS as f32);
     let picture = Node {
@@ -614,7 +635,9 @@ fn show_buttons(
         if matches!(action, Action::Say) {
             continue;
         }
-        let display = if controls.offers(*action) || matches!(action, Action::Lift(_)) {
+        // Stays, so that nothing around it moves.
+        let stays = matches!(action, Action::Lift(_) | Action::Talk);
+        let display = if controls.offers(*action) || stays {
             Display::Flex
         } else {
             Display::None
@@ -637,7 +660,12 @@ fn show_buttons(
     }
     for (ButtonText(action), mut text, mut color) in &mut texts {
         let main = is_main(action, in_voice);
-        color.set_if_neq(TextColor(if main { Color::BLACK } else { TEXT }));
+        let (phone, is_news) = controls.phone.news(&controls.client);
+        color.set_if_neq(TextColor(match action {
+            _ if main => Color::BLACK,
+            Action::Phone if is_news => SYSTEM,
+            _ => TEXT,
+        }));
         let words = match action {
             Action::Voice if in_voice => "Leave voice (V)",
             Action::Voice => "Join voice (V)",
@@ -651,7 +679,10 @@ fn show_buttons(
             Action::Arrange => "Arrange (T)",
             Action::SignIn => "Sign in (Enter)",
             Action::Text => "Text view (X)",
-            Action::Lift(_) | Action::Say => continue,
+            Action::Phone => phone,
+            // These come with their words.
+            Action::Lift(_) | Action::Say | Action::Back | Action::Talk => continue,
+            Action::Direct(_) | Action::WriteTo(_) => continue,
         };
         // Without a keyboard, its keys are of no interest.
         let words = match words.split_once(" (") {
@@ -672,8 +703,10 @@ fn is_main(action: &Action, in_voice: bool) -> bool {
 }
 
 fn show_typing(
+    client: NonSend<Client>,
     typing: Res<Typing>,
     arranging: Res<Arranging>,
+    phone: Res<Phone>,
     mut say: Single<(&mut Text, &mut TextColor), With<SayText>>,
 ) {
     let (text, color) = match &typing.0 {
@@ -683,7 +716,7 @@ fn show_typing(
         }
         Some(line) => (format!("{line}_"), TEXT),
         None => (
-            "Press Enter to say something nearby. WASD walks.".into(),
+            format!("Press Enter to {}. WASD walks.", phone.purpose(&client)),
             MUTED,
         ),
     };

@@ -50,12 +50,21 @@ pub enum Command {
     /// Offer these servers to everyone.
     SetServers(Layout),
     Join(String),
+    /// Look at the private conversation with this scope.
+    ShowDirect(String),
+    /// Look at the one with these people, by handle.
+    WriteTo(Vec<String>),
     Say(String),
+    /// In the private conversation in view.
+    SayDirect(String),
     /// Have the channel in view keep messages for this long, for owners.
     SetKeep(Limit),
+    SetDirectKeep(Limit),
     /// Get messages from before those that arrived.
     LoadEarlier,
     SetVoice(bool),
+    /// Join voice in the private conversation in view, or hang up.
+    SetCall(bool),
     SetMuted(bool),
     /// Whether to show people what the user says as text.
     SetCaptions(bool),
@@ -80,6 +89,8 @@ pub enum Update {
     /// The server in view, and the one where the user is in voice. While they
     /// are not, these are the same.
     State(Box<State>, Box<State>),
+    /// The private conversation in view, if any. Its channel is the scope.
+    Phone(Option<Box<State>>),
     /// The servers to choose from, and whether the user may change them.
     Servers(Layout, bool),
     Chat(Chat),

@@ -3,10 +3,11 @@
 use std::rc::Rc;
 
 use beamspeak_core::{LinkPhase, Member, State};
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Context, Div, Pixels, div, px, uniform_list};
+use gpui_kit::{App, Context, Div, Pixels, SharedString, div, px, uniform_list};
 
 use crate::app::BeamSpeak;
 use crate::assets::Glyph;
@@ -23,11 +24,37 @@ pub enum Row {
 impl BeamSpeak {
     pub(crate) fn list_people(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (rows, seconds) = (Rc::clone(&self.people), self.seconds());
+        // Whom the user can write to: not themselves, nor whom they write to now.
+        let open = self.state.as_ref().filter(|it| it.has_directs);
+        let own = open.filter(|_| self.phone.is_none());
+        let own = own.map(|it| it.handle.clone());
+        let this = cx.entity();
         // Only the rows in view are drawn, so a crowd costs nothing extra.
         let list = uniform_list("people", rows.len(), move |range, _, cx| {
             rows[range]
                 .iter()
-                .map(|row| draw(row, seconds, cx))
+                .map(|row| {
+                    let line = draw(row, seconds, cx);
+                    let (Row::Person(member), Some(own)) = (row, &own) else {
+                        return line;
+                    };
+                    let handle = member.handle.clone();
+                    if handle.is_empty() || handle == *own {
+                        return line;
+                    }
+                    let this = this.clone();
+                    let write = Button::new(SharedString::from(format!("write-{handle}")))
+                        .ghost()
+                        .xsmall()
+                        .icon(Glyph::Message)
+                        .tooltip("Write in private")
+                        .accessibility_label(format!("Write to {} in private", member.name))
+                        .on_click(move |_, window, cx| {
+                            let people = vec![handle.clone()];
+                            this.update(cx, |this, cx| this.write_to(people, window, cx));
+                        });
+                    line.child(write)
+                })
                 .collect()
         });
         v_flex()

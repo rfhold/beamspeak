@@ -31,6 +31,7 @@ function run(program, args, env = {}) {
 const manage = (...args) =>
   execFileSync("target/debug/beamspeak-accounts", ["--data", folder, ...args], { encoding: "utf8" });
 
+const FAKE_MIC_HZ = 1000;
 const ready = (page) =>
   until("form", () => page.eval(`document.activeElement?.id === "server"`));
 // These also wait for the page on which it will be true.
@@ -94,7 +95,13 @@ try {
     service.log && [hidden, open, friend].every((it) => it.log.includes("web client")));
   const claim = hidden.log.match(/become the owner: (\S+)/)[1];
 
-  firefox = await launch(18825, {}, { passkeys: true });
+  firefox = await launch(18825, {
+    "media.navigator.streams.fake": true,
+    "media.navigator.audio.fake_frequency": FAKE_MIC_HZ,
+    "media.navigator.permission.disabled": true,
+    "media.autoplay.default": 0,
+    "webgl.force-enabled": true,
+  }, { passkeys: true });
   const page = await firefox.page(web(PRIVATE_WEB));
   await connect(page, claim);
   await enter(page, "Ann B");
@@ -524,6 +531,125 @@ try {
   await status(guest, "Connected");
   assert.equal(await guest.eval(`document.getElementById("managing").hidden`), true);
   step("an invited person makes an account and is let in");
+
+  const shot = async (page, name) => {
+    if (process.env.SHOTS) {
+      writeFileSync(join(process.env.SHOTS, `${name}.png`), Buffer.from(await page.screenshot(), "base64"));
+    }
+  };
+  const write = async (page, text) => {
+    await page.activate();
+    await page.eval(`document.getElementById("text").focus()`);
+    await page.keys(text, "Enter");
+  };
+  const direct = (name) => `[...document.querySelectorAll("#directs button")].find((it) => it.title === "${name}")`;
+  const says = (page, text) => holds(text, page,
+    `[...document.querySelectorAll(".log:not([hidden]) .body")].some((it) => it.textContent === ${JSON.stringify(text)})`);
+  const calls = (page, text) => holds(text, page,
+    `!document.getElementById("call").hidden && document.getElementById("call").textContent === "${text}"`);
+  // The microphone opens only for a page in front.
+  const pressCall = async (page) => {
+    await page.activate();
+    await press(page, "call");
+    await sleep(1500);
+  };
+  const hearsVoice = (page) => until("a voice", async () =>
+    (await page.heard()).some(({ hz, db }) => Math.abs(hz - FAKE_MIC_HZ) < 15 && db > -60), 40);
+
+  await page.activate();
+  await page.eval(`void document.querySelector('#channels [data-channel="lobby"]').click()`);
+  await holds("Bob", page, `document.querySelector('#people [data-handle="Bob"]') !== null`);
+  await page.eval(`void document.querySelector('#people [data-handle="Bob"]').click()`);
+  await label(page, "title", "Bob");
+  await write(page, "just between us");
+  await says(page, "just between us");
+  await holds("something new", guest, `${direct("Ann")}?.className === "unread"`);
+  assert.equal(await guest.eval(`document.body.textContent.includes("just between us")`), false);
+  await shot(guest, "web-unread");
+  await guest.eval(`void ${direct("Ann")}.click()`);
+  await says(guest, "just between us");
+  await holds("nothing new", guest, `${direct("Ann")}?.className === ""`);
+  await write(guest, "got it");
+  await says(page, "got it");
+  await page.reload();
+  await connect(page, url(PRIVATE));
+  await holds("nothing new after coming back", page, `${direct("Bob")}?.className === ""`);
+  await page.eval(`void ${direct("Bob")}.click()`);
+  await says(page, "got it");
+  step("two people write to each other in private");
+
+  await page.eval(`void document.querySelector('#channels [data-channel="lobby"]').click()`);
+  await label(page, "title", "lobby");
+  await page.eval(`(() => {
+    document.getElementById("person").value = "@nobody-here";
+    document.getElementById("new-direct").requestSubmit();
+  })()`);
+  await trouble(page, "nobody here goes by @nobody-here");
+  await page.eval(`(() => {
+    document.getElementById("person").value = "@bob";
+    document.getElementById("new-direct").requestSubmit();
+  })()`);
+  await label(page, "title", "Bob");
+  await calls(page, "Call");
+  await pressCall(page);
+  await calls(page, "Hang up");
+  await calls(guest, "Join call");
+  await shot(guest, "web-ringing");
+  await pressCall(guest);
+  await hearsVoice(guest);
+  await hearsVoice(page);
+  await shot(page, "web-call");
+  await page.eval(`void document.querySelector('#channels [data-channel="lobby"]').click()`);
+  await holds("the way back", page, `!document.getElementById("return").hidden && document.getElementById("return").textContent === "Bob"`);
+  await page.resize(390, 760);
+  await press(page, "return");
+  await label(page, "title", "Bob");
+  await calls(page, "Hang up");
+  await shot(page, "web-call-phone");
+  await page.resize(1080, 720);
+  await pressCall(guest);
+  await calls(guest, "Join call");
+  await pressCall(page);
+  await calls(guest, "Call");
+  step("they call each other, and the call goes on in a channel");
+
+  // On the phone in 3D.
+  await guest.activate();
+  await guest.navigate(`${web(PUBLIC_WEB)}tower.html?server=${encodeURIComponent(url(PRIVATE))}`);
+  await until("the tower", () => guest.eval(`document.getElementById("problem").hidden`).catch(() => false), 60);
+  await sleep(4000);
+  await write(page, "where are you");
+  await guest.activate();
+  await sleep(1500);
+  await shot(guest, "tower-news");
+  await guest.click("#tower");
+  await guest.keys("p");
+  await sleep(1500);
+  await shot(guest, "tower-list");
+  await guest.drag([900, 210], [900, 210]);
+  await sleep(2500);
+  await shot(guest, "tower-chat");
+  await guest.keys("Enter");
+  await sleep(300);
+  await guest.keys("in the tower", "Enter");
+  await says(page, "in the tower");
+  await pressCall(page);
+  await guest.activate();
+  await sleep(1500);
+  await shot(guest, "tower-ringing");
+  await guest.drag([1005, 171], [1005, 171]);
+  await hearsVoice(page);
+  await hearsVoice(guest);
+  await shot(guest, "tower-call");
+  await guest.keys("p");
+  await sleep(1500);
+  await hearsVoice(page);
+  await shot(guest, "tower-call-away");
+  await pressCall(page);
+  step("the phone in 3D shows private messages, and calls");
+  await guest.navigate(web(PUBLIC_WEB));
+  await connect(guest, url(PRIVATE));
+  await status(guest, "Connected");
 
   await page.activate();
   await page.eval(`void (window.confirm = () => true)`);

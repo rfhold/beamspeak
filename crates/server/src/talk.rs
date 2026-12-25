@@ -10,7 +10,7 @@ use crate::Shared;
 use crate::connection::{Refusal, check_name, describe_keep, now_ms, refuse};
 use crate::history::{self, Keep};
 use crate::hub::Member;
-use crate::people::{Directory, People, Principal, is_inbox, is_private};
+use crate::people::{DIRECT, Directory, People, Principal, is_inbox, is_private};
 
 /// In one conversation.
 const MAX_PEOPLE: usize = 10;
@@ -72,7 +72,14 @@ impl Talker {
                 }
             }
         }
+        let number = history.as_mut().filter(|_| keeps).map(|it| it.newest());
         drop(history);
+        if people.is_some()
+            && let Some(number) = number
+            && let Err(refusal) = self.read(scope, number).await
+        {
+            eprintln!("cannot remember what was read: {refusal:?}");
+        }
         self.mention(copy, people).await;
         Ok(())
     }
@@ -126,6 +133,21 @@ impl Talker {
                 eprintln!("cannot copy a message to {handle}: {err:#}");
             }
         }
+    }
+
+    /// Remembers what they have read of a conversation.
+    pub async fn read(&self, scope: &str, number: u64) -> Result<(), Refusal> {
+        self.check_entry(scope).await?;
+        if !scope.starts_with(DIRECT) {
+            return refuse("not_allowed", "that is not a conversation");
+        }
+        let me = self.principal();
+        or_unsaved(self.directory()?.set_read(&me, scope, number).await)?;
+        let scope = scope.into();
+        let event = Body::DirectRead(pb::DirectRead { scope, number });
+        let hub = self.shared.hub.lock().unwrap();
+        hub.tell_people(&[me], event);
+        Ok(())
     }
 
     pub fn principal(&self) -> Principal {
@@ -194,8 +216,15 @@ impl Talker {
                 handle: or_unsaved(directory.handle(principal).await)?,
             });
         }
+        let read = or_unsaved(directory.read(&self.principal(), scope).await)?;
+        let history = self.history(scope).await?;
         let scope = scope.into();
-        Ok(pb::Direct { scope, people })
+        Ok(pb::Direct {
+            scope,
+            people,
+            newest: history.map_or(0, |mut it| it.newest()),
+            read,
+        })
     }
 
     pub async fn directs(&self) -> Result<Vec<pb::Direct>, Refusal> {

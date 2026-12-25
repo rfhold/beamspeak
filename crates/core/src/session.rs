@@ -8,8 +8,8 @@ use beamspeak_voice::proximity::{Gains, Hearing, Pose};
 use crate::accounts::{self, Grant, PassProblem};
 use crate::identity::{self, Identity};
 use crate::state::{
-    Earlier, Keep, Limit, Link, LinkPhase, Member, OpenInvite, Person, Remark, Roster, State,
-    Status,
+    Direct, Earlier, Keep, Limit, Link, LinkPhase, Member, OpenInvite, Person, Remark, Roster,
+    State, Status, is_direct,
 };
 
 /// How often to call [`Session::tick`].
@@ -183,7 +183,7 @@ fn shown_alias(alias: &str, handle: &str) -> String {
 
 /// Which of a channel's kept messages the user has seen, by number.
 #[derive(Default)]
-struct Past {
+pub(crate) struct Past {
     first: u64,
     last: u64,
     /// Whether there are some before the first.
@@ -240,6 +240,10 @@ pub struct Session {
     /// By channel.
     pasts: HashMap<String, Past>,
     ask: Option<Ask>,
+    /// With whom the user wants to talk in private, until the server says where.
+    wanted: Option<BTreeSet<String>>,
+    /// Where that is.
+    opened: Option<String>,
     /// How loud others should play the user, from 0 to 1.
     volume: f32,
     /// Present for proximity voice; otherwise everyone is at full volume.
@@ -252,7 +256,9 @@ pub struct Session {
     ice_servers: Vec<pb::IceServer>,
     outputs: VecDeque<Output>,
     pose: Option<Pose>,
-    sent_pose: Option<Pose>,
+    on_phone: bool,
+    /// With whether they were on the phone.
+    sent_pose: Option<(Pose, bool)>,
     ticks: u64,
     last_id: u64,
     backoff: Duration,
@@ -270,6 +276,8 @@ impl Session {
             handle: String::new(),
             mentioned: BTreeSet::new(),
             writers: BTreeSet::new(),
+            directs: BTreeMap::new(),
+            has_directs: false,
             can_invite: false,
             invite: None,
             roster: None,
@@ -301,6 +309,8 @@ impl Session {
             remembers: true,
             pasts: HashMap::new(),
             ask: None,
+            wanted: None,
+            opened: None,
             volume: 1.0,
             hearing,
             direct_allowed: false,
@@ -309,6 +319,7 @@ impl Session {
             ice_servers: Vec::new(),
             outputs: VecDeque::new(),
             pose: None,
+            on_phone: false,
             sent_pose: None,
             ticks: 0,
             last_id: 0,
@@ -413,6 +424,99 @@ impl Session {
     pub fn load_earlier(&mut self) {
         if self.state.earlier == Earlier::More && self.ask.is_none() {
             self.ask(Want::Earlier, Vec::new());
+        }
+    }
+
+    /// Asks for the private conversation with these people, by handle. See
+    /// [`Self::take_opened`].
+    pub(crate) fn open_direct(&mut self, people: &[String]) {
+        if !self.state.is_online() {
+            return;
+        }
+        let bare = |it: &String| it.trim().trim_start_matches('@').to_string();
+        let people: Vec<_> = people
+            .iter()
+            .map(bare)
+            .filter(|it| !it.is_empty())
+            .collect();
+        if !people.is_empty() {
+            self.wanted = Some(people.iter().map(|it| it.to_lowercase()).collect());
+            self.send(Body::DirectOpen(pb::DirectOpen { people }));
+        }
+    }
+
+    /// The scope of the conversation that the user asked for, once.
+    pub(crate) fn take_opened(&mut self) -> Option<String> {
+        self.opened.take()
+    }
+
+    /// Notes that the user sees the latest of a conversation. `tell` lets the
+    /// server know.
+    pub(crate) fn read_direct(&mut self, scope: &str, tell: bool) {
+        let online = self.state.is_online();
+        let Some(direct) = self.state.directs.get_mut(scope) else {
+            return;
+        };
+        direct.fresh = false;
+        if tell && online && direct.newest > direct.read {
+            direct.read = direct.newest;
+            let number = direct.newest;
+            let scope = scope.into();
+            self.send(Body::DirectRead(pb::DirectRead { scope, number }));
+        }
+    }
+
+    /// Names a conversation before the server does.
+    pub(crate) fn know_direct(&mut self, scope: &str, direct: Option<&Direct>) {
+        let direct = direct.map(|direct| (scope.into(), direct.clone()));
+        self.state.directs.extend(direct);
+    }
+
+    pub(crate) fn take_past(&mut self) -> Past {
+        self.pasts.remove(&self.state.channel).unwrap_or_default()
+    }
+
+    /// Goes on from what the user has seen of this channel.
+    pub(crate) fn resume(&mut self, channel: &str, past: Past) {
+        self.pasts.insert(channel.into(), past);
+    }
+
+    fn add_direct(&mut self, direct: pb::Direct) {
+        let own = self.state.handle.to_lowercase();
+        let people = direct.people.into_iter().map(|it| it.handle);
+        let clean = |it: String| {
+            it.chars()
+                .filter(char::is_ascii_graphic)
+                .take(100)
+                .collect()
+        };
+        let people = people
+            .map(clean)
+            .filter(|it: &String| it.to_lowercase() != own);
+        let people: Vec<String> = people.collect();
+        let known = self.state.directs.remove(&direct.scope).unwrap_or_default();
+        let these: BTreeSet<_> = people.iter().map(|it| it.to_lowercase()).collect();
+        let mut wanted = self.wanted.clone().unwrap_or_default();
+        wanted.remove(&own);
+        if !wanted.is_empty() && wanted == these {
+            self.wanted = None;
+            self.opened = Some(direct.scope.clone());
+        }
+        let direct_now = Direct {
+            people,
+            newest: direct.newest.max(known.newest),
+            read: direct.read.max(known.read),
+            ..known
+        };
+        self.state.directs.insert(direct.scope, direct_now);
+    }
+
+    /// Notes a message in a conversation, whether or not it is shown.
+    fn note_direct(&mut self, event: &pb::TextEvent) {
+        let own = event.handle == self.state.handle;
+        if let Some(direct) = self.state.directs.get_mut(&event.scope) {
+            direct.newest = direct.newest.max(event.number);
+            direct.fresh |= event.number == 0 && !own;
         }
     }
 
@@ -653,6 +757,11 @@ impl Session {
     pub fn set_pose(&mut self, pose: Pose) {
         self.pose = Some(pose);
     }
+
+    /// Shows people in a world whether the user is looking at their phone.
+    pub fn set_on_phone(&mut self, on_phone: bool) {
+        self.on_phone = on_phone;
+    }
 }
 
 /// What happened on the connection to the server.
@@ -728,6 +837,11 @@ impl Session {
         let Some(body) = envelope.body else {
             return;
         };
+        if let Body::TextEvent(event) = &body
+            && is_direct(&event.scope)
+        {
+            self.note_direct(event);
+        }
         let channel = &self.state.channel;
         match body {
             Body::ServerHello(hello) => {
@@ -751,6 +865,11 @@ impl Session {
                     self.user = user;
                 }
                 self.name_everyone();
+                self.wanted = None;
+                self.state.has_directs = !ready.inbox.is_empty();
+                if self.state.has_directs && self.remembers {
+                    self.send(Body::DirectsRequest(pb::DirectsRequest {}));
+                }
                 self.ice_servers = ready.ice_servers;
                 self.relayed_voices = (ready.relayed_voices as usize).min(MAX_VOICES);
                 self.backoff = MIN_BACKOFF;
@@ -785,12 +904,40 @@ impl Session {
             Body::VoiceEvent(event) if event.scope == *channel => self.voice(event),
             Body::SpatialEvent(event) if event.scope == *channel => self.moved(event),
             Body::TextEvent(event) if event.scope == *channel => self.text(event),
-            // A copy of what mentions the user. Clients do not show private
-            // conversations yet.
+            // Nobody could show it later.
+            Body::TextEvent(event) if is_direct(&event.scope) => {
+                if event.number == 0 && self.remembers {
+                    self.show_elsewhere(&event);
+                }
+            }
+            // A copy of what mentions the user.
             Body::TextEvent(event) => {
                 let origin = event.origin;
-                if !origin.is_empty() && origin != *channel && !origin.starts_with("direct/") {
+                if !origin.is_empty() && origin != *channel && !is_direct(&origin) {
                     self.state.mentioned.insert(origin);
+                }
+            }
+            Body::Direct(direct) => self.add_direct(direct),
+            Body::DirectList(list) => {
+                let known: BTreeSet<_> = list.directs.iter().map(|it| it.scope.clone()).collect();
+                self.state.directs.retain(|scope, direct| {
+                    // Those in voice follow.
+                    direct.talking.clear();
+                    known.contains(scope)
+                });
+                for direct in list.directs {
+                    self.add_direct(direct);
+                }
+            }
+            Body::DirectRead(event) => {
+                if let Some(direct) = self.state.directs.get_mut(&event.scope) {
+                    direct.read = direct.read.max(event.number);
+                }
+            }
+            Body::DirectCall(mut call) => {
+                if let Some(direct) = self.state.directs.get_mut(&call.scope) {
+                    call.talking.retain(|it| direct.people.contains(it));
+                    direct.talking = call.talking;
                 }
             }
             Body::KeepEvent(event) if event.scope == *channel => self.keeps(&event),
@@ -899,6 +1046,7 @@ impl Session {
             && let Some(pose) = read_pose(&event)
         {
             member.pose = Some(pose);
+            member.on_phone = event.on_phone;
         }
     }
 
@@ -928,19 +1076,34 @@ impl Session {
     }
 
     fn show_text(&mut self, event: &pb::TextEvent, earlier: bool) {
-        let own = &self.state.handle;
-        let calls = |handle: &&str| handle.eq_ignore_ascii_case(own);
-        let mentions = event.handle != *own && pb::mentions(&event.text).iter().any(calls);
-        let entry = Entry::Message {
-            name: self.author(event),
-            text: printable(&event.text),
-            timestamp_ms: event.timestamp_ms,
-            mentions: mentions.then(|| own.clone()),
-        };
+        let entry = self.entry(event);
         if !event.handle.is_empty() && self.state.writers.len() < MAX_WRITERS {
             self.state.writers.insert(event.handle.clone());
         }
         self.add(entry, earlier);
+    }
+
+    /// Shows a message in another channel than the current one.
+    fn show_elsewhere(&mut self, event: &pb::TextEvent) {
+        let chat = Chat {
+            server: self.state.server.clone(),
+            channel: event.scope.clone(),
+            entry: self.entry(event),
+            earlier: false,
+        };
+        self.outputs.push_back(Output::Chat(chat));
+    }
+
+    fn entry(&self, event: &pb::TextEvent) -> Entry {
+        let own = &self.state.handle;
+        let calls = |handle: &&str| handle.eq_ignore_ascii_case(own);
+        let mentions = event.handle != *own && pb::mentions(&event.text).iter().any(calls);
+        Entry::Message {
+            name: self.author(event),
+            text: printable(&event.text),
+            timestamp_ms: event.timestamp_ms,
+            mentions: mentions.then(|| own.clone()),
+        }
     }
 
     /// Who wrote this, by the name they have now if they are here.
@@ -1176,7 +1339,9 @@ impl Session {
         if self.state.in_voice {
             self.publish_voice();
         }
-        self.notice(&format!("joined #{}", self.state.channel));
+        if !is_direct(&self.state.channel) {
+            self.notice(&format!("joined #{}", self.state.channel));
+        }
     }
 
     fn publish_voice(&mut self) {
@@ -1352,13 +1517,17 @@ impl Session {
                 _ => {}
             }
         }
-        if self.pose != self.sent_pose
-            && let Some(pose) = self.pose
+        let pose = self.pose.map(|pose| (pose, self.on_phone));
+        if pose != self.sent_pose
+            && let Some((pose, on_phone)) = pose
             && self.state.is_online()
         {
-            self.sent_pose = Some(pose);
+            self.sent_pose = Some((pose, on_phone));
             let sequence = self.next_id();
-            let update = write_pose(&pose, &self.state.channel, sequence);
+            let update = pb::SpatialUpdate {
+                on_phone,
+                ..write_pose(&pose, &self.state.channel, sequence)
+            };
             self.send(Body::SpatialUpdate(update));
         }
     }
@@ -1481,6 +1650,7 @@ fn write_pose(pose: &Pose, scope: &str, sequence: u64) -> pb::SpatialUpdate {
         position: Some(position),
         orientation: Some(orientation),
         sequence,
+        on_phone: false,
     }
 }
 
@@ -1654,6 +1824,7 @@ mod tests {
             position: Some(pb::Vector3 { x, y, z }),
             orientation: Some(pb::Quaternion { x: 0.0, y, z, w }),
             sequence: 1,
+            on_phone: false,
         };
         receive(session, Body::SpatialEvent(event));
     }

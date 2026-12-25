@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use beamspeak_core::{
-    Earlier, Entry, Limit, LinkPhase, MAX_TEXT_BYTES, Member, State, parse_server,
+    Earlier, Entry, Limit, LinkPhase, MAX_TEXT_BYTES, Member, State, is_direct, parse_server,
 };
 use beamspeak_tower::{Layout, Site};
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -43,6 +43,8 @@ pub struct BeamSpeak {
     pub(crate) state: Option<State>,
     /// The same for where the user is in voice.
     pub(crate) voice: Option<State>,
+    /// The private conversation that takes the place of the channel, if any.
+    pub(crate) phone: Option<State>,
     pub(crate) people: Rc<[Row]>,
     /// Whether the user wants to be connected.
     pub(crate) connected: bool,
@@ -70,6 +72,8 @@ pub struct BeamSpeak {
     pub(crate) options: bool,
     pub(crate) has_3d: bool,
     pub(crate) new_channel: Entity<InputState>,
+    /// Whom to write to in private.
+    pub(crate) new_person: Entity<InputState>,
     /// Lets the user into the server in view.
     pub(crate) invite_link: Entity<InputState>,
     pub(crate) new_name: Entity<InputState>,
@@ -88,7 +92,7 @@ pub struct BeamSpeak {
     /// For what moves by itself.
     started: Instant,
     ticking: Option<Task<()>>,
-    _subscriptions: [Subscription; 7],
+    _subscriptions: [Subscription; 8],
 }
 
 /// What the user looks at.
@@ -132,6 +136,7 @@ impl BeamSpeak {
         let invite_link = input("Paste your invite link");
         let (new_name, new_server) = (input("Name"), input("wss://host"));
         let other_name = input("Name");
+        let new_person = input("Write to @name");
         let message = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
@@ -148,10 +153,11 @@ impl BeamSpeak {
                 cx.notify();
             }
         };
-        let (connect, connect_as, enter, say, redeem, add, rename) = (
+        let (connect, connect_as, enter, write, say, redeem, add, rename) = (
             on_enter(Self::connect),
             on_enter(Self::connect),
             on_enter(Self::enter_channel),
+            on_enter(Self::write_to_entered),
             on_enter(Self::say),
             on_enter(Self::use_invite),
             on_enter(Self::add_server),
@@ -176,6 +182,9 @@ impl BeamSpeak {
             cx.subscribe_in(&new_channel, window, move |this, _, event, window, cx| {
                 enter(this, event, window, cx)
             }),
+            cx.subscribe_in(&new_person, window, move |this, _, event, window, cx| {
+                write(this, event, window, cx)
+            }),
             cx.subscribe_in(&message, window, move |this, _, event, window, cx| {
                 if let InputEvent::Change = event {
                     this.completion = Completion::default();
@@ -198,6 +207,7 @@ impl BeamSpeak {
             commands,
             state: None,
             voice: None,
+            phone: None,
             people: Rc::default(),
             connected: false,
             problem: None,
@@ -216,6 +226,7 @@ impl BeamSpeak {
             has_3d: start.has_3d,
             removing: None,
             new_channel,
+            new_person,
             invite_link,
             new_name,
             new_server,
@@ -248,34 +259,21 @@ impl BeamSpeak {
                     self.message
                         .update(cx, |message, cx| message.focus(window, cx));
                 }
-                let channel = &state.channel;
-                if self
-                    .state
-                    .as_ref()
-                    .is_none_or(|old| old.channel != *channel)
-                {
-                    let placeholder = format!("Message #{channel}");
-                    self.message.update(cx, |message, cx| {
-                        message.set_placeholder(placeholder, window, cx);
-                    });
-                }
-                let is_here =
-                    |old: &State| (&old.server, &old.channel) == (&state.server, &state.channel);
-                if !self.state.as_ref().is_some_and(is_here)
-                    && let Some(Removal::Messages(_)) = self.removing
-                {
-                    self.removing = None;
-                }
-                self.log((state.server.clone(), state.channel.clone()), cx);
                 self.unread.remove(&state.server);
                 for channel in state.mentioned.iter().chain([&state.channel]) {
                     if !self.channels_of(&state.server).contains(channel) {
                         self.list_channel(&state.server, channel);
                     }
                 }
-                self.people = rows(&state).into();
+                let before = self.place();
                 self.state = Some(*state);
                 self.voice = Some(*voice);
+                self.arrive(before, window, cx);
+            }
+            Update::Phone(phone) => {
+                let before = self.place();
+                self.phone = phone.map(|phone| *phone);
+                self.arrive(before, window, cx);
             }
             Update::Chat(chat) => {
                 let state = self.state.as_ref();
@@ -305,19 +303,58 @@ impl BeamSpeak {
         cx.notify();
     }
 
+    /// Where the messages in view are: a channel or a private conversation.
+    pub(crate) fn in_view(&self) -> Option<&State> {
+        self.phone.as_ref().or(self.state.as_ref())
+    }
+
+    /// The server, the channel and what to call it.
+    fn place(&self) -> Option<(String, String, String)> {
+        let state = self.in_view()?;
+        Some((state.server.clone(), state.channel.clone(), state.title()))
+    }
+
+    /// Shows what is in view now, given where the user was before.
+    fn arrive(
+        &mut self,
+        before: Option<(String, String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.people = self.in_view().map(rows).unwrap_or_default().into();
+        let now = self.place();
+        if before == now {
+            return;
+        }
+        if let Some(Removal::Messages(_)) = self.removing {
+            self.removing = None;
+        }
+        self.completion = Completion::default();
+        if let Some((server, channel, title)) = now {
+            self.log((server, channel), cx);
+            let mark = if self.phone.is_some() { "" } else { "#" };
+            self.message.update(cx, |message, cx| {
+                message.set_placeholder(format!("Message {mark}{title}"), window, cx);
+            });
+        }
+    }
+
     /// The time that everything which moves goes by.
     pub(crate) fn seconds(&self) -> f32 {
         self.started.elapsed().as_secs_f32()
     }
 
     fn is_moving(&self) -> bool {
-        self.state.as_ref().is_some_and(|state| {
+        let calls = |state: &State| state.directs.values().any(|it| !it.talking.is_empty());
+        let states = [&self.state, &self.phone].into_iter().flatten();
+        states.into_iter().any(|state| {
             let connects = |it: &Member| it.link_phase() == Some(LinkPhase::Connecting);
             let moves = |it: &Member| it.speaking || connects(it);
             state.is_waiting()
                 || state.is_voice_waiting()
                 || state.speaking
                 || state.members.values().any(moves)
+                || calls(state)
                 || self.view == View::Members && state.is_online() && state.roster.is_none()
         }) || (self.voice.as_ref()).is_some_and(|it| it.speaking || it.is_voice_waiting())
     }
@@ -411,6 +448,7 @@ impl BeamSpeak {
         self.connected = false;
         self.state = None;
         self.voice = None;
+        self.phone = None;
         self.view = View::Chat;
         self.send(command);
         self.server
@@ -421,6 +459,53 @@ impl BeamSpeak {
     pub(crate) fn join(&mut self, channel: &str, cx: &mut Context<Self>) {
         self.turn_to(View::Chat, cx);
         self.send(Command::Join(channel.into()));
+    }
+
+    /// Goes to the private conversation with this scope.
+    pub(crate) fn show_direct(&mut self, scope: &str, cx: &mut Context<Self>) {
+        self.turn_to(View::Chat, cx);
+        self.send(Command::ShowDirect(scope.into()));
+    }
+
+    /// Goes to the private conversation with these people, once the server has
+    /// found them.
+    pub(crate) fn write_to(
+        &mut self,
+        people: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.turn_to(View::Chat, cx);
+        self.send(Command::WriteTo(people));
+        self.message
+            .update(cx, |message, cx| message.focus(window, cx));
+    }
+
+    fn write_to_entered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entered = self.new_person.read(cx).value();
+        let names = entered.split([' ', ',']).filter(|name| !name.is_empty());
+        let people: Vec<_> = names.map(String::from).collect();
+        if !people.is_empty() {
+            self.new_person
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.write_to(people, window, cx);
+        }
+    }
+
+    /// Goes to where the user is in voice.
+    pub(crate) fn go_to_voice(&mut self, cx: &mut Context<Self>) {
+        let (Some(state), Some(voice)) = (&self.state, &self.voice) else {
+            return;
+        };
+        let (server, channel) = (voice.server.clone(), voice.channel.clone());
+        if !is_direct(&channel) {
+            self.turn_to(View::Chat, cx);
+            return self.send(Command::Show { server, channel });
+        }
+        if server != state.server {
+            self.show(&server, cx);
+        }
+        self.show_direct(&channel, cx);
     }
 
     /// Goes to the server at this URL.
@@ -455,16 +540,21 @@ impl BeamSpeak {
 
     pub(crate) fn say(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.message.read(cx).value().trim().to_string();
-        let online = self.state.as_ref().is_some_and(State::is_online);
+        let online = self.in_view().is_some_and(State::is_online);
         // What cannot be sent stays, so that it can be sent later.
         if text.is_empty() || text.len() > MAX_TEXT_BYTES || !online {
             return;
         }
-        self.send(Command::Say(text));
+        // Named here, so that private words never get into a channel.
+        self.send(match self.phone {
+            Some(_) => Command::SayDirect(text),
+            None => Command::Say(text),
+        });
         self.message
             .update(cx, |message, cx| message.set_value("", window, cx));
-        let place = self.state.as_ref();
-        let place = place.map(|it| (it.server.clone(), it.channel.clone()));
+        let place = self
+            .in_view()
+            .map(|it| (it.server.clone(), it.channel.clone()));
         if let Some(log) = place.and_then(|place| self.logs.get(&place)) {
             log.scroller
                 .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
@@ -476,7 +566,17 @@ impl BeamSpeak {
         if let (Some(state), Some(voice)) = (&self.state, &self.voice)
             && (voice.in_voice || state.is_online())
         {
-            self.send(Command::SetVoice(!voice.in_voice));
+            self.send(match self.phone {
+                Some(_) if !voice.in_voice => Command::SetCall(true),
+                _ => Command::SetVoice(!voice.in_voice),
+            });
+        }
+    }
+
+    /// Joins voice in the private conversation in view, or leaves it.
+    pub(crate) fn toggle_call(&mut self) {
+        if let Some(phone) = &self.phone {
+            self.send(Command::SetCall(!phone.in_voice));
         }
     }
 
@@ -521,7 +621,7 @@ impl BeamSpeak {
                 Removal::Server(url) => {
                     self.change_servers(|layout, _| layout.remove(&url));
                 }
-                Removal::Messages(limit) => self.send(Command::SetKeep(limit)),
+                Removal::Messages(limit) => self.send_keep(limit),
             }
         }
         cx.notify();
@@ -530,20 +630,29 @@ impl BeamSpeak {
     /// Has the channel keep messages for this long. Asks first if that deletes
     /// some.
     pub(crate) fn set_keep(&mut self, limit: Limit, cx: &mut Context<Self>) {
-        let state = self.state.as_ref();
-        let current = state.and_then(|state| state.keep).map(|keep| keep.limit);
+        let current = self
+            .in_view()
+            .and_then(|state| state.keep)
+            .map(|keep| keep.limit);
         self.removing = None;
         if current.is_some_and(|current| limit < current) {
             self.remove(Removal::Messages(limit), cx);
         } else if current != Some(limit) {
-            self.send(Command::SetKeep(limit));
+            self.send_keep(limit);
         }
         cx.notify();
     }
 
+    fn send_keep(&self, limit: Limit) {
+        self.send(match self.phone {
+            Some(_) => Command::SetDirectKeep(limit),
+            None => Command::SetKeep(limit),
+        });
+    }
+
     /// Asks for older messages, if there are any.
     pub(crate) fn load_earlier(&mut self) {
-        if let Some(state) = &mut self.state
+        if let Some(state) = self.phone.as_mut().or(self.state.as_mut())
             && state.earlier == Earlier::More
         {
             // Not again before the answer.
@@ -655,7 +764,7 @@ impl Render for BeamSpeak {
                 .children(self.strip(state, voice, cx))
                 .child(self.sidebar(state, voice, cx))
                 .map(|row| match self.view {
-                    View::Chat => row.child(self.chat(state, cx)),
+                    View::Chat => row.child(self.chat(state, voice, cx)),
                     View::Members => row.child(self.members(state, cx)),
                     View::Servers => row.child(self.servers(cx)),
                 })

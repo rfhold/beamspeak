@@ -8,6 +8,7 @@ mod hud;
 mod labels;
 mod look;
 mod people;
+mod phone;
 #[cfg_attr(target_arch = "wasm32", path = "start_browser.rs")]
 #[cfg_attr(not(target_arch = "wasm32"), path = "start_native.rs")]
 mod start;
@@ -44,6 +45,7 @@ fn add_client(app: &mut App, engine: Engine, sign_in: bool) {
         camera::plugin,
         labels::plugin,
         touch::plugin,
+        phone::plugin,
         hud::plugin,
         arrange::plugin,
     ));

@@ -119,6 +119,11 @@ Both are kept for 30 days unless those whom it concerns choose otherwise. The we
 and desktop clients suggest names after an `@`, highlight messages that mention
 you, and mark other channels where someone did.
 
+Private conversations are listed below the channels. Enter `@NAME` there, or
+choose the button beside someone's name, to begin one. "Call" adds voice, which
+goes on while you read elsewhere. Someone has one call at a time, and in the text
+clients it takes the place of voice in a channel.
+
 Whoever runs the server can read what it keeps, private or not.
 
 ## Agents
@@ -242,11 +247,17 @@ yourself, as without it servers no longer know the account service.
 | X | Go to the text view, in browsers |
 | V, M, C | Voice, mute, captions |
 | T | Arrange, for owners: drag servers and rooms around |
+| P | Take out your phone, or put it away |
 | Mouse wheel | Zoom |
 
 A server that does not let you in, such as one that needs an invite, is behind a
 red barrier. In a place that belongs to another server, only people on that
 server hear you. Everyone in the tower can still see that you are there.
+
+Your phone has your private conversations and calls. Others see you bent over it,
+though not what is on it. Calls and the tower do not exclude each other: if you
+are in voice, people nearby hear you while you talk on the phone, and you hear
+them.
 
 On phones, a thumbstick walks, pushing far beyond it runs, and two fingers zoom.
 

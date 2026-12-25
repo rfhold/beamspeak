@@ -151,10 +151,27 @@ impl Client {
                     eprintln!("cannot start the 3D client: {err:#}");
                 }
             }
-            Command::Join(channel) => self.update(move |session| session.join(&channel)),
+            Command::Join(channel) => self.update(move |client| {
+                client.close_direct();
+                client.join(&channel);
+            }),
+            Command::ShowDirect(scope) => self.update(move |client| client.show_direct(&scope)),
+            Command::WriteTo(people) => self.update(move |client| {
+                // The channel is where it says if there is no such person.
+                client.close_direct();
+                client.open_direct(&people);
+            }),
+            Command::SayDirect(text) => self.update(move |client| client.say_direct(&text)),
+            Command::SetDirectKeep(limit) => {
+                self.update(move |client| client.set_direct_keep(limit));
+            }
+            Command::SetCall(on) => self.update(move |client| client.set_call(on)),
             Command::Say(text) => self.update(move |session| session.say(&text)),
             Command::SetKeep(limit) => self.update(move |client| client.set_keep(limit)),
-            Command::LoadEarlier => self.update(|client| client.load_earlier()),
+            Command::LoadEarlier => self.update(|client| match client.phone() {
+                Some(_) => client.load_earlier_direct(),
+                None => client.load_earlier(),
+            }),
             Command::SetVoice(on) => self.update(move |session| session.set_voice(on)),
             Command::SetMuted(on) => self.update(move |session| session.set_muted(on)),
             Command::SignIn => {
@@ -251,6 +268,9 @@ async fn news(engine: &mut Option<Engine>) -> Update {
             }
             Ok(()) = engine.state.changed() => return state(engine),
             Ok(()) = engine.voice.changed() => return state(engine),
+            Ok(()) = engine.phone.changed() => {
+                return Update::Phone(engine.phone.borrow().clone().map(Box::new));
+            }
             else => std::future::pending().await,
         }
     }

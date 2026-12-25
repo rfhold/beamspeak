@@ -214,6 +214,7 @@ fn pose(x: f32, sequence: u64) -> Body {
             w: 1.0,
         }),
         sequence,
+        on_phone: sequence == 7,
     })
 }
 
@@ -301,12 +302,12 @@ async fn stale_and_invalid_poses_are_dropped() {
     for (x, sequence) in [(1.0, 5), (2.0, 4), (f32::NAN, 6), (3.0, 7)] {
         alice.send(pose(x, sequence)).await;
     }
-    for expected in [1.0, 3.0] {
+    for expected in [(1.0, false), (3.0, true)] {
         let position = bob.until(|body| match body {
-            Body::SpatialEvent(event) => event.position,
+            Body::SpatialEvent(event) => Some((event.position?.x, event.on_phone)),
             _ => None,
         });
-        assert_eq!(position.await.x, expected);
+        assert_eq!(position.await, expected);
     }
     assert_eq!(alice.error().await, "invalid_pose");
 }
@@ -1249,6 +1250,25 @@ async fn people_write_to_each_other_and_mention_each_other() {
     let next = bob.text().await;
     assert_eq!(next.text, "@bob again");
 
+    // Bob hears of a call although he has not entered.
+    let publish = Body::VoicePublish(pb::VoicePublish {
+        scope: scope.into(),
+        stream_id: "main".into(),
+        volume: None,
+    });
+    ann.send(publish).await;
+    for talking in [vec!["Ann".to_string()], vec![]] {
+        let call = bob
+            .until(|body| match body {
+                Body::DirectCall(call) => Some(call),
+                _ => None,
+            })
+            .await;
+        assert_eq!((&*call.scope, call.talking), (scope, talking));
+        let stream_id = "main".into();
+        ann.send(Body::VoiceStop(pb::VoiceStop { stream_id })).await;
+    }
+
     // All of it is there later, for those whom it concerns.
     let url = start(config()).await;
     let (mut bob, _) = login(&url, 2, "Bobby").await;
@@ -1262,6 +1282,21 @@ async fn people_write_to_each_other_and_mention_each_other() {
     acked(&mut bob).await;
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].people[1].handle, "Bobby");
+    assert_eq!((list[0].newest, list[0].read), (heard.number, 0));
+    let read = Body::DirectRead(pb::DirectRead {
+        scope: scope.into(),
+        number: heard.number,
+    });
+    bob.request(read).await.unwrap();
+    bob.send(Body::DirectsRequest(pb::DirectsRequest {})).await;
+    let list = bob
+        .until(|body| match body {
+            Body::DirectList(list) => Some(list.directs),
+            _ => None,
+        })
+        .await;
+    acked(&mut bob).await;
+    assert_eq!(list[0].read, heard.number);
     bob.request(subscribe(scope)).await.unwrap();
     assert_eq!(history(&mut bob, scope).await, [heard]);
     bob.request(subscribe(&bob_ready.inbox)).await.unwrap();

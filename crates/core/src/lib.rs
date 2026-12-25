@@ -24,6 +24,6 @@ pub use invite::parse_server;
 pub use markdown::{MENTION, is_web, link_mentions, markdown};
 pub use session::{Call, Chat, Entry, Object, Output, Session, TICK};
 pub use state::{
-    Earlier, Keep, Limit, Link, LinkPhase, Member, NAME_DOTS, OpenInvite, Person, Remark, Roster,
-    State, Status, Suggestion, glint, name_dots, name_hue, voice_level,
+    Direct, Earlier, Keep, Limit, Link, LinkPhase, Member, NAME_DOTS, OpenInvite, Person, Remark,
+    Roster, State, Status, Suggestion, glint, is_direct, name_dots, name_hue, voice_level,
 };

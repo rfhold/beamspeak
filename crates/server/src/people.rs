@@ -203,6 +203,23 @@ impl Directory {
         Ok(people)
     }
 
+    /// The number of the latest message there that they have read.
+    pub async fn read(&self, principal: &Principal, scope: &str) -> Result<u64> {
+        let id = scope.strip_prefix(DIRECT).unwrap_or_default();
+        let number = self.text(&format!("talk.{}.{id}", principal.key())).await?;
+        Ok(number.and_then(|it| it.parse().ok()).unwrap_or(0))
+    }
+
+    /// Remembers that. They have to be in the conversation.
+    pub async fn set_read(&self, principal: &Principal, scope: &str, number: u64) -> Result<()> {
+        if self.read(principal, scope).await? >= number {
+            return Ok(());
+        }
+        let id = scope.strip_prefix(DIRECT).unwrap_or_default();
+        let key = format!("talk.{}.{id}", principal.key());
+        self.store.set(&key, number.to_string().as_bytes()).await
+    }
+
     /// The scopes of someone's conversations.
     pub async fn talks(&self, principal: &Principal) -> Result<Vec<String>> {
         let keys = self

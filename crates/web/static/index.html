@@ -59,6 +59,14 @@
         <i class="icon plus"></i>
         <input id="channel" placeholder="Join a channel" aria-label="Join a channel" maxlength="64" autocapitalize="off" autocomplete="off">
       </form>
+      <section id="private" aria-label="Private messages" hidden>
+        <h2>Private</h2>
+        <ul id="directs"></ul>
+        <form id="new-direct">
+          <i class="icon plus"></i>
+          <input id="person" placeholder="Write to @name" aria-label="Write to someone in private, by name" autocapitalize="off" autocomplete="off" spellcheck="false">
+        </form>
+      </section>
     </nav>
     <section id="managing" aria-label="This server" hidden>
       <button id="members"><i class="icon users"></i><span>Members</span></button>
@@ -87,7 +95,7 @@
 
   <main id="chat">
     <header>
-      <i class="icon hash"></i>
+      <i id="kind" class="icon hash"></i>
       <h1 id="title"></h1>
       <span id="count"></span>
       <span id="kept" hidden></span>
@@ -95,6 +103,7 @@
         <button type="button" aria-label="How long messages are kept" aria-haspopup="listbox" aria-expanded="false"><span></span></button>
         <ul role="listbox" aria-label="How long messages are kept" hidden></ul>
       </div>
+      <button id="call" hidden></button>
     </header>
     <div id="notice" hidden>
       <p id="trouble" role="alert"></p>
