@@ -9,3 +9,5 @@ config:
   beamspeak:zoneId: 1335de975981e745f368d9b5a57bf289
   beamspeak:owners:
     - secure: v1:LC77iQJPEM9NYRj1:AQcIhvV67Or6xweCoyGqPm33k+qGoWGjTUOIkHgY7MJ1OxODs/S9dmeFyzyCXYsYKk7gvTwjCnFJNvNpAtqEXZX5aYu4I3sD3Hl/SEKFUpg=
+  beamspeak:backupKeys:
+    - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH4/lKPHU4kVZf7j9aVqJxE6xsUXmVcdupwrQosY+/wF
