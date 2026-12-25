@@ -33,6 +33,7 @@ struct Shared {
     grid: Handle<Mesh>,
     ring: Handle<Mesh>,
     device: Handle<Mesh>,
+    screen: Handle<Mesh>,
     unlit: Handle<Paint>,
     speaking: Handle<Paint>,
     own: Handle<Paint>,
@@ -51,6 +52,7 @@ impl FromWorld for Shared {
         let grid = meshes.add(balls(0.016, face(|_, _| true)));
         let ring = meshes.add(balls(0.045, around));
         let device = meshes.add(Cuboid::new(0.24, 0.4, 0.035));
+        let screen = meshes.add(Cuboid::new(0.24, 0.4, 0.025));
         let mut materials = world.resource_mut::<Assets<Paint>>();
         Self {
             torso,
@@ -58,6 +60,7 @@ impl FromWorld for Shared {
             grid,
             ring,
             device,
+            screen,
             unlit: materials.add(glowing(LINE, 0.5)),
             speaking: materials.add(glowing(SYSTEM, 3.0)),
             own: materials.add(glowing(YOU, 1.2)),
@@ -152,17 +155,15 @@ fn dress(
             head.spawn(piece(&shared.grid, &shared.unlit, middle, 0.08));
             head.spawn(piece(&dots, &lit, middle, 0.08));
         });
-        // Its screen faces them.
-        let held = Transform::from_xyz(0.0, 0.8, 0.46).with_rotation(Quat::from_rotation_x(-0.7));
-        let device = commands
-            .spawn((
-                Mesh3d(shared.device.clone()),
-                MeshMaterial3d(shared.own.clone()),
-                held,
-                Visibility::Hidden,
-            ))
-            .id();
-        commands.entity(body).add_children(&[head, device]);
+        // Below their eyes, with its screen toward them and its back to others.
+        let held = Transform::from_xyz(0.0, 0.12, 0.44).with_rotation(Quat::from_rotation_x(0.25));
+        let device = commands.spawn((held, Visibility::Hidden)).id();
+        commands.entity(device).with_children(|device| {
+            device.spawn(piece(&shared.device, &skin, 0.0, 0.0));
+            device.spawn(piece(&shared.screen, &shared.own, 0.0, -0.03));
+        });
+        commands.entity(head).add_child(device);
+        commands.entity(body).add_child(head);
         let ring = commands
             .spawn((
                 Mesh3d(shared.ring.clone()),
@@ -239,7 +240,7 @@ fn animate(
             });
         }
         if let Ok(mut head) = bodies.get_mut(figure.head) {
-            let bent = Quat::from_rotation_x(0.55 * figure.hunch);
+            let bent = Quat::from_rotation_x(0.45 * figure.hunch);
             head.set_if_neq(head.with_rotation(bent));
         }
         let Ok(mut body) = bodies.get_mut(figure.body) else {
@@ -251,7 +252,12 @@ fn animate(
             let progress = (TURN_RATE * seconds).min(1.0);
             figure.facing = figure.facing.slerp(facing, progress);
         }
-        body.rotation = figure.facing * Quat::from_rotation_x(0.28 * figure.hunch);
+        // Partly to the side, where the phone and the bend can be seen.
+        let aside = Quat::from_rotation_y(0.9);
+        let facing = figure
+            .facing
+            .slerp(aside, figure.hunch * (1.0 - figure.pace));
+        body.rotation = facing * Quat::from_rotation_x(0.28 * figure.hunch);
         let step = figure.walked / STRIDE * std::f32::consts::PI;
         body.translation.y = step.sin().abs() * 0.09 * figure.pace;
     }
