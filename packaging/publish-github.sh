@@ -9,7 +9,7 @@ set -euo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 repository=rfhold/beamspeak
 [[ $# == 0 || $* == --dry-run ]] || die 'usage: just publish github [--dry-run]'
-need gh jq shasum
+need gh git jq shasum
 release_identity
 tag="v$release_version-$release_build"
 work=$(mktemp -d)
@@ -35,6 +35,9 @@ if [[ ${1:-} == --dry-run ]]; then
 fi
 
 gh api "repos/$repository/commits/$commit" --silent 2>/dev/null || die "push commit $commit to GitHub first"
+# Forgejo copies itself to GitHub and removes tags there that it does not have,
+# which would hide the release. This also refuses to move the tag.
+git -C "$root" push --quiet origin "$commit:refs/tags/$tag"
 if ! gh release view "$tag" -R "$repository" >/dev/null 2>&1; then
     # Hidden until the files are there.
     gh release create "$tag" -R "$repository" --draft --target "$commit" --title "BeamSpeak $release_version" \

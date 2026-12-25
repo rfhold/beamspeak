@@ -10,6 +10,11 @@ mkdir -p "$work"/{bin,remote,packaging}
 cp "$root"/packaging/{common,publish-linux,publish-archive,publish-github}.sh "$work/packaging/"
 root=$work
 printf 'version=1.2.3\nbuild=4\n' >"$work/packaging/release.env"
+cat >"$work/bin/git" <<'EOS'
+#!/usr/bin/env bash
+echo "$*" >>"$REMOTE/git"
+EOS
+chmod +x "$work/bin/git"
 printf '[workspace.package]\nversion = "1.2.3"\n' >"$work/Cargo.toml"
 release_identity
 export PATH="$work/bin:$PATH" REMOTE="$work/remote" SENT="$work/sent" FAIL=
@@ -170,4 +175,5 @@ echo another >"$REMOTE/hub/beamspeak-macos.zip"
 refuses 'GitHub has another' github
 echo "${commit//a/b}" >"$REMOTE/hub.commit"
 refuses 'from another commit' github
+grep -q "push --quiet origin $commit:refs/tags/v1.2.3-4" "$REMOTE/git"
 echo 'publish tests passed'
