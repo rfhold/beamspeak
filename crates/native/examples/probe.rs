@@ -39,6 +39,9 @@ struct Args {
     /// Say this whenever someone arrives, but briefly.
     #[arg(long)]
     utter: Option<String>,
+    /// Be in voice with the microphone off.
+    #[arg(long)]
+    muted: bool,
     /// Use proximity voice, standing at `X,Z`.
     #[arg(long, value_parser = parse_place, allow_hyphen_values = true)]
     at: Option<Pose>,
@@ -77,6 +80,7 @@ async fn main() -> Result<()> {
             Some(url) => session.show(url, &args.channel),
             None => session.join(&args.channel),
         }
+        session.set_muted(args.muted);
         session.set_voice(true);
     });
 

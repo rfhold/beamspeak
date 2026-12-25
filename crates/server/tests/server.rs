@@ -191,6 +191,7 @@ fn publish_voice(scope: &str, stream_id: &str) -> Body {
         scope,
         stream_id,
         volume: None,
+        muted: false,
     })
 }
 
@@ -269,6 +270,17 @@ async fn voice_is_announced_to_newcomers_and_ends_with_the_connection() {
     bob.send(subscribe("lobby")).await;
     let started = bob.voice().await;
     assert_eq!((&started.participant_id, started.active), (&alice.id, true));
+
+    let Body::VoicePublish(mut muted) = publish_voice("lobby", "a1") else {
+        unreachable!()
+    };
+    muted.muted = true;
+    alice.request(Body::VoicePublish(muted)).await.unwrap();
+    let changed = bob.voice().await;
+    assert!(changed.active && changed.muted && !started.muted);
+    let mut carol = Client::login(&url, &Identity::generate().unwrap()).await;
+    carol.send(subscribe("lobby")).await;
+    assert!(carol.voice().await.muted);
 
     drop(alice);
     let stopped = bob.voice().await;
@@ -1255,6 +1267,7 @@ async fn people_write_to_each_other_and_mention_each_other() {
         scope: scope.into(),
         stream_id: "main".into(),
         volume: None,
+        muted: false,
     });
     ann.send(publish).await;
     for talking in [vec!["Ann".to_string()], vec![]] {

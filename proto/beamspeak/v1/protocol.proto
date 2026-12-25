@@ -389,6 +389,8 @@ message VoicePublish {
   string stream_id = 2;
   // How loud others should play it, from 0 to 1. Full if absent.
   optional float volume = 3;
+  // Tells others that the microphone is off. Publish again when it changes.
+  bool muted = 4;
 }
 
 message VoiceStop {
@@ -404,6 +406,7 @@ message VoiceEvent {
   uint32 voice_id = 5;
   // As in VoicePublish.
   optional float volume = 6;
+  bool muted = 7;
 }
 
 message RtcSignal {

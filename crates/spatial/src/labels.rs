@@ -1,6 +1,7 @@
 //! Text that belongs to things in the tower: signs, names, and what people
 //! say.
 
+use beamspeak_core::Member;
 use beamspeak_tower::{FLOOR_HEIGHT, FRONT, LIFT_EDGE};
 use bevy::prelude::*;
 use bevy::ui::UiSystems;
@@ -16,7 +17,7 @@ const BUBBLE_WIDTH: f32 = 280.0;
 const MARGIN: f32 = 12.0;
 
 pub fn plugin(app: &mut App) {
-    app.add_systems(Update, (show_signs, show_names, show_deaf, show_remarks))
+    app.add_systems(Update, (show_signs, show_names, show_lacks, show_remarks))
         .add_systems(
             PostUpdate,
             place
@@ -49,21 +50,71 @@ impl Label {
 /// Names that would cover each other are stacked.
 const NAME_SIZE: Vec2 = Vec2::new(74.0, 21.0);
 
-/// A crossed out speaker, over who is not in voice and so hears nobody.
-const DEAF: [&str; 9] = [
-    "....#......",
-    "...##......",
-    "..###.#...#",
-    "#####..#.#.",
-    "#####...#..",
-    "#####..#.#.",
-    "..###.#...#",
-    "...##......",
-    "....#......",
-];
-const DEAF_PITCH: f32 = 4.0;
+/// What is over the head of someone who does not hear, or is not heard.
+#[derive(Clone, Copy, PartialEq)]
+enum Lack {
+    /// Is not in voice.
+    Voice,
+    /// Has the microphone off.
+    Microphone,
+}
+
 /// With the space below it.
-const DEAF_HEIGHT: f32 = DEAF.len() as f32 * DEAF_PITCH + 4.0;
+const SIGN_HEIGHT: f32 = 40.0;
+
+impl Lack {
+    fn of(member: &Member) -> Option<Self> {
+        match (member.in_voice, member.muted) {
+            (false, _) => Some(Self::Voice),
+            (true, true) => Some(Self::Microphone),
+            (true, false) => None,
+        }
+    }
+
+    /// A crossed out speaker, or a crossed out microphone, and how far apart
+    /// its dots are.
+    fn picture(self) -> (&'static [&'static str], f32) {
+        match self {
+            Self::Voice => (
+                &[
+                    "....#......",
+                    "...##......",
+                    "..###.#...#",
+                    "#####..#.#.",
+                    "#####...#..",
+                    "#####..#.#.",
+                    "..###.#...#",
+                    "...##......",
+                    "....#......",
+                ],
+                4.0,
+            ),
+            Self::Microphone => (
+                &[
+                    ".#....###......",
+                    "..#..#####.....",
+                    "...#.#####.....",
+                    "....#.####.....",
+                    ".....#.###.....",
+                    "...#..#.##.#...",
+                    "...#.#.#.#.#...",
+                    "...#..#.#..#...",
+                    "....#....#.....",
+                    ".....####.#....",
+                    ".......#...#...",
+                    ".......#....#..",
+                    ".....#####...#.",
+                ],
+                3.0,
+            ),
+        }
+    }
+}
+
+/// The space it takes over a name.
+fn sign_height(member: &Member) -> f32 {
+    Lack::of(member).map_or(0.0, |_| SIGN_HEIGHT)
+}
 
 /// Follows something in the tower across the screen.
 #[derive(Component)]
@@ -79,9 +130,9 @@ struct Follows {
 #[derive(Component)]
 struct NameOf(Entity);
 
-/// The crossed out speaker over a name.
+/// A picture over the name of this person, for when it applies.
 #[derive(Component)]
-struct DeafSign(Entity);
+struct LackSign(Entity, Lack);
 
 #[derive(Component)]
 struct Bubble(Entity);
@@ -181,31 +232,35 @@ fn show_names(
                         TextLayout::no_wrap(),
                     ))
                     .with_children(|name| {
-                        let width = DEAF[0].len() as f32 * DEAF_PITCH;
-                        let picture = Node {
-                            position_type: PositionType::Absolute,
-                            left: percent(50),
-                            bottom: percent(100),
-                            width: px(width),
-                            height: px(DEAF_HEIGHT),
-                            margin: UiRect::left(px(-width / 2.0)),
-                            ..default()
-                        };
-                        let lit = DEAF.iter().enumerate().flat_map(|(row, dots)| {
-                            let columns = dots.match_indices('#');
-                            columns.map(move |(column, _)| (row, column))
-                        });
-                        name.spawn((DeafSign(entity), picture, Visibility::Hidden))
-                            .with_children(|it| show_dots(it, DEAF_PITCH, FAILED, lit));
+                        for lack in [Lack::Voice, Lack::Microphone] {
+                            let (rows, pitch) = lack.picture();
+                            let width = rows[0].len() as f32 * pitch;
+                            let node = Node {
+                                position_type: PositionType::Absolute,
+                                left: percent(50),
+                                bottom: percent(100),
+                                width: px(width),
+                                height: px(SIGN_HEIGHT),
+                                margin: UiRect::left(px(-width / 2.0)),
+                                ..default()
+                            };
+                            let lit = rows.iter().enumerate().flat_map(|(row, dots)| {
+                                let columns = dots.match_indices('#');
+                                columns.map(move |(column, _)| (row, column))
+                            });
+                            name.spawn((LackSign(entity, lack), node, Visibility::Hidden))
+                                .with_children(|it| show_dots(it, pitch, FAILED, lit));
+                        }
                     });
             });
     }
 }
 
-fn show_deaf(people: Query<&Person>, mut signs: Query<(&DeafSign, &mut Visibility)>) {
-    for (DeafSign(person), mut visibility) in &mut signs {
-        let is_deaf = (people.get(*person)).is_ok_and(|person| !person.member.in_voice);
-        visibility.set_if_neq(match is_deaf {
+fn show_lacks(people: Query<&Person>, mut signs: Query<(&LackSign, &mut Visibility)>) {
+    for (LackSign(person, lack), mut visibility) in &mut signs {
+        let person = people.get(*person).ok();
+        let applies = person.and_then(|it| Lack::of(&it.member)) == Some(*lack);
+        visibility.set_if_neq(match applies {
             true => Visibility::Inherited,
             false => Visibility::Hidden,
         });
@@ -251,11 +306,7 @@ fn show_remarks(
             size: None,
             stays_visible: true,
         };
-        let below = if person.member.in_voice {
-            0.0
-        } else {
-            DEAF_HEIGHT
-        };
+        let below = sign_height(&person.member);
         commands
             .spawn((Bubble(entity), follows, anchor(), Visibility::Hidden))
             .with_children(|anchor| {
@@ -352,8 +403,8 @@ fn place(
             }
         }
         if follows.size.is_none() && !follows.stays_visible {
-            let is_deaf = (people.get(follows.target)).is_ok_and(|it| !it.member.in_voice);
-            let height = NAME_SIZE.y + if is_deaf { DEAF_HEIGHT } else { 0.0 };
+            let person = people.get(follows.target);
+            let height = NAME_SIZE.y + person.map_or(0.0, |it| sign_height(&it.member));
             let covers = |(other, its_height): &(Vec2, f32), place: Vec2| {
                 (other.x - place.x).abs() < NAME_SIZE.x
                     && place.y - height < other.y

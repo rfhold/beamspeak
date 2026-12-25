@@ -270,7 +270,8 @@ are in voice, people nearby hear you while you talk on the phone, and you hear
 them.
 
 Whoever is not in voice has a red, crossed out speaker over their head, as they
-hear nobody.
+hear nobody. A red, crossed out microphone means that they hear you, but have
+muted themselves.
 
 On phones, a thumbstick walks, pushing far beyond it runs, and two fingers zoom.
 

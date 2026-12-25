@@ -1250,6 +1250,7 @@ mod tests {
                 active: true,
                 voice_id: 5,
                 volume: None,
+                muted: false,
             }),
         ]
     }

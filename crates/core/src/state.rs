@@ -193,6 +193,8 @@ pub struct Member {
     /// Whether they are looking at their phone.
     pub on_phone: bool,
     pub in_voice: bool,
+    /// Whether their microphone is off, if they are in voice.
+    pub muted: bool,
     pub speaking: bool,
     /// How loud they should be, if not fully.
     pub volume: Option<f32>,
@@ -355,6 +357,7 @@ impl State {
         Member {
             name: self.name.clone(),
             in_voice: self.in_voice,
+            muted: self.muted,
             speaking: self.speaking,
             remark: self.remark.clone(),
             link: self.relay,

@@ -98,6 +98,8 @@ them that way.
 
 Without a position there is still `VoicePublish.volume`, for someone whose
 client knows how far away they are. Everyone else plays them that loud.
+`VoicePublish.muted` tells others that the microphone is off. Publish the same
+stream again to change either.
 
 ## Other servers
 

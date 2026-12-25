@@ -99,6 +99,7 @@ pub struct Member {
     stream_id: Option<String>,
     /// How loud others should play them.
     volume: Option<f32>,
+    muted: bool,
     pose: Option<pb::SpatialEvent>,
 }
 
@@ -114,6 +115,7 @@ impl Member {
             alias: String::new(),
             stream_id: None,
             volume: None,
+            muted: false,
             pose: None,
         }
     }
@@ -149,6 +151,7 @@ impl Member {
             active,
             voice_id: self.voice_id,
             volume: self.volume,
+            muted: self.muted,
         })
     }
 }
@@ -445,9 +448,11 @@ impl Hub {
         id: &str,
         stream_id: String,
         volume: Option<f32>,
+        muted: bool,
     ) -> Result<(), Refusal> {
         let member = self.member(name, id)?;
         member.volume = volume;
+        member.muted = muted;
         let started = member.voice(name, &stream_id, true);
         let replaced = member.stream_id.replace(stream_id.clone());
         let replaced = replaced.filter(|old| *old != stream_id);

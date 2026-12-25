@@ -621,7 +621,10 @@ impl Session {
     }
 
     pub fn set_muted(&mut self, muted: bool) {
-        self.state.muted = muted;
+        let before = std::mem::replace(&mut self.state.muted, muted);
+        if self.state.in_voice && before != muted {
+            self.publish_voice();
+        }
     }
 
     /// Shows the server a pass from the service it trusts. Set the first one
@@ -1029,10 +1032,11 @@ impl Session {
         };
         let before = std::mem::replace(&mut member.in_voice, event.active);
         member.voice_id = event.voice_id;
+        member.muted = event.muted;
         // Nonsense, even NaN, counts as full volume.
         member.volume = event.volume.filter(|it| (0.0..=1.0).contains(it));
         if event.active {
-            // Otherwise only the volume has changed.
+            // Otherwise only the volume has changed, or whether they are muted.
             if !before {
                 self.offer(&peer);
             }
@@ -1350,6 +1354,7 @@ impl Session {
                 scope: self.state.channel.clone(),
                 stream_id: STREAM_ID.into(),
                 volume: (self.volume < 1.0).then_some(self.volume),
+                muted: self.state.muted,
             }));
             if self.relayed_voices > 0 && self.state.relay.is_none() {
                 self.open_relay();
@@ -1803,6 +1808,7 @@ mod tests {
             active,
             voice_id: 70,
             volume: None,
+            muted: false,
         };
         receive(session, Body::VoiceEvent(event));
     }
@@ -2057,6 +2063,26 @@ mod tests {
     }
 
     #[test]
+    fn others_hear_whether_the_microphone_is_off() {
+        let mut session = session(None);
+        let told = |session: &mut Session| -> Vec<bool> {
+            let bodies = sent(session).into_iter();
+            bodies
+                .filter_map(|body| match body {
+                    Body::VoicePublish(voice) => Some(voice.muted),
+                    _ => None,
+                })
+                .collect()
+        };
+        session.set_muted(true);
+        assert_eq!(told(&mut session), []);
+        session.set_voice(true);
+        session.set_muted(true);
+        session.set_muted(false);
+        assert_eq!(told(&mut session), [true, false]);
+    }
+
+    #[test]
     fn a_refused_login_is_final() {
         let mut session = Session::new(Identity::from_seed([7; 32]), None);
         session.opened("ws://localhost:8080");
@@ -2134,6 +2160,7 @@ mod tests {
             active: true,
             voice_id: 70,
             volume: Some(0.5),
+            muted: false,
         };
         receive(&mut session, Body::VoiceEvent(quieter));
         assert_eq!(session.state().members["z"].link.map(|it| it.id), link);

@@ -476,12 +476,13 @@ impl Client {
                 scope,
                 stream_id,
                 volume,
+                muted,
             }) => {
                 check_name(&stream_id)?;
                 if volume.is_some_and(|volume| !(0.0..=1.0).contains(&volume)) {
                     return refuse("invalid_volume", "volume goes from 0 to 1");
                 }
-                hub.start_voice(&scope, id, stream_id, volume)?;
+                hub.start_voice(&scope, id, stream_id, volume, muted)?;
                 let previous = self.voice_scope.replace(scope.clone());
                 if let Some(previous) = previous.filter(|previous| *previous != scope) {
                     hub.stop_voice(&previous, id);
