@@ -31,7 +31,8 @@ restore)
     while read -r name place; do
         [ -n "$name" ] || continue
         echo "$name" >&2
-        case $place in *://*) ;; *) mkdir -p "$(dirname "$place")" ;; esac
+        # The servers' users have to get through; the stores stay private.
+        case $place in *://*) ;; *) (umask 022 && mkdir -p "$(dirname "$place")") ;; esac
         beamspeak-store "$work/$name.sqlite" "$place" </dev/null
     done <"$stores"
     ;;

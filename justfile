@@ -20,3 +20,7 @@ publish platform mode="":
 # Install the server package from `just package debian` on the machine.
 deploy *args:
     cd infra/pulumi && bun install --frozen-lockfile && pulumi up --stack prod {{ args }}
+
+# `down FOLDER` keeps a last backup there and deletes the machine. `up BACKUP` brings it back.
+spin direction place:
+    scripts/spin.sh {{ quote(direction) }} {{ quote(place) }}

@@ -312,6 +312,23 @@ TLS. `just deploy` needs the tokens for Hetzner, Cloudflare and the Pulumi
 backend, and must run from an address in `adminCidrs`. The private server's tower
 has the others in it, never the other way around.
 
+A machine costs the same while it is switched off, so spinning down deletes it:
+
+```sh
+just spin down ~/backups                            # a last backup, then away with it
+just spin up ~/backups/beamspeak-20261225T120000Z.tar
+```
+
+The servers stop for the last backup, which is restored on this computer to see
+that it works. Pulumi then asks before it deletes anything, and if you decline,
+the servers start again. The address, DNS records and keys stay. The same way
+back also replaces a machine that was lost. New machines get new certificates,
+and Let's Encrypt gives only five a week for the same name.
+
+`backupKeys` in the stack's configuration lists the public SSH keys that may
+fetch backups from the machine, and can do nothing else there. A new machine
+refuses to start without a backup, unless told to begin with `none`.
+
 ## Security
 
 - A user is an Ed25519 key. By default anyone may join; restrict that with
