@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use beamspeak_browser::{default_server, window};
+use beamspeak_browser::{Standing, default_server, window};
 use beamspeak_core::{
     Chat, Earlier, Entry, Keep, Limit, LinkPhase, MAX_TEXT_BYTES, Member, NAME_DOTS, Roster, State,
     Status, clean_alias, hex, name_dots, name_hue, parse_server,
@@ -89,21 +89,7 @@ impl Page {
         } else if server.value().is_empty() {
             server.set_value(&default_server());
         }
-        // Hidden fields cannot have the focus.
-        get::<Element>("welcome").set_class_name("");
         get::<HtmlButtonElement>("enter").set_disabled(false);
-        // Elsewhere, the default is only a guess.
-        let is_known = window()
-            .location()
-            .protocol()
-            .is_ok_and(|it| it == "https:");
-        if is_known {
-            focus(if alias.is_empty() { "alias" } else { "enter" });
-        } else {
-            show_options();
-            focus("server");
-        }
-        show_destination();
         Self {
             home: String::new(),
             layout: Layout::default(),
@@ -215,7 +201,9 @@ impl Page {
     }
 
     fn reveal(&self, connected: bool) {
-        get::<HtmlElement>("welcome").set_hidden(connected);
+        let welcome = get::<HtmlElement>("welcome");
+        welcome.set_class_name("");
+        welcome.set_hidden(connected);
         get::<HtmlElement>("window").set_hidden(!connected);
     }
 
@@ -1031,21 +1019,66 @@ pub fn show_options() {
     set(&get("options"), "open", "");
 }
 
-/// Says where the button leads.
-pub fn show_destination() {
+/// Shows the first page, once it is known what to ask there.
+pub fn begin() {
+    let welcome = get::<Element>("welcome");
+    if welcome.class_name().is_empty() {
+        return;
+    }
+    // Hidden fields cannot have the focus.
+    welcome.set_class_name("");
+    let location = window().location();
+    // Elsewhere, the default is only a guess.
+    if location.protocol().is_ok_and(|it| it == "https:") {
+        let alias = get::<HtmlInputElement>("alias");
+        let wanted = !alias.hidden() && alias.value().is_empty();
+        focus(if wanted { "alias" } else { "enter" });
+    } else {
+        show_options();
+        focus("server");
+    }
+}
+
+/// Says where the button leads, given how the user stands with the server.
+pub fn show_destination(standing: Option<&Standing>) {
     let (url, invite) = parse_server(&get::<HtmlInputElement>("server").value());
     let host = url.split("://").last().unwrap_or_default();
-    let (text, action) = match (host, invite) {
-        ("", _) => (
-            "Talk and write with everyone on a server.".into(),
-            "Connect",
-        ),
-        (_, None) => (
-            format!("Talk and write with everyone on {host}."),
-            "Connect",
-        ),
-        (_, Some(_)) => (format!("You are invited to {host}."), "Accept invite"),
+    let invited = invite.is_some();
+    let place = if host.is_empty() { "a server" } else { host };
+    let text = match standing {
+        Some(Standing::SignedIn(name)) if !name.is_empty() && invited => {
+            format!("You are invited to {host}, and signed in as @{name}.")
+        }
+        Some(Standing::SignedIn(name)) if !name.is_empty() => {
+            format!("Connect to {host} as @{name}?")
+        }
+        Some(Standing::SignedOut(_)) if invited => {
+            format!("You are invited to {host}. Sign in or create an account to join.")
+        }
+        Some(Standing::SignedOut(_)) => {
+            format!("Sign in to talk and write with everyone on {host}.")
+        }
+        _ if invited => format!("You are invited to {host}."),
+        _ => format!("Talk and write with everyone on {place}."),
     };
+    let action = match standing {
+        _ if invited => "Accept invite",
+        Some(Standing::SignedOut(_)) => "Sign in",
+        _ => "Connect",
+    };
+    // Accounts have names of their own.
+    let named = matches!(
+        standing,
+        Some(Standing::SignedIn(_) | Standing::SignedOut(_))
+    );
+    let alias = get::<HtmlElement>("alias");
+    let element: &Element = &alias;
+    let focused = document().active_element().as_ref() == Some(element);
+    alias.set_hidden(named);
+    get::<HtmlElement>("alias-label").set_hidden(named);
+    if named && focused {
+        focus("enter");
+    }
     set_text(&get("destination"), &text);
     set_text(&get("enter"), action);
 }

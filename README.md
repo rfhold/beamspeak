@@ -62,7 +62,7 @@ quiet level and your speaking level.
 
 Everyone can choose a name when connecting. The client remembers it and uses it
 on every server. Whoever leaves it empty goes by the name of their account, if
-the server uses accounts. Where two people in a channel share a name, both are shown with
+the server uses accounts; the browser client does not ask for another then. Where two people in a channel share a name, both are shown with
 the start of their key.
 
 `--members` makes a server that only its owners, and whoever they invite,
@@ -87,8 +87,10 @@ cargo run -p beamspeak-server -- --web-dir target/web \
   --trust-issuer PUBLIC_KEY --accounts http://localhost:8082
 ```
 
-Connecting then includes signing in, once per device. The desktop and 3D
-clients open the browser for that. Each account has a name that no other has,
+Connecting then includes signing in, once per device: users enter their name, or
+a new one to create an account. The browser client asks a server first, so it
+offers either to sign in or, if that is done, only to connect. The desktop and 3D
+clients open the browser for signing in. Each account has a name that no other has,
 whatever the case of its letters. On the service's page, users can change it, add passkeys,
 sign out devices, and get a link and QR code for using their account on another
 device, such as a phone.

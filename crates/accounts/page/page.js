@@ -187,31 +187,55 @@ function listen(element, event, action) {
   });
 }
 
-// Says early whether a name is free, so that the click on the button needs no
-// answer from the service before the passkey dialog.
-let checked;
+// Whether each name that was asked about is free. The answer comes early, so
+// that the click on the button needs none before the passkey dialog.
+const free = new Map();
+const typed = () => get("name").value.trim();
 async function check(name) {
-  await call("name", { name });
-  checked = name;
+  if (!free.has(name)) free.set(name, (await call("name", { name })).free);
+}
+
+// Says what the button will do.
+function explainButton() {
+  if (recovery) return (get("go").textContent = "Make a passkey");
+  const name = typed();
+  const known = name && free.get(name);
+  get("go").textContent = known === true ? `Create account @${name}`
+    : known === false ? `Sign in as @${name}`
+    : name ? "Continue" : "Sign in with a passkey";
+  get("meaning").textContent = known === true ? "Nobody has this name yet."
+    : known === false ? "This name is taken. If it is not yours, choose another one."
+    : "Leave it empty to choose from your passkeys.";
 }
 let typing;
 get("name").addEventListener("input", () => {
   clearTimeout(typing);
+  get("problem").textContent = "";
+  explainButton();
   typing = setTimeout(async () => {
-    const name = get("name").value.trim();
+    const name = typed();
     const problem = name.length < 2 ? "" : await check(name).then(() => "", (error) => error.message);
-    if (name === get("name").value.trim()) get("problem").textContent = problem;
+    if (name !== typed()) return;
+    get("problem").textContent = problem;
+    explainButton();
   }, 300);
 });
 
-listen(get("login"), "click", async () => {
-  await logIn();
-  await goOn();
-});
-listen(get("new"), "submit", async () => {
-  const name = get("name").value.trim();
-  if (!recovery && name !== checked) await check(name);
-  await register(recovery ? "" : name);
+listen(get("enter"), "submit", async () => {
+  const name = recovery ? "" : typed();
+  if (name && !free.has(name)) {
+    await check(name);
+    explainButton();
+    // Nobody gets an account by a typing mistake.
+    if (free.get(name)) return;
+  }
+  if (recovery || (name && free.get(name))) {
+    // Someone may take it meanwhile.
+    free.delete(name);
+    await register(name);
+  } else {
+    await logIn();
+  }
   await goOn();
 });
 listen(get("rename"), "submit", async () => {
@@ -250,16 +274,10 @@ if (linking) {
   get("purpose").textContent = site ? `Sign in to ${site}.` : `Sign in to the BeamSpeak app: ${device}.`;
   if (wanted.has("invited")) {
     get("purpose").textContent = `You are invited to ${site || "a BeamSpeak server"}.`;
-    get("name-label").textContent = "Choose a name for your account.";
-    get("login").textContent = "I already have an account";
-    get("purpose").after(get("new"));
-    get("or").after(get("login"));
-    get("login").classList.remove("primary");
-    get("create").classList.add("primary");
   }
   const name = (wanted.get("name") ?? "").replace(/[^A-Za-z0-9_-]/g, "");
   get("name").value = name;
-  if (name) check(name).catch(() => {});
+  if (name) check(name).then(explainButton, () => {});
 }
 asked?.then(
   ({ app, server }) => {
@@ -269,10 +287,11 @@ asked?.then(
 );
 if (recovery) {
   get("purpose").textContent = "Make a passkey on this device to use your account here.";
-  get("login").hidden = get("or").hidden = get("name").hidden = get("name-label").hidden = true;
-  get("create").textContent = "Make a passkey";
+  get("name").hidden = get("name-label").hidden = get("meaning").hidden = true;
 }
+explainButton();
 show("start");
+if (!recovery) get("name").focus();
 if (!window.PublicKeyCredential?.parseRequestOptionsFromJSON) {
   get("problem").textContent = "This browser is too old for passkeys, or is part of another app. Open this page in your usual browser.";
 } else {

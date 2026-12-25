@@ -1,7 +1,7 @@
 //! Signing in at the service where a server's users have their accounts.
 
 use beamspeak_protocol as pb;
-use beamspeak_protocol::Message;
+use beamspeak_protocol::{Body, Envelope, Message};
 
 /// What the service gives to a device that is signed in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -40,6 +40,30 @@ pub(crate) fn is_for(pass: &[u8], address: &str) -> bool {
     let signed = pb::SignedPass::decode(pass);
     let pass = signed.and_then(|signed| pb::Pass::decode(signed.pass));
     pass.is_ok_and(|pass| pass.servers.iter().any(|server| server == address))
+}
+
+/// What to send to a server to learn with [`accounts_in`] who admits its users,
+/// without logging in.
+pub fn greeting(key: &[u8; 32]) -> Vec<u8> {
+    let hello = pb::ClientHello {
+        supported_versions: vec![pb::VERSION],
+        capabilities: Vec::new(),
+        public_key: key.to_vec().into(),
+    };
+    Envelope::new(1, Body::ClientHello(hello)).encode_to_vec()
+}
+
+/// The account service in the answer of the server at `url`. Empty if it has
+/// none, `None` if this is no answer or the service must not be used.
+pub fn accounts_in(answer: &[u8], url: &str) -> Option<String> {
+    match Envelope::decode(answer).ok()?.body? {
+        Body::ServerHello(hello) => {
+            let usable =
+                hello.accounts.is_empty() || is_usable(&hello.accounts, &pb::address(url)?);
+            usable.then_some(hello.accounts)
+        }
+        _ => None,
+    }
 }
 
 /// The page where the user links the device with this key to their account.
@@ -86,6 +110,25 @@ mod tests {
         ] {
             assert!(!is_usable(bad, far), "{bad}");
         }
+    }
+
+    #[test]
+    fn answers_name_the_service() {
+        let answer = |accounts: &str| {
+            let hello = pb::ServerHello {
+                accounts: accounts.into(),
+                ..Default::default()
+            };
+            Envelope::new(1, Body::ServerHello(hello)).encode_to_vec()
+        };
+        let ask = |accounts| accounts_in(&answer(accounts), "wss://voice.example");
+        assert_eq!(ask("https://id.example").unwrap(), "https://id.example");
+        assert_eq!(ask("").unwrap(), "");
+        assert_eq!(ask("http://localhost:80"), None);
+        assert_eq!(
+            accounts_in(&greeting(&[1; 32]), "wss://voice.example"),
+            None
+        );
     }
 
     #[test]

@@ -200,6 +200,11 @@ link in the log, as accounts do not exist before the service runs.
   Passes carry them. Accounts from before that keep their name if it was free and
   suitable; the others choose one when they next use their passkey, and get
   passes without a name until then.
+- **A server says who admits its users before they log in**, so the browser client
+  asks it on the first page. It asks the page's own server at once, and others
+  only once the user has entered their address.
+- **Nobody creates an account by a typing mistake.** The button says whether it
+  signs in or creates an account, and changes that only without acting on it.
 - **Passkeys belong to beamspeak.io**, the parent of all hosts, but only
   id.beamspeak.io can use them, because the service checks where they were used.
 

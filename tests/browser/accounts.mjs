@@ -46,6 +46,27 @@ const connect = async (page, address) => {
 const shows = (page, id) =>
   holds(id, page, `!(document.getElementById(${JSON.stringify(id)})?.hidden ?? true)`);
 const press = (page, id) => page.eval(`void document.getElementById(${JSON.stringify(id)}).click()`);
+const label = (page, id, text) =>
+  holds(text, page, `document.getElementById("${id}")?.textContent === ${JSON.stringify(text)}`);
+// On the page of the account service.
+const enter = async (page, name) => {
+  await shows(page, "start");
+  await page.eval(`(() => {
+    const input = document.getElementById("name");
+    input.value = ${JSON.stringify(name)};
+    input.dispatchEvent(new Event("input"));
+  })()`);
+};
+const signIn = async (page, name = "") => {
+  await enter(page, name);
+  await label(page, "go", name ? `Sign in as @${name}` : "Sign in with a passkey");
+  await press(page, "go");
+};
+const signUp = async (page, name) => {
+  await enter(page, name);
+  await label(page, "go", `Create account @${name}`);
+  await press(page, "go");
+};
 const trouble = (page, text) =>
   holds(text, page, `document.body.textContent.includes(${JSON.stringify(text)})`);
 
@@ -76,12 +97,10 @@ try {
   firefox = await launch(18825, {}, { passkeys: true });
   const page = await firefox.page(web(PRIVATE_WEB));
   await connect(page, claim);
-  await shows(page, "start");
-  await page.eval(`void (document.getElementById("name").value = "Ann B")`);
-  await press(page, "create");
+  await enter(page, "Ann B");
+  await press(page, "go");
   await trouble(page, "2 to 32 letters");
-  await page.eval(`void (document.getElementById("name").value = "Ann")`);
-  await press(page, "create");
+  await signUp(page, "Ann");
   await status(page, "Connected");
   assert.equal(await page.eval("location.hash"), "", "the code leaves the address bar");
   await shows(page, "managing");
@@ -98,10 +117,40 @@ try {
   await page.eval("localStorage.clear()");
   await page.reload();
   await connect(page, url(PRIVATE));
-  await shows(page, "start");
-  await press(page, "login");
+  await signIn(page, "Ann");
   await status(page, "Connected");
   await shows(page, "managing");
+
+  const type = async (address) => {
+    await page.reload();
+    await ready(page);
+    await page.selectAll();
+    // Leaving the field has the page ask the server.
+    await page.keys(address, "Tab");
+  };
+  const alias = () => page.eval(`!document.getElementById("alias").hidden`);
+  await type(url(PRIVATE));
+  await label(page, "destination", `Connect to 127.0.0.1:${PRIVATE} as @Ann?`);
+  await label(page, "enter", "Connect");
+  assert.equal(await alias(), false, "the account has a name");
+  if (process.env.SHOTS) {
+    writeFileSync(join(process.env.SHOTS, "web-signed-in.png"), Buffer.from(await page.screenshot(), "base64"));
+  }
+  await page.eval("localStorage.clear()");
+  await type(url(PRIVATE));
+  await label(page, "enter", "Sign in");
+  if (process.env.SHOTS) {
+    writeFileSync(join(process.env.SHOTS, "web-signed-out.png"), Buffer.from(await page.screenshot(), "base64"));
+  }
+  await press(page, "enter");
+  await enter(page, "Annn");
+  await label(page, "go", "Create account @Annn");
+  if (process.env.SHOTS) {
+    writeFileSync(join(process.env.SHOTS, "account-new.png"), Buffer.from(await page.screenshot(), "base64"));
+  }
+  await signIn(page, "Ann");
+  await status(page, "Connected");
+  step("the first page knows whether to sign in or only to connect");
   step("another device needs the passkey, but no invite");
 
   // Stands in for the user's browser, by writing down what it should open.
@@ -118,7 +167,7 @@ try {
   const browser = await firefox.page(readFileSync(opened, "utf8"));
   await shows(browser, "start");
   assert.match(await browser.text("purpose"), /Desktop/);
-  await press(browser, "login");
+  await signIn(browser);
   await until("native client", () => native.log.includes("status connected"));
   await trouble(browser, "go back to BeamSpeak");
   step("a native client signs in through the browser");
@@ -126,15 +175,13 @@ try {
   const lure = `${accounts}/#key=${"ab".repeat(32)}&return=${encodeURIComponent("https://evil.example/?code=")}`;
   await browser.navigate("about:blank");
   await browser.navigate(lure);
-  await shows(browser, "start");
-  await press(browser, "login");
+  await signIn(browser);
   await trouble(browser, "BeamSpeak did not ask for this");
   step("codes go only to BeamSpeak");
 
   await browser.navigate("about:blank");
   await browser.navigate(accounts);
-  await shows(browser, "start");
-  await press(browser, "login");
+  await signIn(browser);
   await shows(browser, "account");
   assert.equal(await browser.text("who"), "Ann");
   for (const name of ["Anna", "Ann"]) {
@@ -145,10 +192,10 @@ try {
     await shows(browser, "account");
     await until("the new name", async () => (await browser.text("who")) === name);
   }
-  assert.equal(await browser.count("#devices li"), 3);
+  assert.equal(await browser.count("#devices li"), 4);
   await browser.eval(`void (window.confirm = () => true)`);
-  await browser.eval(`void [...document.querySelectorAll("#devices li button")].forEach((it, i) => i === 1 && it.click())`);
-  await until("one less", async () => (await browser.count("#devices li")) === 2);
+  await browser.eval(`void [...document.querySelectorAll("#devices li button")].forEach((it, i) => i === 2 && it.click())`);
+  await until("one less", async () => (await browser.count("#devices li")) === 3);
   await page.reload();
   await connect(page, url(PRIVATE));
   await shows(page, "start");
@@ -162,7 +209,7 @@ try {
   await browser.navigate("about:blank");
   await browser.navigate(addition);
   await shows(browser, "start");
-  await press(browser, "create");
+  await press(browser, "go");
   await shows(browser, "account");
   assert.equal(await browser.text("who"), "Ann");
   assert.equal(await browser.count("#passkeys li"), 2);
@@ -173,17 +220,16 @@ try {
   await browser.navigate("about:blank");
   await browser.navigate(recovery);
   await shows(browser, "start");
-  await press(browser, "create");
+  await press(browser, "go");
   await trouble(browser, "already has a passkey");
   await firefox.newKey();
-  await press(browser, "create");
+  await press(browser, "go");
   await shows(browser, "account");
   assert.equal(await browser.count("#passkeys li"), 3);
   step("a recovery link gives the account another passkey");
 
   await page.activate();
-  await shows(page, "start");
-  await press(page, "login");
+  await signIn(page);
   await status(page, "Connected");
   await shows(page, "managing");
   await press(page, "members");
@@ -191,8 +237,7 @@ try {
   const invite = await until("invite", () => page.eval(`document.getElementById("link").value`));
   await page.eval("localStorage.clear()");
   await page.navigate(`${web(PRIVATE_WEB)}tower.html?server=${encodeURIComponent(url(PRIVATE))}`);
-  await shows(page, "start");
-  await press(page, "login");
+  await signIn(page);
   await until("the tower", () => page.eval("location.pathname").then((it) => it === "/tower.html"));
   await holds("code to be used", page, `sessionStorage.getItem("beamspeak.sign-in") === null`);
   await sleep(3000);
@@ -293,11 +338,11 @@ try {
       for (const { target } of changes) if (watched.includes(target) && target.hidden) vanished.push(target.id);
     }).observe(document.body, { subtree: true, attributes: true, attributeFilter: ["hidden"] });
   })()`);
-  const enter = (name) => page.eval(`void document.querySelector('#channels [data-channel="${name}"]').click()`);
+  const openChannel = (name) => page.eval(`void document.querySelector('#channels [data-channel="${name}"]').click()`);
   await fill("channel", "side");
   await submit("new-channel");
   await until("the other limit", async () => (await kept()) === "Not kept");
-  await enter("lobby");
+  await openChannel("lobby");
   await until("the limit again", async () => (await kept()) === "Kept for good");
   assert.deepEqual(await page.eval("vanished"), []);
   await until("the server's word", () => page.eval(`!document.querySelector("#keep button").disabled`));
@@ -364,8 +409,7 @@ try {
   await browser.activate();
   await browser.navigate("about:blank");
   await browser.navigate(authorize());
-  await shows(browser, "start");
-  await press(browser, "login");
+  await signIn(browser);
   await shows(browser, "consent");
   assert.match(await browser.text("consent"), /Test Agent \(x\) wants to use 127\.0\.0\.1/);
   assert.equal(await browser.text("owner"), "@Ann/");
@@ -451,8 +495,7 @@ try {
   await browser.activate();
   await browser.navigate("about:blank");
   await browser.navigate(accounts);
-  await shows(browser, "start");
-  await press(browser, "login");
+  await signIn(browser);
   await shows(browser, "account");
   assert.equal(await browser.count("#agents li"), 1);
   await browser.eval(`void (window.confirm = () => true)`);
@@ -463,8 +506,7 @@ try {
 
   await browser.navigate("about:blank");
   await browser.navigate(authorize());
-  await shows(browser, "start");
-  await press(browser, "login");
+  await signIn(browser);
   await shows(browser, "consent");
   await press(browser, "deny");
   assert.equal((await back()).get("error"), "access_denied");
@@ -476,12 +518,9 @@ try {
   await guest.reload();
   await ready(guest);
   await connect(guest, invite);
-  await shows(guest, "start");
-  await guest.eval(`void (document.getElementById("name").value = "ann")`);
-  await press(guest, "create");
-  await trouble(guest, "taken");
-  await guest.eval(`void (document.getElementById("name").value = "Bob")`);
-  await press(guest, "create");
+  await enter(guest, "ann");
+  await label(guest, "go", "Sign in as @ann");
+  await signUp(guest, "Bob");
   await status(guest, "Connected");
   assert.equal(await guest.eval(`document.getElementById("managing").hidden`), true);
   step("an invited person makes an account and is let in");

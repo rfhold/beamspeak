@@ -4,12 +4,14 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use beamspeak_browser::{
-    Config, Engine, SignIn, load_alias, load_identity, parse_hex, returned, save_alias, window,
+    Config, Engine, SignIn, Standing, leave, load_alias, load_identity, look_up, parse_hex,
+    returned, save_alias, window,
 };
-use beamspeak_core::{Client, Identity, Status, TICK, parse_server};
+use beamspeak_core::{Client, Identity, Status, TICK, hex, parse_server};
 use beamspeak_tower::{CHANNEL, LAYOUT, Layout};
-use gloo_timers::callback::Interval;
+use gloo_timers::callback::{Interval, Timeout};
 use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::spawn_local;
 use web_sys::{Element, Event, HtmlInputElement, KeyboardEvent};
 
 use crate::dom::{get, listen, set_text};
@@ -17,6 +19,9 @@ use crate::page::{self, Page, View};
 use crate::{mention, menu};
 
 const DEFAULT_CHANNEL: &str = "lobby";
+/// How long to wait in milliseconds for a server to say what it wants, before
+/// showing the first page without that.
+const PATIENCE: u32 = 2000;
 
 struct App {
     identity: Identity,
@@ -25,6 +30,8 @@ struct App {
     engine: Option<Engine>,
     /// Whether connecting includes signing in, because the user just asked for it.
     sign_in: bool,
+    /// How the user stands with the server at this URL.
+    standing: Option<(String, Standing)>,
 }
 
 #[derive(Clone)]
@@ -36,6 +43,7 @@ pub fn start() -> Result<(), String> {
         page: Page::new(&load_alias()),
         engine: None,
         sign_in: false,
+        standing: None,
     })));
     app.listen();
     if let Some(sign_in) = returned() {
@@ -44,6 +52,10 @@ pub fn start() -> Result<(), String> {
     } else if page::asked_for().is_some() {
         app.connect(None);
         page::forget_asked_for();
+    } else {
+        page::show_destination(None);
+        app.look_up();
+        Timeout::new(PATIENCE, page::begin).forget();
     }
     let refresh = move || app.0.borrow_mut().refresh();
     Interval::new(TICK.as_millis() as u32, refresh).forget();
@@ -80,7 +92,9 @@ impl Handle {
             page::visit_tower(false);
         });
         on("visit-3d", "click", |_| page::visit_tower(true));
-        on("server", "input", |_| page::show_destination());
+        on("server", "input", |app| app.0.borrow().show_destination());
+        // Not while they are typing, as this contacts the server.
+        on("server", "change", Self::look_up);
         // Or nobody sees what is wrong.
         on("server", "invalid", |_| page::show_options());
         on("leave", "click", Self::leave);
@@ -230,9 +244,17 @@ impl Handle {
 
     fn connect(&self, sign_in: Option<SignIn>) {
         let url = page::value("server");
-        let alias = page::alias();
-        save_alias(&alias);
         let mut app = self.0.borrow_mut();
+        // The name of an account takes the place of whatever was chosen before.
+        let named = sign_in.is_some()
+            || matches!(app.standing(), Some(Standing::SignedIn(name)) if !name.is_empty());
+        let alias = if named { String::new() } else { page::alias() };
+        save_alias(&alias);
+        if let (None, Some(Standing::SignedOut(accounts))) = (&sign_in, app.standing()) {
+            page::save_form();
+            let key = hex(&app.identity.public_key());
+            return leave(accounts, &key, &alias, parse_server(&url).1.is_some());
+        }
         // Whoever comes back without success should not be sent there again.
         app.sign_in = sign_in.is_none();
         let started = Engine::start(Config {
@@ -258,6 +280,21 @@ impl Handle {
         let mut app = self.0.borrow_mut();
         app.engine = None;
         app.page.close("");
+        drop(app);
+        self.look_up();
+    }
+
+    /// Finds out what to ask on the first page.
+    fn look_up(&self) {
+        let app = self.clone();
+        let url = parse_server(&page::value("server")).0;
+        spawn_local(async move {
+            let key = app.0.borrow().identity.public_key();
+            let standing = look_up(&url, &key).await;
+            app.0.borrow_mut().standing = standing.map(|it| (url, it));
+            app.0.borrow().show_destination();
+            page::begin();
+        });
     }
 
     fn enter_channel(&self) {
@@ -369,6 +406,16 @@ fn sign_in(engine: &Engine) {
 }
 
 impl App {
+    /// How the user stands with the server that they entered, if that is known.
+    fn standing(&self) -> Option<&Standing> {
+        let (url, standing) = self.standing.as_ref()?;
+        (*url == parse_server(&page::value("server")).0).then_some(standing)
+    }
+
+    fn show_destination(&self) {
+        page::show_destination(self.standing());
+    }
+
     /// Shows what has changed.
     fn refresh(&mut self) {
         let Some(engine) = &mut self.engine else {

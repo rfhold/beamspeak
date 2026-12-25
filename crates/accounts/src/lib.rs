@@ -393,14 +393,12 @@ async fn name(State(service): Shared, Json(request): Json<Name>) -> Answer {
             "a name has 2 to 32 letters, digits, - and _, and starts and ends with a letter or digit",
         ));
     }
-    let free = match &request.session {
-        Some(session) => {
-            let account = service.account(session).await?;
-            service.store.rename(&account.id, &request.name).await?
-        }
-        None => service.store.is_free(&request.name).await?,
+    let Some(session) = &request.session else {
+        let free = service.store.is_free(&request.name).await?;
+        return Ok(Json(json!({ "free": free })));
     };
-    if !free {
+    let account = service.account(session).await?;
+    if !service.store.rename(&account.id, &request.name).await? {
         return Err(bad(&format!("the name {} is taken", request.name)));
     }
     Ok(Json(json!({})))

@@ -13,12 +13,11 @@
 
   <section id="start" hidden>
     <p id="purpose">Sign in to see your account.</p>
-    <button id="login" class="primary">Sign in with a passkey</button>
-    <hr id="or">
-    <form id="new">
-      <label for="name" id="name-label">New here? Choose a name that nobody else has.</label>
-      <input id="name" maxlength="32" autocomplete="username webauthn" placeholder="Letters, digits, - and _">
-      <button id="create">Create an account</button>
+    <form id="enter">
+      <label for="name" id="name-label">Your name, or a new one to create an account</label>
+      <input id="name" maxlength="32" autocomplete="username webauthn" autocapitalize="none" spellcheck="false" aria-describedby="meaning">
+      <p id="meaning" class="hint" role="status"></p>
+      <button id="go" class="primary">Sign in with a passkey</button>
     </form>
     <p class="hint">Your account is a passkey: your fingerprint, face, PIN or security key. There is no password, and nothing personal is stored here.</p>
   </section>

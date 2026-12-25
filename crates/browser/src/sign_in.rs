@@ -18,8 +18,9 @@ pub struct SignIn {
     pub(crate) code: String,
 }
 
-/// Leaves for the account service, which leads back here.
-pub(crate) fn leave(accounts: &str, key: &str, alias: &str, invited: bool) {
+/// Leaves for the account service, which leads back here. `key` is the user's
+/// public key in hexadecimal.
+pub fn leave(accounts: &str, key: &str, alias: &str, invited: bool) {
     let location = window().location();
     let page = location.href().unwrap_or_default();
     let page = page.split('#').next().unwrap_or_default();
