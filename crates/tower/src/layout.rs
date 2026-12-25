@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use anyhow::{Context, Result, ensure};
-use beamspeak_core::Destination;
+use beamspeak_core::{Destination, parse_server};
 use beamspeak_protocol::address;
 use serde::{Deserialize, Serialize};
 
@@ -80,6 +80,96 @@ impl Layout {
         serde_json::to_vec_pretty(self).unwrap_or_default()
     }
 
+    pub fn urls(&self) -> Vec<String> {
+        self.sites().map(|(_, site)| site.url.clone()).collect()
+    }
+
+    /// The servers for a list, the one at `home` first. That one is there even
+    /// if it has no place in the tower.
+    pub fn list(&self, home: &str) -> Vec<Site> {
+        let is_home = |site: &Site| address(&site.url) == address(home);
+        let (at_home, others): (Vec<_>, Vec<_>) = self
+            .sites()
+            .map(|(_, site)| site.clone())
+            .partition(is_home);
+        let first = at_home.into_iter().next().map(|site| Site {
+            url: home.into(),
+            ..site
+        });
+        let first = first.unwrap_or_else(|| Site::new("", home));
+        [first].into_iter().chain(others).collect()
+    }
+
+    /// Puts a server into the first free place. `server` is what a user enters
+    /// as one. Without a name it goes by its address.
+    pub fn add(&mut self, name: &str, server: &str) -> Result<()> {
+        let site = Site::new(name.trim(), &parse_server(server).0);
+        let is_new = self
+            .urls()
+            .iter()
+            .all(|url| address(url) != address(&site.url));
+        ensure!(is_new, "that server is already there");
+        self.change(|layout| {
+            if layout.slots().all(|slot| layout.site(slot).is_some()) {
+                layout.floors.push(Floor::default());
+            }
+            let free = layout.slots().find(|slot| layout.site(*slot).is_none());
+            if let Some(slot) = free.and_then(|slot| layout.site_mut(slot)) {
+                *slot = Some(site);
+            }
+        })
+    }
+
+    pub fn rename(&mut self, url: &str, name: &str) -> Result<()> {
+        self.change(|layout| {
+            if let Some(Some(site)) = layout.find(url).and_then(|slot| layout.site_mut(slot)) {
+                site.name = name.trim().into();
+            }
+        })
+    }
+
+    pub fn remove(&mut self, url: &str) -> Result<()> {
+        self.change(|layout| {
+            if let Some(slot) = layout.find(url).and_then(|slot| layout.site_mut(slot)) {
+                *slot = None;
+            }
+            while layout.floors.len() > 1 && layout.floors.last() == Some(&Floor::default()) {
+                layout.floors.pop();
+            }
+        })
+    }
+
+    /// Has a server trade places with the one before or after it in
+    /// [`Self::list`], where the one at `home` always stays first.
+    pub fn shift(&mut self, url: &str, home: &str, later: bool) {
+        let sites = self.sites();
+        let others = sites.filter(|(_, site)| address(&site.url) != address(home));
+        let slots: Vec<Slot> = others.map(|(slot, _)| slot).collect();
+        let from = slots.iter().position(|slot| Some(*slot) == self.find(url));
+        let to = from.and_then(|from| match later {
+            true => Some(from + 1),
+            false => from.checked_sub(1),
+        });
+        if let (Some(from), Some(to)) = (from, to)
+            && let Some(other) = slots.get(to)
+        {
+            self.swap(slots[from], *other);
+        }
+    }
+
+    fn find(&self, url: &str) -> Option<Slot> {
+        let mut sites = self.sites();
+        sites.find_map(|(slot, site)| (site.url == url).then_some(slot))
+    }
+
+    /// Does nothing if the result would not be valid.
+    fn change(&mut self, change: impl FnOnce(&mut Self)) -> Result<()> {
+        let mut changed = self.clone();
+        change(&mut changed);
+        *self = Self::parse(&changed.to_json())?;
+        Ok(())
+    }
+
     pub fn site(&self, slot: Slot) -> Option<&Site> {
         let floor = self.floors.get(slot.floor)?;
         match slot.side {
@@ -135,7 +225,19 @@ impl Layout {
 }
 
 impl Site {
-    fn channels(&self) -> impl Iterator<Item = &String> {
+    fn new(name: &str, url: &str) -> Self {
+        let host = url.split("://").last().unwrap_or_default();
+        let name = if name.is_empty() { host } else { name };
+        Self {
+            name: name.into(),
+            url: url.into(),
+            lobby: lobby(),
+            rooms: ["general", "music"].map(Into::into).into(),
+        }
+    }
+
+    /// The lobby first.
+    pub fn channels(&self) -> impl Iterator<Item = &String> {
         [&self.lobby].into_iter().chain(&self.rooms)
     }
 
@@ -189,6 +291,39 @@ pub(crate) mod tests {
         ] {
             assert!(Layout::parse(bad.as_bytes()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn servers_can_be_listed_and_managed() {
+        const HOME: &str = "wss://home.example";
+        let names = |layout: &Layout| -> Vec<String> {
+            let list = layout.list(HOME).into_iter();
+            list.map(|site| site.name).collect()
+        };
+        let mut layout = Layout::default();
+        assert_eq!(names(&layout), ["home.example"]);
+        layout.add("A", "a.example").unwrap();
+        layout.add("Home", "wss://home.example:443/").unwrap();
+        layout.add("", "ws://b.example:81").unwrap();
+        assert_eq!(names(&layout), ["Home", "A", "b.example:81"]);
+        assert_eq!(layout.list(HOME)[0].url, HOME);
+        assert_eq!(layout.floors.len(), 2);
+
+        let before = layout.clone();
+        for (name, server) in [("A2", "https://a.example"), ("C", "c d"), ("", "")] {
+            assert!(layout.add(name, server).is_err());
+        }
+        assert!(layout.rename("wss://a.example", " ").is_err());
+        assert_eq!(layout, before);
+
+        layout.rename("wss://a.example", "Ann's").unwrap();
+        layout.shift("wss://a.example", HOME, false);
+        assert_eq!(names(&layout), ["Home", "Ann's", "b.example:81"]);
+        layout.shift("wss://a.example", HOME, true);
+        assert_eq!(names(&layout), ["Home", "b.example:81", "Ann's"]);
+        layout.remove("wss://a.example").unwrap();
+        assert_eq!(names(&layout), ["Home", "b.example:81"]);
+        assert_eq!(layout.floors.len(), 1);
     }
 
     #[test]

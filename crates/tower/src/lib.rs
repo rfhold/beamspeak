@@ -16,6 +16,7 @@ mod lift;
 mod plan;
 mod sound;
 
+pub use anyhow::Result;
 pub use layout::{Layout, Site, Slot};
 pub use lift::Lift;
 pub use plan::*;

@@ -12,8 +12,6 @@ use crate::app::BeamSpeak;
 use crate::assets::Glyph;
 use crate::theme::you;
 
-const THROUGH: &str = "Another server to connect by way of, so that this one cannot \
-                       see your IP address. Whoever runs it can read your messages.";
 const DIRECT_VOICE: &str = "Only matters on servers that do not relay voice. \
                             There, others in voice can see your IP address.";
 
@@ -92,36 +90,25 @@ impl BeamSpeak {
     /// What few people need.
     fn options(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        v_flex()
-            .gap_3()
-            .child(div().text_sm().child("Through (optional)"))
-            .child(Input::new(&self.through).aria_label("Through"))
-            .child(
-                div()
-                    .pb_1()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(THROUGH),
-            )
-            .child(
-                v_flex()
-                    .pb_1()
-                    .gap_2()
-                    .child(
-                        Checkbox::new("direct-voice")
-                            .label("Allow direct voice")
-                            .checked(self.direct_voice)
-                            .on_click(cx.listener(|this, checked, _, cx| {
-                                this.direct_voice = *checked;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(DIRECT_VOICE),
-                    ),
-            )
+        v_flex().gap_3().child(
+            v_flex()
+                .pb_1()
+                .gap_2()
+                .child(
+                    Checkbox::new("direct-voice")
+                        .label("Allow direct voice")
+                        .checked(self.direct_voice)
+                        .on_click(cx.listener(|this, checked, _, cx| {
+                            this.direct_voice = *checked;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(DIRECT_VOICE),
+                ),
+        )
     }
 }

@@ -21,9 +21,6 @@
       <label for="server">Server address or invite link</label>
       <!-- Browsers would take anything else for a path on this site. -->
       <input id="server" placeholder="wss://host" pattern="\s*(wss?|https)://.+" title="ws://host:port, wss://host or an invite link" autocapitalize="off" spellcheck="false" required>
-      <label for="through">Through <span class="hint">(optional)</span></label>
-      <input id="through" placeholder="wss://host" pattern="\s*(wss?://.+)?" title="ws://host:port or wss://host" autocapitalize="off" spellcheck="false" aria-describedby="through-hint">
-      <p id="through-hint" class="hint">Another server to connect by way of, so that this one cannot see your IP address. Whoever runs it can read your messages.</p>
       <label class="choice">
         <input id="direct" type="checkbox" autocomplete="off" aria-describedby="direct-hint">
         Allow direct voice
@@ -38,6 +35,7 @@
 </main>
 
 <div id="window" hidden>
+  <nav id="strip" aria-label="Servers" hidden></nav>
   <div class="sidebar">
     <header id="place">
       <div>
@@ -47,7 +45,7 @@
       <button id="visit-3d" class="quiet" title="Walk around in 3D. Loads about 10 MB." aria-label="Visit in 3D">3D</button>
       <button id="leave" class="quiet" title="Leave this server" aria-label="Leave this server"><i class="icon leave"></i></button>
     </header>
-    <nav aria-label="Channels">
+    <nav id="places" aria-label="Channels">
       <ul id="channels"></ul>
       <form id="new-channel">
         <i class="icon plus"></i>
@@ -56,6 +54,7 @@
     </nav>
     <section id="managing" aria-label="This server" hidden>
       <button id="members"><i class="icon users"></i><span>Members</span></button>
+      <button id="manage-servers"><i class="icon server"></i><span>Servers</span></button>
     </section>
     <section id="controls" aria-label="Your voice">
       <div class="myself">
@@ -65,10 +64,12 @@
           <span id="audio" role="status"></span>
         </div>
       </div>
+      <button id="return" title="Go there" hidden></button>
       <select id="microphone" aria-label="Microphone" hidden><option value="">Default microphone</option></select>
       <div class="buttons">
         <button id="mute" title="F3" hidden></button>
         <button id="voice" title="F2"></button>
+        <button id="talk-here" title="Moves your voice to this server" hidden>Talk here</button>
       </div>
     </section>
   </div>
@@ -82,6 +83,10 @@
     <div id="notice" hidden>
       <p id="trouble" role="alert"></p>
       <button id="sign-in" class="primary">Sign in</button>
+      <form id="redeem" hidden>
+        <input id="invite-link" placeholder="Paste your invite link" aria-label="Invite link" autocapitalize="off" autocomplete="off" spellcheck="false">
+        <button class="primary">Use invite</button>
+      </form>
     </div>
     <div class="messages">
       <div id="logs"></div>
@@ -95,7 +100,7 @@
     </form>
   </main>
 
-  <main id="roster" tabindex="-1" hidden>
+  <main id="roster" class="managed" tabindex="-1" hidden>
     <header>
       <i class="icon users"></i>
       <h1>Members</h1>
@@ -116,6 +121,26 @@
       </section>
       <p id="roster-status" role="status"></p>
       <div id="roster-lists"></div>
+    </div>
+  </main>
+
+  <main id="servers" class="managed" tabindex="-1" hidden>
+    <header>
+      <i class="icon server"></i>
+      <h1>Servers</h1>
+      <button id="close-servers">Close</button>
+    </header>
+    <div class="scroller">
+      <section aria-label="Add a server">
+        <p>Everyone here sees these servers and reaches them through this one, so the others never learn anyone's IP address. Whoever runs a server decides who gets in.</p>
+        <form id="add-server" class="plate">
+          <input id="new-name" placeholder="Name" aria-label="Name of the server" maxlength="64" autocomplete="off">
+          <input id="new-server" placeholder="wss://host" aria-label="Address of the server" autocapitalize="off" autocomplete="off" spellcheck="false" required>
+          <button class="primary"><i class="icon plus"></i>Add server</button>
+        </form>
+        <p id="servers-problem" role="alert"></p>
+      </section>
+      <div id="server-list"></div>
     </div>
   </main>
 

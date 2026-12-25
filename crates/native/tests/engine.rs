@@ -78,16 +78,17 @@ struct User {
 impl User {
     /// Joins voice in the lobby, talking in a tone of `hz`.
     async fn join(server: SocketAddr, hz: f64, falloff: Option<Falloff>) -> Self {
-        Self::join_with(None, server, hz, falloff).await
+        Self::join_with(server, None, hz, falloff).await
     }
 
-    async fn join_through(gateway: Option<String>, server: SocketAddr, hz: f64) -> Self {
-        Self::join_with(gateway, server, hz, None).await
+    /// Does so on the server at `far`, which `home` leads to.
+    async fn join_through(home: SocketAddr, far: SocketAddr, hz: f64) -> Self {
+        Self::join_with(home, Some(far), hz, None).await
     }
 
     async fn join_with(
-        through: Option<String>,
         server: SocketAddr,
+        far: Option<SocketAddr>,
         hz: f64,
         falloff: Option<Falloff>,
     ) -> Self {
@@ -95,7 +96,6 @@ impl User {
         let engine = Engine::start(Config {
             alias: String::new(),
             url: format!("ws://{server}"),
-            through,
             identity: Identity::generate().unwrap(),
             pass: None,
             audio: Box::new(audio),
@@ -106,8 +106,11 @@ impl User {
             hearing: falloff.map(Into::into),
         });
         let engine = engine.unwrap();
-        engine.update(|session| {
+        engine.update(move |session| {
             session.join("lobby");
+            if let Some(far) = far {
+                session.show(&format!("ws://{far}"), "lobby");
+            }
             session.set_voice(true);
         });
         let mut user = User { engine, recorder };
@@ -178,7 +181,6 @@ async fn passes_keep_a_user_online_and_bring_them_back() {
     let engine = Engine::start(Config {
         alias: String::new(),
         url: url.clone(),
-        through: None,
         identity,
         pass: Some(pass(1000)),
         audio: Box::new(audio),
@@ -394,12 +396,10 @@ async fn voice_and_text_go_through_a_gateway() {
     let host = Server::bind(ANY_PORT.parse().unwrap(), config);
     let host = host.await.unwrap();
     let host_addr = host.local_addr().unwrap();
-    let through = Some(format!("ws://{host_addr}"));
     tokio::spawn(host.run());
 
     let mut there = User::join(far, 440.0, None).await;
-    // As the main channel.
-    let mut behind = User::join_through(through, far, 1000.0).await;
+    let mut behind = User::join_through(host_addr, far, 1000.0).await;
     there.linked_to(1).await;
     behind.linked_to(1).await;
     tokio::join!(there.assert_hears(1000.0), behind.assert_hears(440.0));

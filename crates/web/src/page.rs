@@ -1,13 +1,14 @@
 //! What is on the page. Everything from other people is inserted as text,
 //! never as markup.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use beamspeak_browser::{default_server, window};
 use beamspeak_core::{
     Chat, Entry, LinkPhase, MAX_TEXT_BYTES, Member, NAME_DOTS, Roster, State, Status, clean_alias,
     hex, name_dots, name_hue, parse_server,
 };
+use beamspeak_tower::{Layout, Site};
 use wasm_bindgen::prelude::*;
 use web_sys::{
     Element, HtmlButtonElement, HtmlElement, HtmlInputElement, HtmlOptionElement,
@@ -20,15 +21,47 @@ use crate::markdown;
 const MAX_ROWS: u32 = 10_000;
 
 pub struct Page {
-    channels: Vec<String>,
-    logs: HashMap<String, Log>,
+    /// The URL of the server that the user connected to.
+    home: String,
+    /// The servers to choose from, and whether the user may change them.
+    layout: Layout,
+    writable: bool,
+    /// The same as a list, the one at home first.
+    sites: Vec<Site>,
+    /// What else the user entered, by server.
+    channels: HashMap<String, Vec<String>>,
+    /// By server and channel.
+    logs: HashMap<(String, String), Log>,
+    /// Servers with messages that the user has not seen.
+    unread: HashSet<String>,
+    /// What the strip shows.
+    strip: Vec<Tile>,
     /// Who is listed.
     people: Vec<(&'static str, Vec<Member>)>,
-    /// Whether the user looks at the members of the server, not at a channel.
-    managing: bool,
+    view: View,
     roster: Option<Roster>,
     /// What is shown now. Absent until the user connects.
     state: Option<State>,
+    /// The same for where the user is in voice.
+    voice: Option<State>,
+}
+
+/// What the user looks at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Chat,
+    Members,
+    Servers,
+}
+
+/// A server in the strip.
+#[derive(PartialEq)]
+struct Tile {
+    url: String,
+    name: String,
+    current: bool,
+    unread: bool,
+    voiced: bool,
 }
 
 /// What was said in one channel.
@@ -68,29 +101,74 @@ impl Page {
         }
         show_destination();
         Self {
-            channels: ["lobby", "general", "music"].map(Into::into).into(),
+            home: String::new(),
+            layout: Layout::default(),
+            writable: false,
+            sites: Vec::new(),
+            channels: HashMap::new(),
             logs: HashMap::new(),
+            unread: HashSet::new(),
+            strip: Vec::new(),
             people: Vec::new(),
-            managing: false,
+            view: View::Chat,
             roster: None,
             state: None,
+            voice: None,
         }
     }
 
-    pub fn first_channel(&self) -> String {
-        self.channels[0].clone()
-    }
-
-    pub fn open(&mut self, server: &str) {
+    /// Begins at the server at `home`.
+    pub fn open(&mut self, home: &str) {
         self.logs.clear();
+        self.channels.clear();
+        self.unread.clear();
         get::<Element>("logs").set_text_content(None);
-        let host = server.split("://").last().unwrap_or_default();
-        get::<Element>("host").set_text_content(Some(host));
-        let through = get::<HtmlInputElement>("through").value();
-        get::<HtmlElement>("visit-3d").set_hidden(!through.trim().is_empty());
-        self.manage(false);
+        self.home = home.into();
+        self.set_layout(Layout::default(), false);
+        self.turn_to(View::Chat);
         self.reveal(true);
         focus("text");
+    }
+
+    /// Takes over which servers there are.
+    pub fn set_layout(&mut self, layout: Layout, writable: bool) {
+        self.sites = layout.list(&self.home);
+        self.layout = layout;
+        self.writable = writable;
+        self.show_servers();
+        if let Some(state) = self.state.clone() {
+            self.show_place(&state);
+            self.show_managing(&state);
+        }
+    }
+
+    /// The servers after `change`, which is also given the URL of the home
+    /// server. Shows why that is not possible, if so.
+    pub fn changed_layout(
+        &self,
+        change: impl FnOnce(&mut Layout, &str) -> beamspeak_tower::Result<()>,
+    ) -> Option<Layout> {
+        let mut layout = self.layout.clone();
+        let problem = change(&mut layout, &self.home).err();
+        let words = problem.as_ref().map(ToString::to_string);
+        set_text(&get("servers-problem"), &words.unwrap_or_default());
+        problem.is_none().then_some(layout)
+    }
+
+    fn site(&self, server: &str) -> Option<&Site> {
+        self.sites.iter().find(|site| site.url == server)
+    }
+
+    /// Where to begin on this server.
+    pub fn lobby(&self, server: &str) -> String {
+        let site = self.site(server);
+        site.map(|site| site.lobby.clone()).unwrap_or_default()
+    }
+
+    /// The server where the user is in voice.
+    pub fn talking_at(&self) -> String {
+        let voice = self.voice.as_ref();
+        voice.map(|voice| voice.server.clone()).unwrap_or_default()
     }
 
     /// Goes back to the first screen, explaining the problem if there was one.
@@ -102,21 +180,34 @@ impl Page {
         focus(if options { "server" } else { "enter" });
     }
 
-    /// Shows the members of the server instead of the channel, or the channel.
-    pub fn manage(&mut self, managing: bool) {
-        self.managing = managing;
-        get::<HtmlElement>("roster").set_hidden(!managing);
-        get::<HtmlElement>("chat").set_hidden(managing);
-        let current = if managing { "page" } else { "false" };
-        set(&get("members"), "aria-current", current);
-        if let Some(state) = &self.state {
-            self.show_channel(&state.channel.clone());
+    pub fn turn_to(&mut self, view: View) {
+        self.view = view;
+        let pages = [
+            (View::Chat, "chat", "text"),
+            (View::Members, "roster", "roster"),
+            (View::Servers, "servers", "servers"),
+        ];
+        for (other, id, _) in pages {
+            get::<HtmlElement>(id).set_hidden(other != view);
         }
-        focus(if managing { "roster" } else { "text" });
+        for (other, id) in [
+            (View::Members, "members"),
+            (View::Servers, "manage-servers"),
+        ] {
+            let current = if other == view { "page" } else { "false" };
+            set(&get(id), "aria-current", current);
+        }
+        set_text(&get("servers-problem"), "");
+        if let Some(state) = self.state.clone() {
+            self.show_place(&state);
+        }
+        for (_, _, field) in pages.iter().filter(|(other, ..)| *other == view) {
+            focus(field);
+        }
     }
 
-    pub fn is_managing(&self) -> bool {
-        self.managing
+    pub fn view(&self) -> View {
+        self.view
     }
 
     fn reveal(&self, connected: bool) {
@@ -126,9 +217,23 @@ impl Page {
 
     /// Makes sure that a channel is listed.
     pub fn list_channel(&mut self, name: &str) {
-        if !self.channels.iter().any(|channel| channel == name) {
-            self.channels.push(name.into());
+        let Some(server) = self.state.as_ref().map(|state| state.server.clone()) else {
+            return;
+        };
+        if !self
+            .channels_of(&server)
+            .iter()
+            .any(|channel| channel == name)
+        {
+            let channels = self.channels.entry(server).or_default();
+            channels.push(name.into());
         }
+    }
+
+    fn channels_of(&self, server: &str) -> Vec<String> {
+        let known = self.site(server).into_iter().flat_map(Site::channels);
+        let added = self.channels.get(server).into_iter().flatten();
+        known.chain(added).cloned().collect()
     }
 
     /// Whether nothing has been shown yet.
@@ -136,10 +241,17 @@ impl Page {
         self.state.is_none()
     }
 
-    pub fn show(&mut self, state: &State) {
+    pub fn show(&mut self, state: &State, voice: &State) {
         let old = self.state.replace(state.clone());
-        if old.is_none_or(|old| old.channel != state.channel) {
-            self.show_channel(&state.channel);
+        self.voice = Some(voice.clone());
+        let is_here =
+            |old: State| (old.server, old.channel) == (state.server.clone(), state.channel.clone());
+        if !old.is_some_and(is_here) {
+            // It may be one that the server's owner removed from the list.
+            self.list_channel(&state.channel);
+            self.show_place(state);
+        } else {
+            self.show_strip(state);
         }
         let status = get::<Element>("status");
         status.set_class_name(match state.status {
@@ -156,23 +268,32 @@ impl Page {
         notice.set_class_name(if refused { "refused" } else { "" });
         let sign_in = matches!(state.status, Status::SignIn(_));
         get::<HtmlElement>("sign-in").set_hidden(!sign_in);
+        get::<HtmlElement>("redeem").set_hidden(!state.needs_invite);
         set_text(&get("trouble"), &trouble.unwrap_or_default());
         set_text(&get("count"), &state.head_count());
         self.show_people(state);
-        self.show_controls(state);
+        self.show_controls(state, voice);
+        self.show_managing(state);
         show_invite(state);
         self.show_roster(state);
         show_captions(state);
         self.check_message();
     }
 
-    fn show_channel(&mut self, name: &str) {
+    fn show_place(&mut self, state: &State) {
+        let (server, name) = (&state.server, &state.channel);
+        let host = get::<Element>("host");
+        let known = self.site(server).map(|site| site.name.clone());
+        set_text(&host, &known.unwrap_or_default());
+        set(&host, "title", server);
+        self.unread.remove(server);
+        self.show_strip(state);
         let list = get::<Element>("channels");
         list.set_text_content(None);
-        for channel in &self.channels {
+        for channel in &self.channels_of(server) {
             let button = create("button", "");
             set(&button, "data-channel", channel);
-            if channel == name && !self.managing {
+            if channel == name && self.view == View::Chat {
                 set(&button, "aria-current", "true");
             }
             append(&button, &create("i", "icon hash"));
@@ -183,13 +304,116 @@ impl Page {
         }
         set_text(&get("title"), name);
         get::<HtmlTextAreaElement>("text").set_placeholder(&format!("Message #{name}"));
-        self.log(name);
-        for (channel, log) in &self.logs {
+        let shown = (server.clone(), name.clone());
+        self.log(shown.clone());
+        for (place, log) in &self.logs {
             let _ = log
                 .scroller
-                .toggle_attribute_with_force("hidden", channel != name);
+                .toggle_attribute_with_force("hidden", *place != shown);
         }
         get::<HtmlElement>("latest").set_hidden(true);
+    }
+
+    /// The servers to choose from, if there is a choice.
+    fn show_strip(&mut self, state: &State) {
+        let voice = self.voice.as_ref().filter(|voice| voice.in_voice);
+        let tiles = self.sites.iter().map(|site| Tile {
+            url: site.url.clone(),
+            name: site.name.clone(),
+            current: site.url == state.server,
+            unread: self.unread.contains(&site.url),
+            voiced: voice.is_some_and(|voice| voice.server == site.url),
+        });
+        let tiles: Vec<_> = tiles.collect();
+        if self.strip == tiles {
+            return;
+        }
+        let strip = get::<HtmlElement>("strip");
+        strip.set_hidden(tiles.len() < 2);
+        strip.set_text_content(None);
+        for tile in &tiles {
+            let classes = [(tile.unread, "unread"), (tile.voiced, "voiced")];
+            let classes = classes
+                .iter()
+                .filter(|(on, _)| *on)
+                .map(|(_, class)| *class);
+            let button = create("button", &classes.collect::<Vec<_>>().join(" "));
+            set(&button, "data-server", &tile.url);
+            set(&button, "title", &tile.name);
+            let mut label = tile.name.clone();
+            if tile.unread {
+                label += ", new messages";
+            }
+            if tile.voiced {
+                label += ", you are in voice there";
+            }
+            set(&button, "aria-label", &label);
+            if tile.current {
+                set(&button, "aria-current", "true");
+            }
+            append(&button, &avatar(&named(&tile.name)));
+            append(&strip, &button);
+        }
+        self.strip = tiles;
+    }
+
+    /// The page where owners choose the servers.
+    fn show_servers(&self) {
+        let lists = get::<Element>("server-list");
+        lists.set_text_content(None);
+        let list = create("ul", "plate");
+        let count = self.sites.len();
+        for (index, site) in self.sites.iter().enumerate() {
+            let is_home = index == 0;
+            let note = if is_home { "This server" } else { &site.url };
+            let row = entry(&site.name, note);
+            row.insert_before(&avatar(&named(&site.name)), row.first_child().as_ref())
+                .expect("valid child");
+            let button = |action: &str, label: &str, icon: Option<&str>, class: &str| {
+                let button = match icon {
+                    Some(icon) => {
+                        let button = create("button", class);
+                        append(&button, &create("i", icon));
+                        button
+                    }
+                    None => labelled("button", class, label),
+                };
+                set(&button, "data-action", action);
+                set(&button, "data-server", &site.url);
+                set(&button, "data-name", &site.name);
+                set(&button, "title", label);
+                set(&button, "aria-label", &format!("{label} {}", site.name));
+                append(&row, &button);
+            };
+            if index > 1 {
+                button("earlier", "Move up", Some("icon up"), "");
+            }
+            if !is_home && index + 1 < count {
+                button("later", "Move down", Some("icon down"), "");
+            }
+            // The one at home may have no place in the tower.
+            if self.layout.urls().contains(&site.url) {
+                button("rename", "Rename", None, "");
+            }
+            if !is_home {
+                button("remove", "Remove", None, "danger");
+            }
+            append(&list, &row);
+        }
+        append(
+            &lists,
+            &labelled("h2", "", &format!("Servers \u{b7} {count}")),
+        );
+        append(&lists, &list);
+    }
+
+    /// Leads owners to what they manage.
+    fn show_managing(&self, state: &State) {
+        let members = state.can_invite && state.is_online();
+        let servers = self.writable && state.server == self.home && state.is_online();
+        get::<HtmlElement>("members").set_hidden(!members);
+        get::<HtmlElement>("manage-servers").set_hidden(!servers);
+        get::<HtmlElement>("managing").set_hidden(!members && !servers);
     }
 
     fn show_people(&mut self, state: &State) {
@@ -243,13 +467,9 @@ impl Page {
         };
         let list = section("People with access", roster.people.len());
         for person in &roster.people {
-            let member = Member {
-                name: person.name.clone(),
-                ..Default::default()
-            };
             let you = if person.is_me { " (you)" } else { "" };
             let row = entry(&format!("{}{you}", person.name), person.note());
-            row.insert_before(&avatar(&member), row.first_child().as_ref())
+            row.insert_before(&avatar(&named(&person.name)), row.first_child().as_ref())
                 .expect("valid child");
             let class = if person.present { "present" } else { "" };
             row.set_class_name(class);
@@ -284,40 +504,60 @@ impl Page {
         }
     }
 
-    fn show_controls(&self, state: &State) {
+    fn show_controls(&self, state: &State, voice: &State) {
+        let elsewhere = voice.in_voice && voice.server != state.server;
         let me = get::<Element>("me");
         me.set_text_content(None);
-        append(&me, &avatar(&state.me()));
-        set_text(&get("name"), &state.name);
+        append(&me, &avatar(&voice.me()));
+        set_text(&get("name"), &voice.name);
         let audio = get::<Element>("audio");
-        set_text(&audio, &state.voice_summary());
-        audio.set_class_name(if state.is_voice_waiting() { "busy" } else { "" });
+        set_text(&audio, &voice.voice_summary());
+        audio.set_class_name(if voice.is_voice_waiting() { "busy" } else { "" });
 
-        let voice = get::<HtmlButtonElement>("voice");
-        voice.set_disabled(!state.in_voice && !state.is_online());
-        if state.in_voice {
-            label_button(&voice, "danger", "hang-up", "Leave");
+        get::<HtmlElement>("return").set_hidden(!elsewhere);
+        if elsewhere {
+            let name = self.site(&voice.server).map_or("", |site| &site.name);
+            let place = format!("{name} #{}", voice.channel);
+            label_button(&get("return"), "", "voice", &place);
+        }
+        let here = get::<HtmlButtonElement>("talk-here");
+        here.set_hidden(!elsewhere);
+        here.set_disabled(!state.is_online());
+
+        let button = get::<HtmlButtonElement>("voice");
+        button.set_disabled(!voice.in_voice && !state.is_online());
+        if voice.in_voice {
+            label_button(&button, "danger", "hang-up", "Leave");
         } else {
-            label_button(&voice, "primary", "voice", "Join voice");
+            label_button(&button, "primary", "voice", "Join voice");
         }
         let mute = get::<HtmlButtonElement>("mute");
-        mute.set_hidden(!state.in_voice);
-        set(&mute, "aria-pressed", &state.muted.to_string());
-        if state.muted {
+        mute.set_hidden(!voice.in_voice);
+        set(&mute, "aria-pressed", &voice.muted.to_string());
+        if voice.muted {
             label_button(&mute, "", "mic-off", "Unmute");
         } else {
             label_button(&mute, "", "mic", "Mute");
         }
         let microphone = get::<HtmlSelectElement>("microphone");
-        microphone.set_hidden(!state.in_voice || microphone.length() < 2);
+        microphone.set_hidden(!voice.in_voice || microphone.length() < 2);
     }
 
-    fn log(&mut self, channel: &str) -> &mut Log {
-        self.logs.entry(channel.into()).or_insert_with(Log::new)
+    fn log(&mut self, place: (String, String)) -> &mut Log {
+        self.logs.entry(place).or_insert_with(Log::new)
     }
 
     pub fn add_chat(&mut self, chat: Chat) {
-        self.log(&chat.channel).add(chat.entry);
+        let state = self.state.as_ref();
+        if matches!(chat.entry, Entry::Message { .. })
+            && state.is_some_and(|state| state.server != chat.server)
+        {
+            self.unread.insert(chat.server.clone());
+            if let Some(state) = self.state.clone() {
+                self.show_strip(&state);
+            }
+        }
+        self.log((chat.server, chat.channel)).add(chat.entry);
     }
 
     /// Shows whether the message being written can be sent.
@@ -353,7 +593,9 @@ impl Page {
     }
 
     pub fn scroll_to_latest(&self) {
-        if let Some(log) = self.state.as_ref().and_then(|s| self.logs.get(&s.channel)) {
+        let place = self.state.as_ref();
+        let place = place.map(|it| (it.server.clone(), it.channel.clone()));
+        if let Some(log) = place.and_then(|place| self.logs.get(&place)) {
             // The column is reversed, so this is its end.
             log.scroller.set_scroll_top(0);
         }
@@ -412,11 +654,7 @@ fn row(entry: &Entry, heading: bool) -> Element {
     let row = create("div", "row");
     if heading {
         row.set_class_name("row heading");
-        let member = Member {
-            name: name.clone(),
-            ..Default::default()
-        };
-        append(&row, &avatar(&member));
+        append(&row, &avatar(&named(name)));
         let author = create("div", "author");
         set_hue(&author, name);
         append(&author, &labelled("strong", "", name));
@@ -430,7 +668,6 @@ fn row(entry: &Entry, heading: bool) -> Element {
 /// For owners: a link to send to someone.
 fn show_invite(state: &State) {
     let allowed = state.can_invite && state.is_online();
-    get::<HtmlElement>("managing").set_hidden(!allowed);
     get::<HtmlButtonElement>("invite").set_disabled(!allowed);
     get::<HtmlElement>("invite").set_hidden(state.invite.is_some());
     get::<HtmlElement>("invitation").set_hidden(state.invite.is_none());
@@ -518,6 +755,14 @@ fn person(member: &Member) -> Element {
     item
 }
 
+/// Someone or something of which only the name matters.
+fn named(name: &str) -> Member {
+    Member {
+        name: name.into(),
+        ..Default::default()
+    }
+}
+
 fn avatar(member: &Member) -> Element {
     let class = if member.speaking {
         "avatar speaking"
@@ -601,17 +846,13 @@ pub fn alias() -> String {
 
 /// Where to go on after signing in.
 const FORM: &str = "beamspeak.form";
-const FIELDS: [&str; 2] = ["server", "through"];
 
 /// Keeps what was entered, for [`restore_form`].
 pub fn save_form() {
     let Ok(Some(storage)) = window().session_storage() else {
         return;
     };
-    for id in FIELDS {
-        let value = get::<HtmlInputElement>(id).value();
-        let _ = storage.set_item(&format!("{FORM}.{id}"), &value);
-    }
+    let _ = storage.set_item(&format!("{FORM}.server"), &value("server"));
     let direct = get::<HtmlInputElement>("direct").checked();
     let _ = storage.set_item(&format!("{FORM}.direct"), &direct.to_string());
 }
@@ -626,10 +867,8 @@ pub fn restore_form() {
         let _ = storage.remove_item(&name);
         value
     };
-    for id in FIELDS {
-        if let Some(value) = take(id) {
-            get::<HtmlInputElement>(id).set_value(&value);
-        }
+    if let Some(server) = take("server") {
+        get::<HtmlInputElement>("server").set_value(&server);
     }
     let direct = take("direct").is_some_and(|direct| direct == "true");
     get::<HtmlInputElement>("direct").set_checked(direct);
@@ -673,12 +912,6 @@ pub fn show_destination() {
 
 /// Goes to the page with the 3D client.
 pub fn visit_tower(is_connected: bool) {
-    if !get::<HtmlInputElement>("through").value().trim().is_empty() {
-        let problem =
-            "The 3D view cannot go through another server, so it would show your IP address.";
-        set_text(&get("problem"), problem);
-        return;
-    }
     let mut server = get::<HtmlInputElement>("server").value();
     if is_connected {
         // Any invite was used.
@@ -690,11 +923,15 @@ pub fn visit_tower(is_connected: bool) {
     let _ = location.assign(&format!("tower.html?server={server}"));
 }
 
-/// Takes what was entered into a field.
+/// What was entered into a field.
+pub fn value(id: &str) -> String {
+    get::<HtmlInputElement>(id).value().trim().into()
+}
+
+/// The same, making room for more.
 pub fn take(id: &str) -> String {
-    let input = get::<HtmlInputElement>(id);
-    let value = input.value().trim().to_string();
-    input.set_value("");
+    let value = value(id);
+    get::<HtmlInputElement>(id).set_value("");
     value
 }
 

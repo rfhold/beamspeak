@@ -86,6 +86,8 @@ a:hover { color: var(--bright); }
 .icon { flex: none; width: 1rem; height: 1rem; background: currentColor; mask: var(--icon) center / contain no-repeat; }
 .icon.leave { --icon: url(icons/log-out.svg); }
 .icon.hash { --icon: url(icons/hash.svg); }
+.icon.server { --icon: url(icons/server.svg); }
+.icon.up { --icon: url(icons/arrow-up.svg); }
 .icon.users { --icon: url(icons/users.svg); }
 .icon.plus { --icon: url(icons/plus.svg); }
 .icon.send { --icon: url(icons/send.svg); }
@@ -98,8 +100,8 @@ a:hover { color: var(--bright); }
 
 /* Dots: the name, and a field that lights up where you are. */
 .wordmark { display: block; width: 318px; height: 42px; background: var(--you); mask: url(icons/wordmark.svg) center / contain no-repeat; }
-#channels [aria-current], #members[aria-current="page"] { position: relative; isolation: isolate; color: var(--bright); }
-#channels [aria-current]::before, #members[aria-current="page"]::before {
+#channels [aria-current], #managing button[aria-current="page"] { position: relative; isolation: isolate; color: var(--bright); }
+#channels [aria-current]::before, #managing button[aria-current="page"]::before {
   content: ""; position: absolute; z-index: -1; inset: 0; border-left: 3px solid var(--you); border-radius: 2px;
   background: radial-gradient(circle, rgb(from var(--you) r g b / 0.62) 1px, transparent 1.35px) 3px 0 / 6px 6px;
   mask: linear-gradient(90deg, #000, transparent 62%);
@@ -163,6 +165,17 @@ i.busy::after { content: none; }
 
 #window { height: 100%; display: flex; }
 #window header { flex: none; height: 60px; display: flex; align-items: center; border-bottom: 1px solid var(--border); }
+/* The servers to choose from. The bar marks the one in view, the pip those with
+   something new, and the ring the one where the user is in voice. */
+#strip { flex: none; width: 60px; overflow-y: auto; scrollbar-width: none; display: flex; flex-direction: column; align-items: center; gap: 0.5rem; padding: 0.7rem 0; border-right: 1px solid var(--border); }
+#strip button { flex: none; position: relative; width: 60px; height: 42px; padding: 0; background: none; border: 0; border-radius: 0; }
+#strip .avatar { width: 42px; height: 42px; opacity: 0.65; }
+#strip :is(button:hover, [aria-current], .unread, .voiced) .avatar { opacity: 1; }
+#strip .voiced .avatar { border-color: var(--system); }
+#strip button::before { content: ""; position: absolute; left: 0; top: 50%; translate: 0 -50%; width: 3px; height: 0; border-radius: 0 2px 2px 0; background: var(--you); }
+#strip .unread::before { height: 8px; width: 5px; border-radius: 0 4px 4px 0; background: var(--system); }
+#strip [aria-current]::before { height: 28px; }
+
 .sidebar { flex: none; width: 240px; display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--border); }
 
 #place { padding: 0 0.5rem 0 1rem; }
@@ -173,7 +186,7 @@ i.busy::after { content: none; }
 #status.online::before { background: var(--system); }
 #status.refused::before { background: var(--failed); }
 
-nav { flex: 1; min-height: 0; overflow-y: auto; padding: 0.5rem; }
+#places { flex: 1; min-height: 0; overflow-y: auto; padding: 0.5rem; }
 #channels { display: grid; gap: 2px; }
 #channels button { width: 100%; height: 34px; gap: 0.4rem; justify-content: start; padding: 0 0.5rem; font-size: 1rem; color: var(--muted); background: none; border: 0; }
 #channels span { line-height: 1.4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -181,45 +194,53 @@ nav { flex: 1; min-height: 0; overflow-y: auto; padding: 0.5rem; }
 #channels [aria-current], #channels [aria-current]:hover { background: none; }
 #channels [aria-current] .icon { color: var(--you); }
 /* Keeps the words readable over the dots. */
-#channels [aria-current] span, #members[aria-current="page"] span { padding: 1px 6px; margin-left: -6px; border-radius: 5px; background: var(--panel); }
+#channels [aria-current] span, #managing button[aria-current="page"] span { padding: 1px 6px; margin-left: -6px; border-radius: 5px; background: var(--panel); }
 #channels .icon, #new-channel .icon { width: 0.875rem; height: 0.875rem; color: var(--faint); }
 #new-channel { display: flex; align-items: center; padding-left: 10px; }
 /* Bare until it is used; the caret shows that it has focus. */
 #new-channel input { padding: 0 6px; background: none; border: 0; outline: 0; }
 
 #managing { flex: none; padding: 0.5rem; border-top: 1px solid var(--border); }
-#members { width: 100%; height: 34px; gap: 0.6rem; justify-content: start; padding: 0 0.5rem 0 0.75rem; font-size: 1rem; color: var(--muted); background: none; border: 0; }
-#members:hover { color: var(--bright); background: var(--hover); }
-#members[aria-current="page"] { background: none; }
-#members .icon { color: var(--faint); }
+#managing button { width: 100%; height: 34px; gap: 0.6rem; justify-content: start; padding: 0 0.5rem 0 0.75rem; font-size: 1rem; color: var(--muted); background: none; border: 0; }
+#managing button:hover { color: var(--bright); background: var(--hover); }
+#managing button[aria-current="page"] { background: none; }
+#managing button .icon { color: var(--faint); }
 
-/* Who may use the server, for its owners. */
-#roster { flex: 1; min-width: 0; display: flex; flex-direction: column; outline: 0; }
-#roster header { gap: 0.5rem; padding: 0 1.25rem; }
-#roster h1 { flex: 1; font-size: 1.125rem; }
-#roster header .icon { color: var(--muted); }
-#roster .scroller { flex: 1; min-height: 0; overflow-y: auto; padding: 1.25rem; }
-#roster .scroller > * { max-width: 40rem; margin-inline: auto; }
-#roster section { display: grid; justify-items: start; gap: 0.75rem; color: var(--muted); }
+/* What owners manage. */
+.managed { flex: 1; min-width: 0; display: flex; flex-direction: column; outline: 0; }
+.managed header { gap: 0.5rem; padding: 0 1.25rem; }
+.managed h1 { flex: 1; font-size: 1.125rem; }
+.managed header .icon { color: var(--muted); }
+.managed .scroller { flex: 1; min-height: 0; overflow-y: auto; padding: 1.25rem; }
+.managed .scroller > * { max-width: 40rem; margin-inline: auto; }
+.managed section { display: grid; justify-items: start; gap: 0.75rem; color: var(--muted); }
 #roster-status { color: var(--muted); }
 #roster-status:not(:empty) { margin-top: 1.25rem; }
-#roster h2 { margin: 1.75rem 0 0.5rem; font-size: 0.875rem; font-weight: 400; color: var(--muted); }
+.managed h2 { margin: 1.75rem 0 0.5rem; font-size: 0.875rem; font-weight: 400; color: var(--muted); }
+#add-server { width: 100%; display: grid; grid-template-columns: 1fr 1.5fr auto; gap: 0.5rem; padding: 0.75rem; }
+#servers-problem { color: var(--failed); }
+#servers-problem:empty { display: none; }
+.managed li button:has(.icon) { width: 2rem; padding: 0; }
 .plate { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; }
-#roster li { display: flex; align-items: center; gap: 0.75rem; padding: 0.6rem 0.75rem 0.6rem 1rem; }
-#roster li + li { border-top: 1px solid var(--border); }
-#roster li div { flex: 1; min-width: 0; }
-#roster li :is(strong, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#roster li small { font-size: 0.75rem; color: var(--muted); }
-#roster li.present small { color: var(--system); }
-#roster li.ending small { color: var(--failed); }
+.managed li { display: flex; align-items: center; gap: 0.75rem; padding: 0.6rem 0.75rem 0.6rem 1rem; }
+.managed li + li { border-top: 1px solid var(--border); }
+.managed li div { flex: 1; min-width: 0; }
+.managed li :is(strong, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.managed li small { font-size: 0.75rem; color: var(--muted); }
+.managed li.present small { color: var(--system); }
+.managed li.ending small { color: var(--failed); }
 #invitation { width: 100%; display: grid; gap: 0.75rem; padding: 1rem; }
 #invitation .buttons button { flex: none; }
 
+#return { justify-content: start; min-width: 0; color: var(--system); }
+#return span { overflow: hidden; text-overflow: ellipsis; }
 #controls { flex: none; display: grid; gap: 0.6rem; padding: 0.75rem; border-top: 1px solid var(--border); }
 .myself { display: flex; align-items: center; gap: 0.5rem; min-width: 0; }
 .myself .avatar { width: 38px; height: 38px; }
 .buttons { display: flex; gap: 0.5rem; }
+#controls .buttons { flex-wrap: wrap; }
 #controls .buttons button { flex: 1; }
+#controls #talk-here { flex-basis: 100%; }
 
 #chat { flex: 1; min-width: 0; position: relative; display: flex; flex-direction: column; }
 #chat header { gap: 0.5rem; padding: 0 1.25rem; }
@@ -234,6 +255,8 @@ nav { flex: 1; min-height: 0; overflow-y: auto; padding: 0.5rem; }
 #people li { height: 40px; display: flex; align-items: center; gap: 0.6rem; }
 #people li > span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #trouble { flex: 1; min-width: 0; }
+#redeem { flex: 1; display: flex; gap: 0.5rem; }
+#redeem button { flex: none; }
 #people li.speaking { color: var(--system); }
 
 #notice.refused { --note: var(--failed); }
@@ -315,18 +338,28 @@ nav { flex: 1; min-height: 0; overflow-y: auto; padding: 0.5rem; }
 @media (width < 840px) {
   #window { flex-direction: column; }
   .sidebar { display: contents; }
-  nav, #people { scrollbar-width: none; }
+  #places, #strip, #people { scrollbar-width: none; }
+  #strip { flex-direction: row; width: auto; padding: 0 0.5rem; gap: 0; border-right: 0; border-bottom: 1px solid var(--border); }
+  #strip button { width: 52px; height: 52px; }
+  #strip button::before { left: 50%; top: auto; bottom: 0; translate: -50%; }
+  #strip [aria-current]::before { width: 28px; height: 3px; }
+  #strip .unread::before { width: 8px; height: 5px; }
   #place { background: var(--panel); }
-  nav { order: 1; flex: none; display: flex; align-items: center; overflow-x: auto; background: var(--panel); }
+  #places { order: 1; flex: none; display: flex; align-items: center; overflow-x: auto; background: var(--panel); }
   #channels { display: flex; }
   #new-channel input { width: 9rem; }
   #people { order: 2; width: auto; display: flex; gap: 0.8rem; overflow-x: auto; padding: 0 1rem; border-left: 0; border-block: 1px solid var(--border); }
   #people h2 { flex: none; }
   #people ul { display: flex; gap: 0.9rem; }
   #chat { order: 3; min-height: 0; }
-  #roster { order: 3; min-height: 0; }
+  .managed { order: 3; min-height: 0; }
+  #notice { flex-wrap: wrap; }
+  #add-server { grid-template-columns: 1fr; }
+  .managed li { flex-wrap: wrap; }
+  .managed li div { flex-basis: 60%; }
+  #return { grid-column: 1 / -1; }
   #chat header { display: none; }
-  #managing { order: 4; background: var(--panel); }
+  #managing { order: 4; display: flex; background: var(--panel); }
   #controls { order: 4; grid-template-columns: 1fr auto; align-items: center; padding-block: 0.5rem; background: var(--panel); }
   #microphone { grid-row: 2; grid-column: 1 / -1; }
 }

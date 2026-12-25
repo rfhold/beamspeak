@@ -34,9 +34,10 @@ then carries out the `Output`s it returns (`Send`, `Open`, `Answer`, `Close`,
 `Chat`). There are two drivers with the same
 interface: `native::Engine` and `browser::Engine`.
 
-`core::Client` combines the session on the home server with visits to others
-through it. It decides who is heard where, so that someone met in several places
-is heard once.
+`core::Client` combines the session on the home server with those on others,
+always through it. The text clients open servers to look at, one at a time; the
+3D client visits the channels around the user. It decides who is heard where, so
+that someone met in several places is heard once.
 
 `core::State` is the one description of what a user sees. Interfaces draw it
 and keep nothing of their own except what is being typed and past chat.
@@ -91,8 +92,15 @@ library directly, so no protocol for positions is needed.
   ride as shared objects; clients work out from the ride's age where the lift
   is, so it needs no updates while moving.
 - **The server does not know what a tower is.** It keeps objects without looking
-  inside, except for reading which servers it may connect to. Another game can
-  keep other objects.
+  inside. Only `main.rs` does, to refuse broken layouts and to learn which
+  servers it may connect to. Another game can keep other objects.
+- **The list of servers in the text clients is the tower's layout**, so there is
+  one list to manage. Everyone connected gets it, not just people in the tower.
+- **A server taken off the list loses its tunnels at once.**
+- **Voice is on one server at a time**, not always the one in view. Interfaces get
+  a second `State` for it, equal to the first in most cases.
+- **Servers other than home open when the user first looks at them**, so nobody
+  signs in or shows up anywhere without having asked to.
 - **`crates/tower` has all rules and no graphics**: walls, seats, hearing, and
   which channels to visit. `spatial::world` applies them; its other modules only
   draw.
@@ -218,6 +226,8 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 | Voice, mute, mesh, proximity, server restart over real WebRTC | `crates/native/tests/engine.rs` |
 | Tower rules: walls, lift, seats, who hears whom, changing the layout | `crates/tower` |
 | Visits: one voice per person, quieter with distance | `crates/core/src/client.rs` |
+| Opening servers, voice staying behind, invites through home | `crates/core/src/client.rs`, `tests/browser/accounts.mjs`, `crates/desktop/tests/window.rs` |
+| Changing the list of servers, and where the gateway leads | `crates/tower/src/layout.rs`, `crates/server/tests/server.rs` |
 | Gateway: trust, limits, voice and text both ways | `crates/server/tests`, `crates/native/tests/engine.rs` |
 | The tower in Firefox: voice through the home server, lift, walking to a room, owners dragging servers | `tests/browser/tower.mjs` |
 | Captions: pauses, long speech, failures | `crates/native/src/captions.rs` |

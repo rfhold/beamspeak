@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use beamspeak_core::{LinkPhase, MAX_TEXT_BYTES, Member, State};
+use beamspeak_core::{Entry, LinkPhase, MAX_TEXT_BYTES, Member, State, parse_server};
+use beamspeak_tower::{Layout, Site};
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use futures_util::StreamExt;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -37,31 +38,68 @@ pub struct BeamSpeak {
     commands: UnboundedSender<Command>,
     /// Absent until the user connects.
     pub(crate) state: Option<State>,
+    /// The same for where the user is in voice.
+    pub(crate) voice: Option<State>,
     pub(crate) people: Rc<[Row]>,
     /// Whether the user wants to be connected.
     pub(crate) connected: bool,
     /// Why connecting did not work.
     pub(crate) problem: Option<String>,
-    pub(crate) channels: Vec<String>,
-    pub(crate) logs: HashMap<String, Log>,
+    /// To begin with at the server that the user connects to.
+    channels: Vec<String>,
+    /// What else the user entered, by server.
+    added: HashMap<String, Vec<String>>,
+    /// The URL of the server that the user connected to.
+    pub(crate) home: String,
+    /// The servers to choose from, and whether the user may change them.
+    pub(crate) layout: Layout,
+    pub(crate) writable: bool,
+    /// The same as a list, the one at home first.
+    pub(crate) sites: Vec<Site>,
+    /// By server and channel.
+    pub(crate) logs: HashMap<(String, String), Log>,
+    /// Servers with messages that the user has not seen.
+    pub(crate) unread: HashSet<String>,
     pub(crate) server: Entity<InputState>,
-    pub(crate) through: Entity<InputState>,
     pub(crate) alias: Entity<InputState>,
     pub(crate) direct_voice: bool,
     /// Whether to show the options that few people need.
     pub(crate) options: bool,
     pub(crate) has_3d: bool,
     pub(crate) new_channel: Entity<InputState>,
+    /// Lets the user into the server in view.
+    pub(crate) invite_link: Entity<InputState>,
+    pub(crate) new_name: Entity<InputState>,
+    pub(crate) new_server: Entity<InputState>,
+    /// The new name of the server that is being renamed.
+    pub(crate) other_name: Entity<InputState>,
+    pub(crate) renaming: Option<String>,
+    /// Why the servers cannot be changed like that.
+    pub(crate) servers_problem: Option<String>,
     pub(crate) message: Entity<TextareaState>,
-    /// Whom to remove if the user confirms it.
-    pub(crate) removing: Option<[u8; 32]>,
+    /// Whom or what to remove if the user confirms it.
+    pub(crate) removing: Option<Removal>,
     pub(crate) people_scroll: UniformListScrollHandle,
-    /// Whether to show the members of the server instead of a channel.
-    pub(crate) managing: bool,
+    pub(crate) view: View,
     /// For what moves by itself.
     started: Instant,
     ticking: Option<Task<()>>,
-    _subscriptions: [Subscription; 5],
+    _subscriptions: [Subscription; 7],
+}
+
+/// What the user looks at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Chat,
+    Members,
+    Servers,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum Removal {
+    Member([u8; 32]),
+    /// By its URL.
+    Server(String),
 }
 
 impl BeamSpeak {
@@ -77,18 +115,17 @@ impl BeamSpeak {
                 .placeholder("wss://host")
                 .default_value(start.server)
         });
-        let options = start.through.is_some() || start.direct_voice;
-        let through = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("wss://host")
-                .default_value(start.through.unwrap_or_default())
-        });
+        let options = start.direct_voice;
         let alias = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("What others call you")
                 .default_value(start.alias)
         });
         let new_channel = cx.new(|cx| InputState::new(window, cx).placeholder("Join a channel"));
+        let mut input = |hint| cx.new(|cx| InputState::new(window, cx).placeholder(hint));
+        let invite_link = input("Paste your invite link");
+        let (new_name, new_server) = (input("Name"), input("wss://host"));
+        let other_name = input("Name");
         let message = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
@@ -105,19 +142,27 @@ impl BeamSpeak {
                 cx.notify();
             }
         };
-        let (connect, also_connect, connect_as, enter, say) = (
-            on_enter(Self::connect),
+        let (connect, connect_as, enter, say, redeem, add, rename) = (
             on_enter(Self::connect),
             on_enter(Self::connect),
             on_enter(Self::enter_channel),
             on_enter(Self::say),
+            on_enter(Self::use_invite),
+            on_enter(Self::add_server),
+            on_enter(Self::rename_server),
         );
         let subscriptions = [
             cx.subscribe_in(&server, window, move |this, _, event, window, cx| {
                 connect(this, event, window, cx)
             }),
-            cx.subscribe_in(&through, window, move |this, _, event, window, cx| {
-                also_connect(this, event, window, cx)
+            cx.subscribe_in(&invite_link, window, move |this, _, event, window, cx| {
+                redeem(this, event, window, cx)
+            }),
+            cx.subscribe_in(&new_server, window, move |this, _, event, window, cx| {
+                add(this, event, window, cx)
+            }),
+            cx.subscribe_in(&other_name, window, move |this, _, event, window, cx| {
+                rename(this, event, window, cx)
             }),
             cx.subscribe_in(&alias, window, move |this, _, event, window, cx| {
                 connect_as(this, event, window, cx)
@@ -143,22 +188,34 @@ impl BeamSpeak {
         let mut this = Self {
             commands,
             state: None,
+            voice: None,
             people: Rc::default(),
             connected: false,
             problem: None,
             channels: start.channels,
+            added: HashMap::new(),
+            home: String::new(),
+            layout: Layout::default(),
+            writable: false,
+            sites: Vec::new(),
             logs: HashMap::new(),
+            unread: HashSet::new(),
             server,
-            through,
             alias,
             direct_voice: start.direct_voice,
             options,
             has_3d: start.has_3d,
             removing: None,
             new_channel,
+            invite_link,
+            new_name,
+            new_server,
+            other_name,
+            renaming: None,
+            servers_problem: None,
             message,
             people_scroll: UniformListScrollHandle::new(),
-            managing: false,
+            view: View::Chat,
             started: Instant::now(),
             ticking: None,
             _subscriptions: subscriptions,
@@ -176,7 +233,7 @@ impl BeamSpeak {
         match update {
             // Whatever was still on its way when the user left is ignored.
             _ if !self.connected => return,
-            Update::State(state) => {
+            Update::State(state, voice) => {
                 if self.state.is_none() {
                     self.message
                         .update(cx, |message, cx| message.focus(window, cx));
@@ -192,12 +249,30 @@ impl BeamSpeak {
                         message.set_placeholder(placeholder, window, cx);
                     });
                 }
-                self.log(&state.channel, cx);
+                self.log((state.server.clone(), state.channel.clone()), cx);
+                self.unread.remove(&state.server);
+                let channels = self.channels_of(&state.server);
+                if !channels.contains(&state.channel) {
+                    self.list_channel(&state.server, &state.channel);
+                }
                 self.people = rows(&state).into();
                 self.state = Some(*state);
+                self.voice = Some(*voice);
             }
             Update::Chat(chat) => {
-                self.log(&chat.channel, cx).add(chat.entry, cx);
+                let state = self.state.as_ref();
+                if matches!(chat.entry, Entry::Message { .. })
+                    && state.is_some_and(|state| state.server != chat.server)
+                {
+                    self.unread.insert(chat.server.clone());
+                }
+                self.log((chat.server, chat.channel), cx)
+                    .add(chat.entry, cx);
+            }
+            Update::Servers(layout, writable) => {
+                self.sites = layout.list(&self.home);
+                self.layout = layout;
+                self.writable = writable;
             }
             Update::Problem(problem) => {
                 self.disconnect(window, cx);
@@ -220,8 +295,8 @@ impl BeamSpeak {
                 || state.is_voice_waiting()
                 || state.speaking
                 || state.members.values().any(moves)
-                || self.managing && state.is_online() && state.roster.is_none()
-        })
+                || self.view == View::Members && state.is_online() && state.roster.is_none()
+        }) || (self.voice.as_ref()).is_some_and(|it| it.speaking || it.is_voice_waiting())
     }
 
     /// Draws again and again for as long as something moves.
@@ -240,9 +315,35 @@ impl BeamSpeak {
         }
     }
 
-    fn log(&mut self, channel: &str, cx: &mut App) -> &mut Log {
-        let log = self.logs.entry(channel.into());
-        log.or_insert_with(|| Log::new(cx))
+    fn log(&mut self, place: (String, String), cx: &mut App) -> &mut Log {
+        self.logs.entry(place).or_insert_with(|| Log::new(cx))
+    }
+
+    pub(crate) fn site(&self, server: &str) -> Option<&Site> {
+        self.sites.iter().find(|site| site.url == server)
+    }
+
+    /// What to list for this server.
+    pub(crate) fn channels_of(&self, server: &str) -> Vec<String> {
+        let is_home = server == self.home;
+        let given = self.channels.iter().filter(|_| is_home);
+        // Until there is a layout, home has only what was asked for.
+        let site = self.site(server);
+        let site = site.filter(|_| !is_home || !self.layout.floors.is_empty());
+        let known = site.into_iter().flat_map(Site::channels);
+        let added = self.added.get(server).into_iter().flatten();
+        let mut channels: Vec<String> = Vec::new();
+        for channel in given.chain(known).chain(added) {
+            if !channels.contains(channel) {
+                channels.push(channel.clone());
+            }
+        }
+        channels
+    }
+
+    fn list_channel(&mut self, server: &str, name: &str) {
+        let added = self.added.entry(server.into()).or_default();
+        added.push(name.into());
     }
 
     fn send(&self, command: Command) {
@@ -257,15 +358,19 @@ impl BeamSpeak {
         if server.is_empty() {
             return;
         }
-        let through = self.through.read(cx).value().trim().to_string();
         self.connected = true;
         self.problem = None;
         self.logs.clear();
+        self.added.clear();
+        self.unread.clear();
+        self.home = parse_server(&server).0;
+        self.layout = Layout::default();
+        self.sites = self.layout.list(&self.home);
+        self.writable = false;
         self.send(Command::Connect {
             server,
             channel: self.channels[0].clone(),
             alias: self.alias.read(cx).value().trim().to_string(),
-            through: Some(through).filter(|through| !through.is_empty()),
             direct_voice: self.direct_voice,
         });
         cx.notify();
@@ -282,7 +387,8 @@ impl BeamSpeak {
     fn leave_with(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         self.connected = false;
         self.state = None;
-        self.managing = false;
+        self.voice = None;
+        self.view = View::Chat;
         self.send(command);
         self.server
             .update(cx, |server, cx| server.focus(window, cx));
@@ -290,8 +396,19 @@ impl BeamSpeak {
     }
 
     pub(crate) fn join(&mut self, channel: &str, cx: &mut Context<Self>) {
-        self.manage(false, cx);
+        self.turn_to(View::Chat, cx);
         self.send(Command::Join(channel.into()));
+    }
+
+    /// Goes to the server at this URL.
+    pub(crate) fn show(&mut self, server: &str, cx: &mut Context<Self>) {
+        self.turn_to(View::Chat, cx);
+        if let Some(site) = self.site(server) {
+            self.send(Command::Show {
+                server: site.url.clone(),
+                channel: site.lobby.clone(),
+            });
+        }
     }
 
     /// Joins the channel typed below the list, adding it to the list.
@@ -301,8 +418,10 @@ impl BeamSpeak {
         if name.is_empty() {
             return;
         }
-        if !self.channels.contains(&name) {
-            self.channels.push(name.clone());
+        if let Some(server) = self.state.as_ref().map(|state| state.server.clone())
+            && !self.channels_of(&server).contains(&name)
+        {
+            self.list_channel(&server, &name);
         }
         self.join(&name, cx);
         self.new_channel
@@ -321,7 +440,9 @@ impl BeamSpeak {
         self.send(Command::Say(text));
         self.message
             .update(cx, |message, cx| message.set_value("", window, cx));
-        if let Some(log) = self.state.as_ref().and_then(|s| self.logs.get(&s.channel)) {
+        let place = self.state.as_ref();
+        let place = place.map(|it| (it.server.clone(), it.channel.clone()));
+        if let Some(log) = place.and_then(|place| self.logs.get(&place)) {
             log.scroller
                 .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
         }
@@ -329,18 +450,21 @@ impl BeamSpeak {
     }
 
     pub(crate) fn toggle_voice(&mut self) {
-        if let Some(state) = &self.state
-            && (state.in_voice || state.is_online())
+        if let (Some(state), Some(voice)) = (&self.state, &self.voice)
+            && (voice.in_voice || state.is_online())
         {
-            self.send(Command::SetVoice(!state.in_voice));
+            self.send(Command::SetVoice(!voice.in_voice));
         }
     }
 
+    /// Moves the user's voice to the server in view.
+    pub(crate) fn talk_here(&mut self) {
+        self.send(Command::SetVoice(true));
+    }
+
     pub(crate) fn toggle_mute(&mut self) {
-        if let Some(state) = &self.state
-            && state.in_voice
-        {
-            self.send(Command::SetMuted(!state.muted));
+        if let Some(voice) = self.voice.as_ref().filter(|voice| voice.in_voice) {
+            self.send(Command::SetMuted(!voice.muted));
         }
     }
 
@@ -348,24 +472,44 @@ impl BeamSpeak {
         self.send(Command::SignIn);
     }
 
-    /// Shows who may use the server, for owners.
-    pub(crate) fn manage(&mut self, on: bool, cx: &mut Context<Self>) {
-        if self.managing != on {
-            self.managing = on;
-            self.removing = None;
-            self.send(Command::WatchMembers(on));
-            cx.notify();
+    pub(crate) fn turn_to(&mut self, view: View, cx: &mut Context<Self>) {
+        if self.view == view {
+            return;
         }
+        for (other, on) in [(self.view, false), (view, true)] {
+            if other == View::Members {
+                self.send(Command::WatchMembers(on));
+            }
+        }
+        self.view = view;
+        self.removing = None;
+        self.renaming = None;
+        self.servers_problem = None;
+        cx.notify();
     }
 
     /// Asks once more before doing it.
-    pub(crate) fn remove_member(&mut self, user: [u8; 32], cx: &mut Context<Self>) {
-        if self.removing.take() == Some(user) {
-            self.send(Command::RemoveMember(user));
+    pub(crate) fn remove(&mut self, what: Removal, cx: &mut Context<Self>) {
+        if self.removing.take().as_ref() != Some(&what) {
+            self.removing = Some(what);
         } else {
-            self.removing = Some(user);
+            match what {
+                Removal::Member(user) => self.send(Command::RemoveMember(user)),
+                Removal::Server(url) => {
+                    self.change_servers(|layout, _| layout.remove(&url));
+                }
+            }
         }
         cx.notify();
+    }
+
+    pub(crate) fn use_invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let link = self.invite_link.read(cx).value().trim().to_string();
+        if !link.is_empty() {
+            self.send(Command::UseInvite(link));
+            self.invite_link
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
     }
 
     pub(crate) fn invite(&mut self) {
@@ -381,11 +525,63 @@ impl BeamSpeak {
     }
 
     pub(crate) fn toggle_captions(&mut self) {
-        if let Some(state) = &self.state
-            && state.in_voice
-        {
-            self.send(Command::SetCaptions(!state.captioning));
+        if let Some(voice) = self.voice.as_ref().filter(|voice| voice.in_voice) {
+            self.send(Command::SetCaptions(!voice.captioning));
         }
+    }
+
+    /// Changes which servers there are to choose from, given also the URL of
+    /// the home server. They appear once that one agrees. Returns whether this
+    /// can work.
+    pub(crate) fn change_servers(
+        &mut self,
+        change: impl FnOnce(&mut Layout, &str) -> beamspeak_tower::Result<()>,
+    ) -> bool {
+        let mut layout = self.layout.clone();
+        let problem = change(&mut layout, &self.home).err();
+        self.servers_problem = problem.map(|err| err.to_string());
+        if self.servers_problem.is_none() {
+            self.send(Command::SetServers(layout));
+        }
+        self.servers_problem.is_none()
+    }
+
+    pub(crate) fn add_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (name, server) = (
+            self.new_name.read(cx).value(),
+            self.new_server.read(cx).value(),
+        );
+        if self.change_servers(|layout, _| layout.add(&name, &server)) {
+            for input in [&self.new_name, &self.new_server] {
+                input.update(cx, |input, cx| input.set_value("", window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Lets the user enter another name for this server.
+    pub(crate) fn begin_renaming(
+        &mut self,
+        site: &Site,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.renaming = Some(site.url.clone());
+        self.other_name.update(cx, |input, cx| {
+            input.set_value(site.name.clone(), window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn rename_server(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let name = self.other_name.read(cx).value();
+        if let Some(url) = self.renaming.clone()
+            && self.change_servers(|layout, _| layout.rename(&url, &name))
+        {
+            self.renaming = None;
+        }
+        cx.notify();
     }
 }
 
@@ -399,7 +595,7 @@ impl Render for BeamSpeak {
             .on_action(cx.listener(|this, _: &ToggleVoice, _, _| this.toggle_voice()))
             .on_action(cx.listener(|this, _: &ToggleMute, _, _| this.toggle_mute()))
             .on_action(cx.listener(|this, _: &ToggleCaptions, _, _| this.toggle_captions()));
-        let Some(state) = &self.state else {
+        let (Some(state), Some(voice)) = (&self.state, &self.voice) else {
             return page.child(self.welcome(cx));
         };
         let wide = window.viewport_size().width >= px(ROOM_FOR_PEOPLE);
@@ -407,10 +603,12 @@ impl Render for BeamSpeak {
             h_flex()
                 .size_full()
                 .items_stretch()
-                .child(self.sidebar(state, cx))
-                .map(|row| match self.managing {
-                    true => row.child(self.members(state, cx)),
-                    false => row.child(self.chat(state, cx)),
+                .children(self.strip(state, voice, cx))
+                .child(self.sidebar(state, voice, cx))
+                .map(|row| match self.view {
+                    View::Chat => row.child(self.chat(state, cx)),
+                    View::Members => row.child(self.members(state, cx)),
+                    View::Servers => row.child(self.servers(cx)),
                 })
                 .when(wide, |row| row.child(self.list_people(cx))),
         )

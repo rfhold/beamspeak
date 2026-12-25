@@ -6,9 +6,12 @@ use beamspeak_core::{
     Chat, Entry, Identity, MAX_TEXT_BYTES, OpenInvite, Person, Roster, Session, State, Status,
 };
 use beamspeak_desktop::{Command, Icons, Start, Update};
+use beamspeak_tower::Layout;
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AnyWindowHandle, App, HeadlessAppContext, Window, px, size};
+
+const HERE: &str = "ws://here";
 
 struct Tester {
     cx: HeadlessAppContext,
@@ -24,11 +27,10 @@ impl Tester {
         let (command_sender, commands) = unbounded();
         let (updates, receiver) = unbounded();
         let start = Start {
-            server: "ws://here".into(),
+            server: HERE.into(),
             alias: "Ann".into(),
             connect,
             direct_voice: false,
-            through: None,
             has_3d: true,
             channels: vec!["lobby".into(), "music".into()],
         };
@@ -49,7 +51,7 @@ impl Tester {
     fn online() -> Self {
         let mut tester = Self::new(true);
         assert!(matches!(tester.command(), Some(Command::Connect { .. })));
-        tester.update(Update::State(Box::new(state())));
+        tester.update(at(&state()));
         tester
     }
 
@@ -82,14 +84,21 @@ impl Tester {
 fn state() -> State {
     let session = Session::new(Identity::from_seed([7; 32]), None);
     State {
+        server: HERE.into(),
         status: Status::Online,
         channel: "lobby".into(),
         ..session.state().clone()
     }
 }
 
+/// Someone who looks at this server, and is in voice nowhere else.
+fn at(state: &State) -> Update {
+    Update::State(Box::new(state.clone()), Box::new(state.clone()))
+}
+
 fn chat(text: &str) -> Chat {
     Chat {
+        server: HERE.into(),
         channel: "lobby".into(),
         entry: Entry::Message {
             name: "3fa1c2d4".into(),
@@ -105,19 +114,18 @@ fn connecting_and_leaving() {
     assert_eq!(tester.command(), None);
     tester.act(|window, cx| window.click("connect", cx));
     let connect = Command::Connect {
-        server: "ws://here".into(),
+        server: HERE.into(),
         channel: "lobby".into(),
         alias: "Ann".into(),
-        through: None,
         direct_voice: false,
     };
     assert_eq!(tester.command(), Some(connect.clone()));
-    tester.update(Update::State(Box::new(state())));
+    tester.update(at(&state()));
     tester.act(|window, cx| window.click("disconnect", cx));
     assert_eq!(tester.command(), Some(Command::Disconnect));
 
     // News from the server just left does not bring it back.
-    tester.update(Update::State(Box::new(state())));
+    tester.update(at(&state()));
     tester.act(|window, cx| window.click("connect", cx));
     assert_eq!(tester.command(), Some(connect));
     tester.update(Update::Problem("bad address".into()));
@@ -159,13 +167,13 @@ fn messages_are_sent_on_enter_and_kept_while_offline() {
         status: Status::Offline("gone".into()),
         ..state()
     };
-    tester.update(Update::State(Box::new(offline)));
+    tester.update(at(&offline));
     tester.act(|window, cx| {
         window.input("later", cx);
         window.press("enter", cx);
     });
     assert_eq!(tester.command(), None);
-    tester.update(Update::State(Box::new(state())));
+    tester.update(at(&state()));
     tester.act(|window, cx| window.press("enter", cx));
     assert_eq!(tester.command(), Some(Command::Say("later".into())));
 }
@@ -182,7 +190,7 @@ fn voice_by_button_and_by_key() {
         in_voice: true,
         ..state()
     };
-    tester.update(Update::State(Box::new(talking)));
+    tester.update(at(&talking));
     tester.act(|window, cx| window.click("mute", cx));
     assert_eq!(tester.command(), Some(Command::SetMuted(true)));
     tester.act(|window, cx| window.press("f4", cx));
@@ -267,7 +275,7 @@ fn owners_manage_who_has_access() {
         can_invite: true,
         ..state()
     };
-    tester.update(Update::State(Box::new(owner.clone())));
+    tester.update(at(&owner));
     tester.act(|window, cx| window.click("members", cx));
     assert_eq!(tester.command(), Some(Command::WatchMembers(true)));
     tester.act(|window, cx| window.click("invite", cx));
@@ -293,7 +301,7 @@ fn owners_manage_who_has_access() {
         }),
         ..owner
     };
-    tester.update(Update::State(Box::new(listed)));
+    tester.update(at(&listed));
     tester.act(|window, cx| window.click("dismiss-invite", cx));
     assert_eq!(tester.command(), Some(Command::DismissInvite));
     tester.act(|window, cx| window.click(("cancel", 0_usize), cx));
@@ -306,4 +314,75 @@ fn owners_manage_who_has_access() {
     tester.act(|window, cx| window.click(("channel", 1_usize), cx));
     assert_eq!(tester.command(), Some(Command::WatchMembers(false)));
     assert_eq!(tester.command(), Some(Command::Join("music".into())));
+}
+
+#[test]
+fn servers_are_chosen_and_managed_at_home() {
+    const THERE: &str = "ws://there";
+    let mut tester = Tester::online();
+    let mut layout = Layout::default();
+    layout.add("Here", HERE).unwrap();
+    layout.add("There", THERE).unwrap();
+    layout.add("Far", "ws://far").unwrap();
+    tester.update(Update::Servers(layout.clone(), true));
+    let talking = State {
+        in_voice: true,
+        ..state()
+    };
+    tester.update(at(&talking));
+    tester.act(|window, cx| window.click(("server", 1_usize), cx));
+    let show = |server: &str| Command::Show {
+        server: server.into(),
+        channel: "lobby".into(),
+    };
+    assert_eq!(tester.command(), Some(show(THERE)));
+
+    // Voice stays where it was.
+    let there = State {
+        server: THERE.into(),
+        needs_invite: true,
+        status: Status::Refused("you need an invite".into()),
+        ..state()
+    };
+    let update = |there: &State| Update::State(Box::new(there.clone()), Box::new(talking.clone()));
+    tester.update(update(&there));
+    tester.act(|window, cx| window.click("mute", cx));
+    assert_eq!(tester.command(), Some(Command::SetMuted(true)));
+    tester.act(|window, cx| {
+        window.click("invite-link", cx);
+        window.input("https://there/#invite=1", cx);
+        window.click("use-invite", cx);
+    });
+    let invite = Command::UseInvite("https://there/#invite=1".into());
+    assert_eq!(tester.command(), Some(invite));
+    let there = State {
+        server: THERE.into(),
+        ..state()
+    };
+    tester.update(update(&there));
+    tester.act(|window, cx| window.click("talk-here", cx));
+    assert_eq!(tester.command(), Some(Command::SetVoice(true)));
+    tester.act(|window, cx| window.click("return", cx));
+    assert_eq!(tester.command(), Some(show(HERE)));
+
+    tester.update(at(&state()));
+    tester.act(|window, cx| window.click("servers", cx));
+    tester.act(|window, cx| window.click(("later", 1_usize), cx));
+    layout.shift(THERE, HERE, true);
+    assert_eq!(tester.command(), Some(Command::SetServers(layout.clone())));
+    tester.update(Update::Servers(layout.clone(), true));
+    tester.act(|window, cx| window.click(("remove-server", 2_usize), cx));
+    assert_eq!(tester.command(), None, "it asks once more");
+    tester.act(|window, cx| window.click(("remove-server", 2_usize), cx));
+    layout.remove(THERE).unwrap();
+    assert_eq!(tester.command(), Some(Command::SetServers(layout.clone())));
+    tester.act(|window, cx| window.click(("rename", 1_usize), cx));
+    tester.act(|window, cx| {
+        window.input("Farther", cx);
+        window.press("enter", cx);
+    });
+    let Some(Command::SetServers(renamed)) = tester.command() else {
+        panic!("nothing was renamed");
+    };
+    assert!(renamed.list(HERE)[1].name.contains("Farther"));
 }

@@ -1,9 +1,10 @@
 use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use beamspeak_protocol::IceServer;
 use beamspeak_relay::Rules;
 use beamspeak_server::{Config, Members, Object, OnChange, Server, Trust, gateway};
@@ -84,14 +85,14 @@ struct Args {
     #[arg(long = "ice-server", requires = "direct_voice", value_parser = parse_ice_server)]
     ice_servers: Vec<IceServer>,
 
-    /// Be home to the tower described in this JSON file, for the 3D client.
-    /// Clients reach the servers in it through this one.
+    /// Offer the servers in this JSON file, which clients reach through this
+    /// one. The 3D client shows them as a tower. Created if missing.
     #[arg(long, value_name = "FILE")]
     tower: Option<PathBuf>,
 
     /// Let the user with this public key or account id, in hexadecimal, invite
-    /// others with `--members`, and rearrange the tower from the 3D client,
-    /// which changes its file. May be repeated.
+    /// others with `--members`, and choose the servers in the
+    /// tower, which changes its file. May be repeated.
     #[arg(long = "owner", value_name = "KEY", value_parser = Trust::parse_user)]
     owners: Vec<[u8; 32]>,
 
@@ -160,14 +161,18 @@ async fn main() -> Result<()> {
         Some(members) if args.owners.is_empty() => members.invite_owner()?,
         _ => None,
     };
-    let public_address = args.addresses.first().cloned();
-    let layout = match &args.tower {
-        Some(path) => Some(load_tower(path).with_context(|| path.display().to_string())?),
-        None => None,
-    };
+    let public_url = args.addresses.first().map(|address| url_of(address));
+    let layout = args.tower.as_ref().map(|path| {
+        let url = public_url.clone();
+        let url = url.unwrap_or_else(|| format!("ws://{}", args.addr));
+        load_tower(path, &url).with_context(|| path.display().to_string())
+    });
+    let layout = layout.transpose()?;
+    let on_change = args
+        .tower
+        .map(|path| save_tower(path, args.neighbors.clone()));
     let mut neighbors = args.neighbors;
-    let sites = layout.iter().flat_map(Layout::sites);
-    neighbors.extend(sites.map(|(_, site)| site.url.clone()));
+    neighbors.extend(layout.iter().flat_map(Layout::urls));
     let voice_address = args.voice_address.unwrap_or_else(own_address);
     let voice_port = args.voice_port.unwrap_or(args.addr.port());
     let gateway_port = args.gateway_port.or_else(|| match voice_port {
@@ -201,11 +206,11 @@ async fn main() -> Result<()> {
         max_clients: args.max_clients,
         addresses: args.addresses,
         ice_servers: args.ice_servers,
-        gateway: (!gateway.neighbors.is_empty()).then_some(gateway),
+        gateway: (layout.is_some() || !gateway.neighbors.is_empty()).then_some(gateway),
         trusted_gateways: (!args.trusted_gateways.is_empty()).then_some(args.trusted_gateways),
         objects: layout.as_ref().map(tower_objects).unwrap_or_default(),
         owners: args.owners.iter().copied().collect(),
-        on_change: args.tower.map(save_tower),
+        on_change,
     };
     let server = Server::bind(args.addr, config).await?;
     let addr = server.local_addr()?;
@@ -220,13 +225,7 @@ async fn main() -> Result<()> {
         println!("warning: connections are not encrypted; use a TLS proxy on untrusted networks");
     }
     if let Some(code) = owner_code {
-        let server = match public_address {
-            Some(address) => match address.strip_suffix(":443") {
-                Some(host) => format!("wss://{host}"),
-                None => format!("ws://{address}"),
-            },
-            None => format!("ws://{addr}"),
-        };
+        let server = public_url.unwrap_or_else(|| format!("ws://{addr}"));
         println!(
             "become the owner: {}",
             beamspeak_protocol::invite_link(&server, &code)
@@ -252,8 +251,33 @@ fn own_address() -> IpAddr {
     route.map_or(Ipv4Addr::LOCALHOST.into(), |addr| addr.ip())
 }
 
-fn load_tower(path: &Path) -> Result<Layout> {
-    Layout::parse(&std::fs::read(path)?)
+/// Where clients connect to, given what logins call that.
+fn url_of(address: &str) -> String {
+    match address.strip_suffix(":443") {
+        Some(host) => format!("wss://{host}"),
+        None => format!("ws://{address}"),
+    }
+}
+
+/// Begins with only the server itself, at `url`.
+fn load_tower(path: &Path, url: &str) -> Result<Layout> {
+    match std::fs::read(path) {
+        Ok(json) => Layout::parse(&json),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let mut layout = Layout::default();
+            layout.add("", url)?;
+            write_tower(path, &layout.to_json())?;
+            Ok(layout)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Never leaves half a file behind.
+fn write_tower(path: &Path, json: &[u8]) -> Result<()> {
+    let draft = path.with_extension("draft");
+    std::fs::write(&draft, json)?;
+    Ok(std::fs::rename(&draft, path)?)
 }
 
 fn tower_objects(layout: &Layout) -> Vec<Object> {
@@ -262,6 +286,8 @@ fn tower_objects(layout: &Layout) -> Vec<Object> {
         name: name.into(),
         value,
         owners_only,
+        // The other clients list the servers.
+        everywhere: owners_only,
     };
     vec![
         object(LAYOUT, layout.to_json(), true),
@@ -269,21 +295,21 @@ fn tower_objects(layout: &Layout) -> Vec<Object> {
     ]
 }
 
-/// Keeps the file up to date as owners rearrange the tower.
-fn save_tower(path: PathBuf) -> OnChange {
+/// Keeps the file up to date as owners change the tower. Clients reach the
+/// servers in it, and also `neighbors`.
+fn save_tower(path: PathBuf, neighbors: Vec<String>) -> OnChange {
     Arc::new(move |name, value| {
         if name != LAYOUT {
-            return;
+            return Ok(None);
         }
-        let saved = Layout::parse(value).and_then(|_| {
-            // Never leaves half a file behind.
-            let draft = path.with_extension("draft");
-            std::fs::write(&draft, value)?;
-            Ok(std::fs::rename(&draft, &path)?)
-        });
-        if let Err(err) = saved {
+        let layout = Layout::parse(value)?;
+        write_tower(&path, value).map_err(|err| {
             eprintln!("cannot save {}: {err:#}", path.display());
-        }
+            anyhow!("the server cannot save that")
+        })?;
+        Ok(Some(
+            neighbors.iter().cloned().chain(layout.urls()).collect(),
+        ))
     })
 }
 

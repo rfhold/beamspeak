@@ -1101,6 +1101,7 @@ dependencies = [
  "anyhow",
  "beamspeak-core",
  "beamspeak-native",
+ "beamspeak-tower",
  "beamspeak-voice",
  "chrono",
  "clap",
@@ -1228,6 +1229,7 @@ version = "0.1.0"
 dependencies = [
  "beamspeak-browser",
  "beamspeak-core",
+ "beamspeak-tower",
  "gloo-timers",
  "js-sys",
  "pulldown-cmark",

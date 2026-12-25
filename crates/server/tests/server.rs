@@ -1,6 +1,7 @@
 //! Tests over real WebSocket connections.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use beamspeak_core::Identity;
@@ -606,6 +607,58 @@ async fn gateways_lead_only_to_their_neighbors() {
 }
 
 #[tokio::test]
+async fn owners_change_where_a_gateway_leads() {
+    let neighbor = start(Config::default()).await;
+    let owner = Identity::generate().unwrap();
+    let gateway = beamspeak_server::gateway::Config {
+        neighbors: vec![],
+        address: "127.0.0.1".parse().unwrap(),
+        port: 0,
+    };
+    let list = beamspeak_server::Object {
+        scope: "tower".into(),
+        name: "layout".into(),
+        value: vec![],
+        owners_only: true,
+        everywhere: true,
+    };
+    let url = start(Config {
+        gateway: Some(gateway),
+        owners: HashSet::from([owner.public_key()]),
+        objects: vec![list],
+        on_change: Some(Arc::new(|_, value| {
+            let urls = std::str::from_utf8(value)?.split_whitespace();
+            Ok(Some(urls.map(Into::into).collect()))
+        })),
+        ..Default::default()
+    })
+    .await;
+    let mut owner = Client::login(&url, &owner).await;
+    let mut guest = Client::join(&url, "lobby").await;
+    let lead_to = |value: &str| {
+        Body::ObjectPublish(pb::ObjectPublish {
+            scope: "tower".into(),
+            name: "layout".into(),
+            value: value.as_bytes().to_vec().into(),
+        })
+    };
+    let open = |tunnel| {
+        let url = neighbor.clone();
+        Body::GatewayOpen(pb::GatewayOpen { tunnel, url })
+    };
+    let closed = |body| match body {
+        Body::GatewayClose(close) => Some(close.reason),
+        _ => None,
+    };
+    guest.send(open(1)).await;
+    assert!(guest.until(closed).await.contains("does not connect"));
+    owner.request(lead_to(&neighbor)).await.unwrap();
+    guest.request(open(2)).await.unwrap();
+    owner.request(lead_to("")).await.unwrap();
+    assert!(guest.until(closed).await.contains("no longer"));
+}
+
+#[tokio::test]
 async fn shared_objects_reach_everyone_and_respect_owners() {
     let owner = Identity::generate().unwrap();
     let object = |name: &str, owners_only| beamspeak_server::Object {
@@ -613,9 +666,14 @@ async fn shared_objects_reach_everyone_and_respect_owners() {
         name: name.into(),
         value: b"first".to_vec(),
         owners_only,
+        everywhere: owners_only,
     };
     let url = start(Config {
         objects: vec![object("lift", false), object("map", true)],
+        on_change: Some(Arc::new(|_, value| {
+            anyhow::ensure!(value != b"broken", "that is broken");
+            Ok(None)
+        })),
         owners: HashSet::from([owner.public_key()]),
         ..Default::default()
     })
@@ -636,6 +694,8 @@ async fn shared_objects_reach_everyone_and_respect_owners() {
             .await
     };
     let mut bob = Client::login(&url, &Identity::generate().unwrap()).await;
+    // Without entering the scope.
+    assert_eq!(next(&mut bob).await.name, "map");
     assert_eq!(
         bob.request(publish("lift", "early")).await,
         Err("not_in_scope".into())
@@ -658,9 +718,9 @@ async fn shared_objects_reach_everyone_and_respect_owners() {
     assert!(changed.age_ms < 50 && lift.age_ms < 50_000);
 
     let mut boss = Client::login(&url, &owner).await;
-    boss.send(subscribe("world")).await;
-    assert_eq!(next(&mut boss).await.value, b"second".as_slice());
     assert!(next(&mut boss).await.writable);
+    let refused = boss.request(publish("map", "broken")).await;
+    assert_eq!(refused, Err("invalid_object".into()));
     boss.send(publish("map", "better")).await;
     let changed = next(&mut bob).await;
     assert_eq!(changed.value, b"better".as_slice());

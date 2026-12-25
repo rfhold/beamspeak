@@ -9,6 +9,7 @@ use beamspeak_voice::proximity::{Gains, Hearing, Pose};
 
 use crate::accounts::{Grant, PassProblem};
 use crate::identity::Identity;
+use crate::invite::parse_server;
 use crate::session::{Call, Output, Session, TICK};
 use crate::state::{Member, State, Status};
 
@@ -33,10 +34,12 @@ pub struct Guest {
 
 /// Everything the user is connected to.
 ///
-/// There is one main channel. It is on the server that the socket leads to,
-/// or on another one behind that server's gateway. Beyond that the user can
-/// visit channels on other servers, always through the gateway, so that only
-/// one server ever sees their IP address.
+/// The socket leads to one server, the host. The user can open others as well,
+/// always through the host's gateway, so that only the host ever sees their IP
+/// address. They look at one server at a time, and may be in voice on another.
+///
+/// Apart from that they can visit channels on other servers, in a world that
+/// has several around them.
 pub struct Client {
     identity: Identity,
     hearing: Option<Hearing>,
@@ -44,8 +47,10 @@ pub struct Client {
     /// With the server that the socket leads to.
     host: Session,
     host_url: String,
-    /// The main channel, unless that is on the host.
-    behind: Option<Visit>,
+    /// Other servers that the user has opened.
+    behind: Vec<Visit>,
+    /// The URL of the server that the user looks at.
+    shown: String,
     visits: Vec<Visit>,
     outputs: VecDeque<Output>,
     ticks: u64,
@@ -89,21 +94,18 @@ struct Visit {
 }
 
 impl Client {
-    /// `behind` is the main channel's server if the socket leads to a gateway
-    /// on the way there.
-    pub fn new(identity: Identity, hearing: Option<Hearing>, behind: Option<String>) -> Self {
-        let behind = behind.map(|url| {
-            let channel = String::new();
-            let destination = Destination { url, channel };
-            Visit::new(destination, Session::new(identity.clone(), hearing))
-        });
+    /// `url` is where the socket will lead.
+    pub fn new(identity: Identity, url: &str, hearing: Option<Hearing>) -> Self {
+        let mut host = Session::new(identity.clone(), hearing);
+        host.set_server(url);
         Self {
-            host: Session::new(identity.clone(), hearing),
+            host,
             identity,
             hearing,
             pose: None,
-            host_url: String::new(),
-            behind,
+            host_url: url.into(),
+            behind: Vec::new(),
+            shown: url.into(),
             visits: Vec::new(),
             outputs: VecDeque::new(),
             ticks: 0,
@@ -121,9 +123,15 @@ impl Client {
         self.outputs.pop_front()
     }
 
-    /// The main channel.
+    /// The server that the user looks at.
     pub fn state(&self) -> &State {
         self.main().state()
+    }
+
+    /// The server where the user is in voice. While they are not, the one that
+    /// they look at.
+    pub fn voice(&self) -> &State {
+        self.at(self.talking()).state()
     }
 
     /// Everyone met on visits. People in the main channel are left out, and so
@@ -152,9 +160,10 @@ impl Client {
 
     /// Links to send the user's voice over.
     pub fn listeners(&self) -> Vec<u64> {
-        let main = self.main().listeners().into_iter();
+        let (main, tunnel) = (self.at(self.talking()), self.voice_tunnel());
+        let main = main.listeners().into_iter();
         let main = main.filter(|_| !self.secluded);
-        let main = main.map(|link| number(self.main_tunnel(), link));
+        let main = main.map(|link| number(tunnel, link));
         let audible = self.visits.iter().filter(|visit| visit.volume > 0.0);
         let visits = audible.flat_map(|visit| {
             let links = visit.session.listeners().into_iter();
@@ -166,8 +175,8 @@ impl Client {
     /// How loud everyone's voice should play, by their number: see
     /// [`voice_number`].
     pub fn gains(&self) -> Vec<(u64, Gains)> {
-        let tunnel = self.main_tunnel();
-        let main = self.main().gains();
+        let tunnel = self.voice_tunnel();
+        let main = self.at(self.talking()).gains();
         let main = main.map(|(source, gains)| (number(tunnel, source), gains));
         let met = self.met().into_iter().filter_map(|met| {
             let source = met.visit.session.source(met.member)?;
@@ -243,18 +252,48 @@ impl Client {
     }
 
     fn main(&self) -> &Session {
-        self.behind.as_ref().map_or(&self.host, |it| &it.session)
+        self.at(self.place(&self.shown))
     }
 
     fn main_mut(&mut self) -> &mut Session {
-        match &mut self.behind {
-            Some(visit) => &mut visit.session,
+        self.at_mut(self.place(&self.shown))
+    }
+
+    /// Where in `behind` this server is. `None` for the host.
+    fn place(&self, url: &str) -> Option<usize> {
+        let mut behind = self.behind.iter();
+        behind.position(|visit| visit.destination.url == url)
+    }
+
+    /// As [`Self::place`], for the server where the user is in voice.
+    fn talking(&self) -> Option<usize> {
+        if self.host.state().in_voice {
+            return None;
+        }
+        let mut behind = self.behind.iter();
+        let place = behind.position(|visit| visit.session.state().in_voice);
+        place.or_else(|| self.place(&self.shown))
+    }
+
+    fn at(&self, place: Option<usize>) -> &Session {
+        place.map_or(&self.host, |index| &self.behind[index].session)
+    }
+
+    fn at_mut(&mut self, place: Option<usize>) -> &mut Session {
+        match place {
+            Some(index) => &mut self.behind[index].session,
             None => &mut self.host,
         }
     }
 
-    fn main_tunnel(&self) -> u32 {
-        self.behind.as_ref().map_or(0, |visit| visit.tunnel)
+    /// Every server that the user has open.
+    fn open(&mut self) -> impl Iterator<Item = &mut Session> {
+        let behind = self.behind.iter_mut().map(|visit| &mut visit.session);
+        std::iter::once(&mut self.host).chain(behind)
+    }
+
+    fn voice_tunnel(&self) -> u32 {
+        self.talking().map_or(0, |index| self.behind[index].tunnel)
     }
 }
 
@@ -272,6 +311,70 @@ struct Met<'a> {
 
 /// What the user wants. Kept across reconnects.
 impl Client {
+    /// Looks at the server at `url`, opening it if necessary, in this channel to
+    /// begin with. Tries again if it had turned the user away.
+    pub fn show(&mut self, url: &str, channel: &str) {
+        self.shown = url.into();
+        match self.place(url) {
+            Some(index) => {
+                let visit = &mut self.behind[index];
+                if let Status::Refused(_) = visit.session.state().status {
+                    visit.reopen(&mut self.host, &mut self.outputs);
+                }
+            }
+            None if url != self.host_url => {
+                let mut session = Session::new(self.identity.clone(), self.hearing);
+                session.set_server(url);
+                session.join(channel);
+                session.set_alias(&self.alias);
+                session.set_muted(self.host.state().muted);
+                session.set_captions(self.host.state().captioning);
+                let destination = Destination {
+                    url: url.into(),
+                    channel: String::new(),
+                };
+                self.behind.push(Visit::new(destination, session));
+            }
+            None => {}
+        }
+        self.settle();
+    }
+
+    /// Closes every server that is not among these, apart from the host.
+    pub fn keep_open(&mut self, urls: &[String]) {
+        for visit in &mut self.behind {
+            if !urls.contains(&visit.destination.url) {
+                visit.hang_up("", &mut self.host, &mut self.outputs);
+            }
+        }
+        self.behind
+            .retain(|visit| urls.contains(&visit.destination.url));
+        if self.place(&self.shown).is_none() {
+            self.shown.clone_from(&self.host_url);
+        }
+        self.settle();
+    }
+
+    /// Enters the server that the user looks at with an invite, given as a link
+    /// or only its code.
+    pub fn use_invite(&mut self, invite: &str) {
+        let (url, code) = match parse_server(invite) {
+            (url, Some(code)) => (Some(url), code),
+            (_, None) => (None, invite.trim().into()),
+        };
+        let Some(index) = self.place(&self.shown) else {
+            return;
+        };
+        let visit = &mut self.behind[index];
+        if url.is_some_and(|url| pb::address(&url) != pb::address(&self.shown)) {
+            visit.session.refuse("that invite is for another server");
+        } else {
+            visit.session.set_invite(code);
+            visit.reopen(&mut self.host, &mut self.outputs);
+        }
+        self.settle();
+    }
+
     /// See [`Session::allow_direct_voice`]. Never applies behind a gateway,
     /// which would be pointless then.
     pub fn allow_direct_voice(&mut self, allowed: bool) {
@@ -298,7 +401,7 @@ impl Client {
     /// Turns transcribing what the user says on or off. This only records the
     /// wish; whoever has the microphone calls [`Self::caption`].
     pub fn set_captions(&mut self, on: bool) {
-        self.main_mut().set_captions(on);
+        self.open().for_each(|session| session.set_captions(on));
         self.captioned = None;
     }
 
@@ -308,7 +411,8 @@ impl Client {
         if !self.state().captioning {
             return;
         }
-        self.main_mut().set_caption_problem(None);
+        self.open()
+            .for_each(|session| session.set_caption_problem(None));
         let id = self.captioned.take().unwrap_or_else(|| {
             self.utterances += 1;
             self.utterances
@@ -322,16 +426,19 @@ impl Client {
 
     pub fn caption_failed(&mut self, why: &str) {
         if self.state().captioning {
-            self.main_mut().set_caption_problem(Some(why));
+            self.open()
+                .for_each(|session| session.set_caption_problem(Some(why)));
         }
         self.captioned = None;
     }
 
     fn publish_utterance(&mut self, id: u64, text: &str, spoken: bool) {
-        if self.secluded {
-            self.main_mut().note(id, text, spoken);
+        let secluded = self.secluded;
+        let main = self.at_mut(self.talking());
+        if secluded {
+            main.note(id, text, spoken);
         } else {
-            self.main_mut().utter(id, text, spoken);
+            main.utter(id, text, spoken);
         }
         for visit in self.visits.iter_mut().filter(|visit| visit.volume > 0.0) {
             visit.session.utter(id, text, spoken);
@@ -339,28 +446,37 @@ impl Client {
         self.settle();
     }
 
+    /// Joins voice on the server that the user looks at, which ends it anywhere
+    /// else, or leaves it wherever they are.
     pub fn set_voice(&mut self, in_voice: bool) {
-        self.main_mut().set_voice(in_voice);
+        let shown = self.place(&self.shown);
+        if in_voice {
+            self.main_mut().set_voice(true);
+        }
+        if !in_voice || self.main().state().in_voice {
+            for place in std::iter::once(None).chain((0..self.behind.len()).map(Some)) {
+                if !in_voice || place != shown {
+                    self.at_mut(place).set_voice(false);
+                }
+            }
+        }
         self.settle();
     }
 
     pub fn set_muted(&mut self, muted: bool) {
-        self.main_mut().set_muted(muted);
+        self.open().for_each(|session| session.set_muted(muted));
     }
 
     /// See [`Session::set_alias`]. It is the same everywhere.
     pub fn set_alias(&mut self, alias: &str) {
         self.alias = alias.into();
-        self.main_mut().set_alias(alias);
-        for visit in &mut self.visits {
-            visit.session.set_alias(alias);
-        }
+        self.sessions().for_each(|session| session.set_alias(alias));
         self.settle();
     }
 
-    /// See [`Session::set_invite`]. It is for the main channel's server.
+    /// See [`Session::set_invite`]. It is for the host.
     pub fn set_invite(&mut self, code: String) {
-        self.main_mut().set_invite(code);
+        self.host.set_invite(code);
     }
 
     /// See [`Session::create_invite`].
@@ -381,9 +497,13 @@ impl Client {
         self.settle();
     }
 
-    /// See [`Session::watch_members`]. It is for the main channel's server.
+    /// See [`Session::watch_members`]. It is for the server that the user looks
+    /// at, and ends for any other.
     pub fn watch_members(&mut self, watch: bool) {
-        self.main_mut().watch_members(watch);
+        let shown = self.shown.clone();
+        for session in self.open() {
+            session.watch_members(watch && session.state().server == shown);
+        }
         self.settle();
     }
 
@@ -391,9 +511,9 @@ impl Client {
         self.main_mut().dismiss_invite();
     }
 
-    /// See [`Session::set_pass`]. It is for the main channel's server.
+    /// See [`Session::set_pass`]. It is for the host.
     pub fn set_pass(&mut self, pass: Vec<u8>) {
-        self.main_mut().set_pass(pass);
+        self.host.set_pass(pass);
         self.settle();
     }
 
@@ -403,9 +523,9 @@ impl Client {
         self.main_mut().set_pose(pose);
     }
 
-    /// Changes something that the main channel shares.
-    pub fn set_object(&mut self, name: &str, value: Vec<u8>) {
-        self.main_mut().set_object(name, value);
+    /// Changes something that a channel on the host shares.
+    pub fn set_object(&mut self, scope: &str, name: &str, value: Vec<u8>) {
+        self.host.set_object(scope, name, value);
         self.settle();
     }
 
@@ -466,9 +586,8 @@ impl Client {
 
 /// What happened. These mirror [`Session`].
 impl Client {
-    pub fn opened(&mut self, url: &str) {
-        self.host_url = url.into();
-        self.host.opened(url);
+    pub fn opened(&mut self) {
+        self.host.opened(&self.host_url);
         self.settle();
     }
 
@@ -523,9 +642,8 @@ impl Client {
             let voices = voices.iter().filter(|it| *it >> 32 == u64::from(tunnel));
             voices.map(|it| it & u64::from(u32::MAX)).collect()
         };
-        let main = of(self.main_tunnel());
-        self.main_mut().set_speaking(me, &main);
-        for visit in &mut self.visits {
+        self.host.set_speaking(me, &of(0));
+        for visit in self.behind.iter_mut().chain(&mut self.visits) {
             visit.session.set_speaking(me, &of(visit.tunnel));
         }
         self.notice_secluded();
@@ -533,17 +651,13 @@ impl Client {
 
     /// Shows in the main channel what people there say only on visits.
     fn notice_secluded(&mut self) {
-        let main = match &mut self.behind {
-            Some(visit) => &mut visit.session,
-            None => &mut self.host,
-        };
         for visit in &self.visits {
-            main.take_over(&visit.session);
+            self.host.take_over(&visit.session);
         }
     }
 
     pub fn set_audio(&mut self, description: String) {
-        self.main_mut().set_audio(description);
+        self.at_mut(self.talking()).set_audio(description);
     }
 
     /// Answers [`Output::GetPass`].
@@ -624,7 +738,7 @@ impl Client {
 
     /// Deals with the consequences of any change.
     fn settle(&mut self) {
-        let in_voice = self.state().in_voice;
+        let in_voice = self.voice().in_voice;
         for visit in &mut self.visits {
             visit.session.set_voice(in_voice);
         }
@@ -638,19 +752,15 @@ impl Client {
         }
         self.follow_passes();
         self.notice_secluded();
-        if let Some(visit) = &mut self.behind {
+        for visit in &mut self.behind {
             visit.session.follow(&self.host.state().status);
             visit.flush(true, &mut self.host, &mut self.outputs);
         }
         for visit in &mut self.visits {
             visit.flush(false, &mut self.host, &mut self.outputs);
         }
-        let quiet = self.behind.is_some();
         while let Some(output) = self.host.poll() {
-            // There, the host is only a way through.
-            if !(quiet && matches!(output, Output::Chat(_))) {
-                self.outputs.push_back(output);
-            }
+            self.outputs.push_back(output);
         }
     }
 }
@@ -674,6 +784,12 @@ impl Visit {
         host.send(Body::GatewayOpen(pb::GatewayOpen { tunnel, url }));
         // The gateway keeps this until it is connected.
         self.session.opened_through(&self.destination.url, gateway);
+    }
+
+    /// Connects again, although the server had turned the user away.
+    fn reopen(&mut self, host: &mut Session, outputs: &mut VecDeque<Output>) {
+        self.hang_up("", host, outputs);
+        self.due = Some(0);
     }
 
     fn tunnel_closed(
@@ -723,8 +839,10 @@ impl Visit {
                     link: number(tunnel, link),
                 },
                 // What people say on visits is in their `Member::remark`.
-                Output::Chat(_) | Output::Object(_) if !is_main => continue,
-                Output::Chat(_) | Output::Object(_) | Output::GetPass(_) => output,
+                Output::Chat(_) if !is_main => continue,
+                // Only the host's concern the user.
+                Output::Object(_) => continue,
+                Output::Chat(_) | Output::GetPass(_) => output,
             };
             outputs.push_back(output);
         }
@@ -797,10 +915,10 @@ mod tests {
             }
         }
 
-        fn online(hearing: Option<Hearing>, behind: Option<String>) -> Self {
-            let mut world = Self::new(Client::new(identity(7), hearing, behind));
+        fn online(hearing: Option<Hearing>) -> Self {
+            let mut world = Self::new(Client::new(identity(7), HOST, hearing));
             world.client.join("tower");
-            world.client.opened(HOST);
+            world.client.opened();
             world.host_sends(ready());
             world
         }
@@ -879,7 +997,7 @@ mod tests {
 
     #[test]
     fn visits_log_in_through_the_host_and_never_directly() {
-        let mut world = World::online(None, None);
+        let mut world = World::online(None);
         world.client.set_voice(true);
         world.visit(&[("wss://a.example", "lobby", 1.0)]);
         assert_eq!(world.tunnels[&1].0, "wss://a.example");
@@ -920,7 +1038,7 @@ mod tests {
             near: 1.0,
             far: 10.0,
         };
-        let mut world = World::online(Some(falloff.into()), None);
+        let mut world = World::online(Some(falloff.into()));
         world.client.set_pose(Pose::at([0.0; 3]));
         world.visit(&[("ws://a.example", "x", 1.0), ("ws://b.example", "x", 1.0)]);
         for tunnel in [1, 2] {
@@ -960,7 +1078,7 @@ mod tests {
 
     #[test]
     fn visits_come_back_after_either_connection_is_lost() {
-        let mut world = World::online(None, None);
+        let mut world = World::online(None);
         world.visit(&[("ws://a.example", "x", 1.0)]);
         world.from(1, ready());
         world.arrives(1, "x", "ann", 1);
@@ -977,7 +1095,7 @@ mod tests {
         assert!(world.tunnels.contains_key(&2));
 
         assert!(world.client.closed("lost").is_some());
-        world.client.opened(HOST);
+        world.client.opened();
         world.collect();
         assert!(!world.tunnels.contains_key(&3));
         world.host_sends(ready());
@@ -988,32 +1106,51 @@ mod tests {
     }
 
     #[test]
-    fn the_main_channel_can_be_behind_the_host() {
-        let mut world = World::online(None, Some("wss://a.example".into()));
-        assert!(
-            world
-                .host
-                .iter()
-                .all(|it| !matches!(it, Body::Subscribe(_)))
-        );
+    fn other_servers_open_through_the_host() {
+        const A: &str = "wss://a.example";
+        let mut world = World::online(None);
+        world.client.set_alias("Me");
+        world.client.show(A, "hall");
+        world.collect();
+        assert_eq!(world.tunnels[&1].0, A);
         assert_eq!(world.client.state().status, Status::Connecting);
         world.from(1, ready());
-        assert!(world.client.state().is_online());
-        world.client.set_voice(true);
+        let state = world.client.state();
+        assert_eq!((&*state.server, &*state.channel), (A, "hall"));
+        assert!(state.is_online() && state.alias == "Me");
         world.client.say("hi");
         world.collect();
-        world.arrives(1, "tower", "ann", 1);
+        world.arrives(1, "hall", "ann", 1);
         let said = |body: &Body| matches!(body, Body::TextPublish(_));
         assert!(world.tunnels[&1].1.iter().any(said));
-        assert_eq!(
-            world.client.gains(),
-            [(voice_number(1 << 32, 5), Gains::FULL)]
-        );
+        assert!(!world.host.iter().any(said));
 
+        // What happens on the host still arrives.
+        world.client.show(HOST, "");
+        assert_eq!(world.client.state().channel, "tower");
+        world.outputs.clear();
         world.host_sends(Body::Error(pb::Error::default()));
+        let [Output::Chat(chat)] = &world.outputs[..] else {
+            panic!("{:?}", world.outputs);
+        };
+        assert_eq!(chat.server, HOST);
+
+        world.client.show(A, "");
+        world.client.keep_open(&[A.into()]);
+        assert_eq!(world.client.state().server, A);
+        world.client.keep_open(&[]);
+        world.collect();
+        assert_eq!(world.client.state().server, HOST);
+        assert!(world.tunnels.is_empty());
+    }
+
+    #[test]
+    fn whoever_the_host_turns_away_gets_nowhere() {
+        let mut world = World::online(None);
+        world.client.show("wss://a.example", "hall");
         assert!(world.client.closed("lost").is_some());
         assert!(!world.client.state().is_online());
-        world.client.opened(HOST);
+        world.client.opened();
         world.host_sends(Body::Error(pb::Error {
             code: "untrusted_key".into(),
             message: "unknown key".into(),
@@ -1024,8 +1161,86 @@ mod tests {
     }
 
     #[test]
+    fn voice_stays_where_it_is_until_the_user_moves_it() {
+        const A: &str = "wss://a.example";
+        let mut world = World::online(None);
+        world.client.set_voice(true);
+        world.client.set_muted(true);
+        for body in arrival("tower", "bob", 2) {
+            world.host_sends(body);
+        }
+        world.client.show(A, "hall");
+        world.collect();
+        world.from(1, ready());
+        world.arrives(1, "hall", "ann", 1);
+        assert!(!world.client.state().in_voice);
+        assert_eq!(world.client.voice().server, HOST);
+        let bob = (voice_number(0, 5), Gains::FULL);
+        assert_eq!(world.client.gains(), [bob]);
+        let tunnels = |world: &World| {
+            let listeners = world.client.listeners().into_iter();
+            listeners.map(|link| link >> 32).collect::<Vec<_>>()
+        };
+        assert_eq!(tunnels(&world), [0]);
+        world.client.set_audio("live".into());
+        assert_eq!(world.client.voice().audio, "live");
+
+        world.client.set_voice(true);
+        world.collect();
+        assert_eq!(world.client.voice().server, A);
+        assert!(world.client.voice().muted);
+        let stopped = |body: &Body| matches!(body, Body::VoiceStop(_));
+        assert!(world.host.iter().any(stopped));
+        let ann = (voice_number(1 << 32, 5), Gains::FULL);
+        assert_eq!(world.client.gains(), [ann]);
+        assert_eq!(tunnels(&world), [1]);
+
+        world.client.show(HOST, "");
+        world.client.set_voice(false);
+        assert!(!world.client.voice().in_voice);
+        world.collect();
+        assert!(world.tunnels[&1].1.iter().any(stopped));
+    }
+
+    #[test]
+    fn an_invite_opens_a_server_that_wants_one() {
+        const A: &str = "wss://a.example";
+        let mut world = World::online(None);
+        world.client.show(A, "hall");
+        world.collect();
+        let refuse = |world: &mut World, tunnel| {
+            let error = pb::Error {
+                code: "invite_required".into(),
+                message: "you need an invite".into(),
+            };
+            world.from(tunnel, Body::Error(error));
+        };
+        refuse(&mut world, 1);
+        assert!(world.client.state().needs_invite);
+        world.client.use_invite("https://b.example/#invite=c0de");
+        world.collect();
+        assert_eq!(world.tunnels.len(), 1);
+        let why = world.client.state().status.trouble().unwrap();
+        assert!(why.contains("another server"), "{why}");
+
+        world.client.use_invite("https://a.example/#invite=c0de");
+        world.collect();
+        assert_eq!(world.tunnels.keys().collect::<Vec<_>>(), [&2]);
+        assert!(!world.client.state().needs_invite);
+        world.from(2, Body::ServerHello(pb::ServerHello::default()));
+        let proves = |body: &Body| matches!(body, Body::AuthProof(it) if it.invite == "c0de");
+        assert!(world.tunnels[&2].1.iter().any(proves));
+
+        // Asking again is a way to try again.
+        refuse(&mut world, 2);
+        world.client.show(A, "");
+        world.collect();
+        assert!(world.tunnels.contains_key(&3));
+    }
+
+    #[test]
     fn utterances_go_wherever_the_voice_does() {
-        let mut world = World::online(None, None);
+        let mut world = World::online(None);
         world.visit(&[("ws://a.example", "x", 0.4), ("ws://b.example", "x", 0.0)]);
         for tunnel in [1, 2] {
             world.from(tunnel, ready());
@@ -1048,7 +1263,7 @@ mod tests {
             near: 1.0,
             far: 10.0,
         };
-        let mut world = World::online(Some(hearing.into()), None);
+        let mut world = World::online(Some(hearing.into()));
         world.client.set_pose(Pose::at([0.0; 3]));
         world.visit(&[("ws://a.example", "x", 1.0)]);
         world.from(1, ready());
@@ -1080,7 +1295,7 @@ mod tests {
 
     #[test]
     fn a_server_that_refuses_a_visit_gives_no_access() {
-        let mut world = World::online(None, None);
+        let mut world = World::online(None);
         world.visit(&[("ws://a.example", "x", 1.0)]);
         assert_eq!(world.client.access()["ws://a.example"], Status::Connecting);
         world.from(
@@ -1100,7 +1315,7 @@ mod tests {
 
     #[test]
     fn captions_grow_until_done_or_overtaken() {
-        let mut world = World::online(None, None);
+        let mut world = World::online(None);
         let sent = |world: &mut World, act: &dyn Fn(&mut Client)| {
             let before = world.host.len();
             act(&mut world.client);
@@ -1147,7 +1362,7 @@ mod tests {
     fn passes_are_fetched_shared_and_renewed() {
         const ACCOUNTS: &str = "https://id.example";
         let hello = |client: &mut Client| {
-            client.opened(HOST);
+            client.opened();
             let hello = pb::ServerHello {
                 accounts: ACCOUNTS.into(),
                 ..Default::default()
@@ -1187,7 +1402,7 @@ mod tests {
             }
         };
 
-        let mut client = Client::new(identity(1), None, None);
+        let mut client = Client::new(identity(1), HOST, None);
         hello(&mut client);
         assert_eq!(drain(&mut client).0, 1);
         client.tick();
@@ -1204,7 +1419,7 @@ mod tests {
         assert!(matches!(client.state().status, Status::Refused(_)));
         assert_eq!(client.state().alias, "");
 
-        let mut client = Client::new(identity(1), None, None);
+        let mut client = Client::new(identity(1), HOST, None);
         hello(&mut client);
         drain(&mut client);
         client.got_pass(ACCOUNTS, Ok(pass("host.example:1")));

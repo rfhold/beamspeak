@@ -21,11 +21,6 @@ pub struct ClientArgs {
     /// [default: ws://127.0.0.1:8080]
     pub url: Option<String>,
 
-    /// Connect by way of this server, so that the other one never sees your IP
-    /// address. It has to allow that. Whoever runs it can read your messages.
-    #[arg(long, value_name = "URL")]
-    pub through: Option<String>,
-
     /// File with your secret key, created if missing. Whoever has the file
     /// is you. [default: beamspeak/identity.key in your config directory]
     #[arg(long)]
@@ -112,7 +107,6 @@ impl ClientArgs {
         let alias = self.load_alias();
         Config {
             url: self.url.unwrap_or_else(|| DEFAULT_SERVER.into()),
-            through: self.through,
             identity,
             alias,
             pass: None,

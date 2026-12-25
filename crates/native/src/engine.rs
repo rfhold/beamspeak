@@ -29,9 +29,6 @@ const INPUT_BATCH: usize = 64;
 pub struct Config {
     /// The server, or an invite link to it.
     pub url: String,
-    /// Another server to go through, so that the one at `url` never sees this
-    /// machine's IP address.
-    pub through: Option<String>,
     pub identity: Identity,
     /// What others should call the user. May be empty.
     pub alias: String,
@@ -54,13 +51,16 @@ pub struct Config {
 
 /// A running client. Dropping it disconnects.
 pub struct Engine {
+    /// See [`Client::state`].
     pub state: watch::Receiver<State>,
+    /// See [`Client::voice`].
+    pub voice: watch::Receiver<State>,
     pub chat: mpsc::UnboundedReceiver<Chat>,
     /// People on the servers being visited.
     pub guests: watch::Receiver<Vec<Guest>>,
     /// See [`Client::access`].
     pub access: watch::Receiver<BTreeMap<String, Status>>,
-    /// What the channel shares, whenever it changes.
+    /// What the server or the channel shares, whenever it changes.
     pub objects: mpsc::UnboundedReceiver<Object>,
     inputs: Inputs,
     thread: Option<JoinHandle<()>>,
@@ -68,13 +68,9 @@ pub struct Engine {
 
 impl Engine {
     pub fn start(config: Config) -> Result<Self> {
-        let (server, invite) = parse_server(&config.url);
-        let (url, behind) = match config.through {
-            Some(gateway) => (parse_server(&gateway).0, Some(server)),
-            None => (server, None),
-        };
+        let (url, invite) = parse_server(&config.url);
         let key = hex(&config.identity.public_key());
-        let mut client = Client::new(config.identity, config.hearing, behind);
+        let mut client = Client::new(config.identity, &url, config.hearing);
         client.allow_direct_voice(config.direct_voice);
         client.set_alias(&config.alias);
         let invited = invite.is_some();
@@ -84,6 +80,7 @@ impl Engine {
             client.set_pass(pass);
         }
         let (state_sender, state) = watch::channel(client.state().clone());
+        let (voice_sender, voice) = watch::channel(client.voice().clone());
         let (chat_sender, chat) = mpsc::unbounded_channel();
         let (guests_sender, guests) = watch::channel(Vec::new());
         let (access_sender, access) = watch::channel(BTreeMap::new());
@@ -119,6 +116,7 @@ impl Engine {
             connection: 0,
             client,
             state: state_sender,
+            voice: voice_sender,
             chat: chat_sender,
             guests: guests_sender,
             access: access_sender,
@@ -155,6 +153,7 @@ impl Engine {
             })?;
         Ok(Self {
             state,
+            voice,
             chat,
             guests,
             access,
@@ -218,6 +217,7 @@ struct Driver {
     connection: u64,
     client: Client,
     state: watch::Sender<State>,
+    voice: watch::Sender<State>,
     chat: mpsc::UnboundedSender<Chat>,
     guests: watch::Sender<Vec<Guest>>,
     access: watch::Sender<BTreeMap<String, Status>>,
@@ -277,7 +277,7 @@ impl Driver {
 
     fn socket_event(&mut self, event: SocketEvent) {
         match event {
-            SocketEvent::Opened => self.client.opened(&self.url),
+            SocketEvent::Opened => self.client.opened(),
             SocketEvent::Received(message) => self.client.received(&message),
             SocketEvent::Closed(reason) => {
                 if let Some(delay) = self.client.closed(&reason) {
@@ -364,35 +364,19 @@ impl Driver {
         let gains = self.client.gains();
         self.mixer.lock().unwrap().set_gains(gains);
 
-        let access = self.client.access();
-        self.access.send_if_modified(|published| {
-            let changed = *published != access;
-            *published = access;
-            changed
-        });
-        let guests = self.client.guests();
-        self.guests.send_if_modified(|published| {
-            let changed = *published != guests;
-            *published = guests;
-            changed
-        });
-
-        let state = self.client.state();
+        share(&self.access, &self.client.access());
+        share(&self.guests, &self.client.guests());
+        share(&self.state, self.client.state());
+        let state = self.client.voice();
         let wanted = |state: &State| Wanted {
             in_voice: state.in_voice,
             muted: state.muted,
             captions: state.captioning,
         };
-        self.state.send_if_modified(|published| {
-            if wanted(published) != wanted(state) {
-                let _ = self.wanted.send(wanted(state));
-            }
-            let changed = published != state;
-            if changed {
-                published.clone_from(state);
-            }
-            changed
-        });
+        if wanted(&self.voice.borrow()) != wanted(state) {
+            let _ = self.wanted.send(wanted(state));
+        }
+        share(&self.voice, state);
     }
 
     /// Connects to the server after `delay`.
@@ -424,4 +408,15 @@ impl Driver {
         };
         tokio::spawn(link.run());
     }
+}
+
+/// Tells the others only if there is something new.
+fn share<T: PartialEq + Clone>(sender: &watch::Sender<T>, value: &T) {
+    sender.send_if_modified(|published| {
+        let changed = published != value;
+        if changed {
+            published.clone_from(value);
+        }
+        changed
+    });
 }

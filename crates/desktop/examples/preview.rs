@@ -7,9 +7,13 @@ use beamspeak_core::{
     Chat, Entry, Identity, Member, OpenInvite, Person, Roster, Session, State, Status,
 };
 use beamspeak_desktop::{Icons, Start, Update};
+use beamspeak_tower::Layout;
 use futures_channel::mpsc::unbounded;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AnyWindowHandle, HeadlessAppContext, px, size};
+
+const HOME: &str = "ws://127.0.0.1:8080";
+const THERE: &str = "ws://b";
 
 const CHAT: [(&str, &str); 6] = [
     (
@@ -46,6 +50,13 @@ fn main() -> gpui_kit::Result<()> {
         in_voice: false,
         speaking: false,
         audio: String::new(),
+        ..state.clone()
+    };
+    let elsewhere = State {
+        server: THERE.into(),
+        in_voice: false,
+        needs_invite: true,
+        status: Status::Refused("you need an invite to this server".into()),
         ..state.clone()
     };
     let offline = State {
@@ -86,7 +97,9 @@ fn main() -> gpui_kit::Result<()> {
         ("voice", 1080., Some(state)),
         ("quiet", 1080., Some(quiet)),
         ("offline", 640., Some(offline)),
-        ("members", 1080., Some(owner)),
+        ("members", 1080., Some(owner.clone())),
+        ("elsewhere", 1080., Some(elsewhere)),
+        ("servers", 1080., Some(owner)),
     ] {
         draw(
             &Path::new(&folder).join(name).with_extension("png"),
@@ -111,6 +124,7 @@ fn state() -> State {
         member("7bd05e11", false, false),
     ];
     State {
+        server: HOME.into(),
         status: Status::Online,
         channel: "lobby".into(),
         in_voice: true,
@@ -131,19 +145,33 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
     let (commands, _commands) = unbounded();
     let (updates, receiver) = unbounded();
     let start = Start {
-        server: "ws://127.0.0.1:8080".into(),
+        server: HOME.into(),
         alias: String::new(),
         connect: state.is_some(),
         direct_voice: false,
-        through: None,
         has_3d: true,
         channels: ["lobby", "general", "music"].map(Into::into).into(),
     };
     cx.update(|cx| beamspeak_desktop::open(cx, start, commands, receiver));
     cx.run_until_parked();
     let managing = state.as_ref().is_some_and(|state| state.roster.is_some());
+    let server = state.as_ref().map(|state| state.server.clone());
+    let server = server.unwrap_or_default();
     if let Some(state) = state {
-        let _ = updates.unbounded_send(Update::State(Box::new(state)));
+        let mut layout = Layout::default();
+        for (name, url) in [
+            ("Private", HOME),
+            ("Think Tank", THERE),
+            ("Public", "ws://c"),
+        ] {
+            layout.add(name, url)?;
+        }
+        let _ = updates.unbounded_send(Update::Servers(layout, true));
+        let voice = State {
+            server: HOME.into(),
+            ..state.clone()
+        };
+        let _ = updates.unbounded_send(Update::State(Box::new(state), Box::new(voice)));
         for (index, (name, text)) in (0..).zip(CHAT) {
             let entry = Entry::Message {
                 name: name.into(),
@@ -151,7 +179,12 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
                 timestamp_ms: 1_800_000_000_000 + index * 60_000,
             };
             let channel = "lobby".into();
-            let _ = updates.unbounded_send(Update::Chat(Chat { channel, entry }));
+            let server = server.clone();
+            let _ = updates.unbounded_send(Update::Chat(Chat {
+                server,
+                channel,
+                entry,
+            }));
         }
     }
     cx.run_until_parked();
@@ -161,8 +194,13 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
         window.bounds_changed(cx);
     })?;
     if managing {
+        let page = if path.ends_with("servers.png") {
+            "servers"
+        } else {
+            "members"
+        };
         cx.run_until_parked();
-        cx.update_window(window, |_, window, cx| window.click("members", cx))?;
+        cx.update_window(window, |_, window, cx| window.click(page, cx))?;
     }
     for _ in 0..4 {
         cx.run_until_parked();

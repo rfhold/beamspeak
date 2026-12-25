@@ -45,6 +45,7 @@ macro_rules! icons {
 
 icons! {
     ArrowDown "arrow-down"
+    ArrowUp "arrow-up"
     Captions "captions"
     Field "field"
     Hash "hash"
@@ -56,6 +57,7 @@ icons! {
     HangUp "phone-off"
     Plus "plus"
     Send "send"
+    Server "server"
     Users "users"
     Voice "audio-lines"
     Warning "triangle-alert"

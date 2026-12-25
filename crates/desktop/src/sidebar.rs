@@ -8,7 +8,7 @@ use gpui_kit::component::{ActiveTheme, Disableable, Icon, Selectable, Sizable, h
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Context, Div, ElementId, FontWeight, Stateful, TestSupportExt, div, px};
 
-use crate::app::BeamSpeak;
+use crate::app::{BeamSpeak, View};
 use crate::assets::Glyph;
 use crate::dots::activity;
 use crate::people::avatar;
@@ -18,6 +18,7 @@ impl BeamSpeak {
     pub(crate) fn sidebar(
         &self,
         state: &State,
+        voice: &State,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         v_flex()
@@ -29,19 +30,13 @@ impl BeamSpeak {
             .border_color(cx.theme().border)
             .child(self.server_heading(state, cx))
             .child(self.channel_list(state, cx))
-            .children(self.members_link(state, cx).map(|link| {
-                let line = div().flex_none().p_2().border_t_1();
-                line.border_color(cx.theme().border).child(link)
-            }))
-            .child(self.voice_panel(state, cx))
+            .children(self.managing(state, cx))
+            .child(self.voice_panel(state, voice, cx))
     }
 
     fn server_heading(&self, state: &State, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let address = self.server.read(cx).value();
-        let host = address.trim().split("://").last().unwrap_or_default();
-        // An invite link has more.
-        let host = host.split('/').next().unwrap_or_default();
+        let name = self.site(&state.server).map(|site| site.name.clone());
         let color = match state.status {
             Status::Online => theme.success,
             Status::Connecting | Status::Offline(_) | Status::SignIn(_) => theme.muted_foreground,
@@ -63,7 +58,7 @@ impl BeamSpeak {
                             .truncate()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(bright())
-                            .child(host.to_string()),
+                            .children(name),
                     )
                     .child(
                         h_flex()
@@ -75,24 +70,19 @@ impl BeamSpeak {
                             .children(state.is_waiting().then(|| activity(8, self.seconds()))),
                     ),
             )
-            // The 3D client cannot go through another server, and so would show
-            // the user's IP address.
-            .when(
-                self.has_3d && self.through.read(cx).value().trim().is_empty(),
-                |row| {
-                    row.child(
-                        Button::new("visit-3d")
-                            .ghost()
-                            .small()
-                            .label("3D")
-                            .tooltip("Walk around in 3D")
-                            .accessibility_label("Visit in 3D")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.visit_in_3d(window, cx);
-                            })),
-                    )
-                },
-            )
+            .when(self.has_3d, |row| {
+                row.child(
+                    Button::new("visit-3d")
+                        .ghost()
+                        .small()
+                        .label("3D")
+                        .tooltip("Walk around in 3D")
+                        .accessibility_label("Visit in 3D")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.visit_in_3d(window, cx);
+                        })),
+                )
+            })
             .child(
                 Button::new("disconnect")
                     .ghost()
@@ -107,8 +97,9 @@ impl BeamSpeak {
     fn channel_list(&self, state: &State, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let channels = self.channels.iter().enumerate().map(|(index, name)| {
-            let current = *name == state.channel && !self.managing;
+        let channels = self.channels_of(&state.server);
+        let channels = channels.iter().enumerate().map(|(index, name)| {
+            let current = *name == state.channel && self.view == View::Chat;
             let target = name.clone();
             place(("channel", index), Glyph::Hash, name, current, cx)
                 .on_click(cx.listener(move |this, _, _, cx| this.join(&target, cx)))
@@ -131,21 +122,46 @@ impl BeamSpeak {
             )
     }
 
-    /// Leads owners to the list of members.
-    fn members_link(
-        &self,
-        state: &State,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
-        if !state.can_invite || !state.is_online() {
-            return None;
-        }
-        let row = place("members", Glyph::Users, "Members", self.managing, cx);
-        let row = row.on_click(cx.listener(|this, _, _, cx| this.manage(true, cx)));
-        Some(row.test_support())
+    /// Leads owners to what they manage.
+    fn managing(&self, state: &State, cx: &mut Context<Self>) -> Option<Div> {
+        let at_home = state.server == self.home;
+        let links = [
+            (
+                state.can_invite,
+                "members",
+                Glyph::Users,
+                "Members",
+                View::Members,
+            ),
+            (
+                self.writable && at_home,
+                "servers",
+                Glyph::Server,
+                "Servers",
+                View::Servers,
+            ),
+        ];
+        let links = links
+            .into_iter()
+            .filter(|(allowed, ..)| *allowed && state.is_online());
+        let links = links.map(|(_, id, glyph, name, view)| {
+            place(id, glyph, name, self.view == view, cx)
+                .on_click(cx.listener(move |this, _, _, cx| this.turn_to(view, cx)))
+                .test_support()
+        });
+        let links: Vec<_> = links.collect();
+        let line = v_flex().flex_none().p_2().gap_0p5().border_t_1();
+        let line = line.border_color(cx.theme().border);
+        (!links.is_empty()).then(|| line.children(links))
     }
 
-    fn voice_panel(&self, state: &State, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// The user's voice, wherever that is.
+    fn voice_panel(
+        &self,
+        state: &State,
+        voice: &State,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let panel = v_flex()
             .flex_none()
@@ -155,7 +171,7 @@ impl BeamSpeak {
             .border_color(theme.border);
         let myself = h_flex()
             .gap_2()
-            .child(avatar(&state.me(), px(30.), cx))
+            .child(avatar(&voice.me(), px(30.), cx))
             .child(
                 v_flex()
                     .flex_1()
@@ -165,21 +181,21 @@ impl BeamSpeak {
                             .truncate()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(bright())
-                            .child(state.name.clone()),
+                            .child(voice.name.clone()),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(state.voice_summary()),
+                            .child(voice.voice_summary()),
                     ),
             )
             .children(
-                state
+                voice
                     .is_voice_waiting()
                     .then(|| activity(6, self.seconds())),
             );
-        if !state.in_voice {
+        if !voice.in_voice {
             return panel.child(myself).child(
                 Button::new("voice")
                     .primary()
@@ -191,12 +207,32 @@ impl BeamSpeak {
                     .on_click(cx.listener(|this, _, _, _| this.toggle_voice())),
             );
         }
-        let (glyph, label) = if state.muted {
+        let (glyph, label) = if voice.muted {
             (Glyph::MicOff, "Unmute")
         } else {
             (Glyph::Mic, "Mute")
         };
-        panel.child(myself).child(
+        let elsewhere = (voice.server != state.server).then(|| {
+            let name = self.site(&voice.server).map_or("", |site| &site.name);
+            let there = voice.server.clone();
+            v_flex()
+                .gap_2()
+                .child(
+                    Button::new("return")
+                        .icon(Glyph::Voice)
+                        .label(format!("{name} #{}", voice.channel))
+                        .tooltip("Go there")
+                        .on_click(cx.listener(move |this, _, _, cx| this.show(&there, cx))),
+                )
+                .child(
+                    Button::new("talk-here")
+                        .label("Talk here")
+                        .tooltip("Moves your voice to this server")
+                        .disabled(!state.is_online())
+                        .on_click(cx.listener(|this, _, _, _| this.talk_here())),
+                )
+        });
+        panel.child(myself).children(elsewhere).child(
             h_flex()
                 .gap_2()
                 .child(
@@ -204,15 +240,15 @@ impl BeamSpeak {
                         .flex_1()
                         .icon(glyph)
                         .label(label)
-                        .selected(state.muted)
-                        .when(state.muted, |button| button.danger())
+                        .selected(voice.muted)
+                        .when(voice.muted, |button| button.danger())
                         .tooltip("F3")
                         .on_click(cx.listener(|this, _, _, _| this.toggle_mute())),
                 )
                 .child(
                     Button::new("captions")
                         .icon(Glyph::Captions)
-                        .selected(state.captioning)
+                        .selected(voice.captioning)
                         .tooltip("Show people what you say as text (F4). Needs Hex.")
                         .on_click(cx.listener(|this, _, _, _| this.toggle_captions())),
                 )

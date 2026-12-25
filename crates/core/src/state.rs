@@ -9,7 +9,12 @@ const MAX_CAPTIONS: usize = 3;
 /// Everything a user interface shows, apart from the chat history.
 #[derive(Debug, Clone, PartialEq)]
 pub struct State {
+    /// The URL of the server.
+    pub server: String,
     pub status: Status,
+    /// Whether the user could get in with an invite. See
+    /// [`crate::Client::use_invite`].
+    pub needs_invite: bool,
     /// This connection's participant id. Empty until online.
     pub id: String,
     /// What to show: the alias, made unique in this channel, or else a part of

@@ -119,7 +119,6 @@ fn connect() -> Result<(Engine, bool), String> {
     let sign_in = returned.is_none() && !gave_up();
     let engine = Engine::start(Config {
         url: server(),
-        through: None,
         identity: load_identity()?,
         sign_in: returned,
         alias: load_alias(),

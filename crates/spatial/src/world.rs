@@ -126,7 +126,7 @@ impl Tower {
         if floor < self.layout.floors.len() && floor != self.destination() {
             let ride = self.ride.sent(&self.layout, self.age, floor);
             client.0.update(move |client| {
-                client.set_object(tower::LIFT, ride.to_json());
+                client.set_object(tower::CHANNEL, tower::LIFT, ride.to_json());
             });
         }
     }
@@ -134,7 +134,7 @@ impl Tower {
     pub fn rearrange(&self, client: &Client, layout: &Layout) {
         let value = layout.to_json();
         client.0.update(move |client| {
-            client.set_object(tower::LAYOUT, value);
+            client.set_object(tower::CHANNEL, tower::LAYOUT, value);
         });
     }
 }

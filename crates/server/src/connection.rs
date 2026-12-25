@@ -235,8 +235,11 @@ async fn login(
     };
     outbox.send(request_id, Body::SessionReady(ready));
     let voice_id = shared.last_voice_id.fetch_add(1, Ordering::Relaxed) + 1;
+    let member = Member::new(id, user, voice_id, outbox.clone());
+    let is_owner = shared.config.is_owner(&user);
+    shared.hub.lock().unwrap().connect(&member, is_owner);
     Ok(Some(Client {
-        member: Member::new(id, user, voice_id, outbox.clone()),
+        member,
         scopes: BTreeSet::new(),
         voice_scope: None,
         tunnels: HashMap::new(),
@@ -280,6 +283,7 @@ impl Drop for Client {
         for scope in &self.scopes {
             hub.leave(scope, &self.member.id);
         }
+        hub.disconnect(&self.member.id);
         drop(hub);
         if let Some(relay) = &self.shared.relay {
             relay.leave(self.member.voice_id);
@@ -448,12 +452,9 @@ impl Client {
                 if update.value.len() > MAX_OBJECT_BYTES {
                     return refuse("invalid_object", "that is too large");
                 }
-                let saved = (update.name.clone(), update.value.clone());
-                hub.change_object(update, id, is_owner)?;
-                if let Some(changed) = &shared.config.on_change {
-                    changed(&saved.0, &saved.1);
-                }
-                Ok(())
+                hub.change_object(update, id, is_owner, |name, value| {
+                    shared.approve(name, value)
+                })
             }
             Body::RtcSignal(signal) => hub.pass_on(&self.scopes, id, signal),
             _ => refuse("unexpected", "clients do not send that"),

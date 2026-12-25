@@ -121,7 +121,8 @@ the text, as when recognition improves. Clients show it for a few seconds.
 A scope can have objects that everyone in it sees alike, such as a lift. The
 server keeps the latest value of each and does not look inside. `ObjectPublish`
 changes one, and `ObjectEvent` reports it, along with its age and whether the
-receiver may change it. The server decides which objects exist.
+receiver may change it. The server decides which objects exist, and may show
+some to everyone who is logged in, whatever their scopes.
 
 ## Unused so far
 

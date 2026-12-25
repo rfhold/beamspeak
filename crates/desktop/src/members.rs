@@ -9,7 +9,7 @@ use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, h_flex, v_fle
 use gpui_kit::prelude::*;
 use gpui_kit::{App, ClipboardItem, Context, Div, FontWeight, Hsla, div, px};
 
-use crate::app::BeamSpeak;
+use crate::app::{BeamSpeak, Removal, View};
 use crate::assets::Glyph;
 use crate::dots::activity;
 use crate::people::avatar;
@@ -42,7 +42,7 @@ impl BeamSpeak {
             .child(
                 Button::new("close-members")
                     .label("Close")
-                    .on_click(cx.listener(|this, _, _, cx| this.manage(false, cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.turn_to(View::Chat, cx))),
             );
         let status = match &state.roster {
             _ if !state.is_online() => Some(div().child("Not connected")),
@@ -141,14 +141,14 @@ impl BeamSpeak {
         };
         let you = if person.is_me { " (you)" } else { "" };
         let user = person.user;
-        let sure = self.removing == Some(user);
+        let sure = self.removing == Some(Removal::Member(user));
         let button = (!person.is_owner).then(|| {
             Button::new(("remove", index))
                 .small()
                 .danger()
                 .label(if sure { "Sure?" } else { "Remove" })
                 .accessibility_label(format!("Remove {}", person.name))
-                .on_click(cx.listener(move |this, _, _, cx| this.remove_member(user, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.remove(Removal::Member(user), cx)))
         });
         row(index, cx)
             .child(avatar(&member, px(26.), cx))
@@ -196,7 +196,7 @@ fn copy(id: impl Into<gpui_kit::ElementId>, link: &str) -> Button {
         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(link.clone())))
 }
 
-fn plate(cx: &App) -> Div {
+pub fn plate(cx: &App) -> Div {
     v_flex()
         .w_full()
         .rounded(px(16.))
@@ -205,7 +205,7 @@ fn plate(cx: &App) -> Div {
         .bg(cx.theme().sidebar)
 }
 
-fn row(index: usize, cx: &App) -> Div {
+pub fn row(index: usize, cx: &App) -> Div {
     h_flex()
         .pl_4()
         .pr_3()
@@ -217,7 +217,7 @@ fn row(index: usize, cx: &App) -> Div {
 }
 
 /// A name and what there is to say about it.
-fn words(name: String, note: String, color: Hsla) -> Div {
+pub fn words(name: String, note: String, color: Hsla) -> Div {
     v_flex()
         .flex_1()
         .min_w_0()

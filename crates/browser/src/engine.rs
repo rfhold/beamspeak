@@ -23,9 +23,6 @@ use crate::socket::{Socket, SocketEvent};
 pub struct Config {
     /// The server, or an invite link to it.
     pub url: String,
-    /// Another server to go through, so that the one at `url` never sees the
-    /// user's IP address.
-    pub through: Option<String>,
     pub identity: Identity,
     /// From [`crate::returned`].
     pub sign_in: Option<SignIn>,
@@ -40,13 +37,16 @@ pub struct Config {
 
 /// A running client. Dropping it disconnects.
 pub struct Engine {
+    /// See [`Client::state`].
     pub state: watch::Receiver<State>,
+    /// See [`Client::voice`].
+    pub voice: watch::Receiver<State>,
     pub chat: mpsc::UnboundedReceiver<Chat>,
     /// People on the servers being visited.
     pub guests: watch::Receiver<Vec<Guest>>,
     /// See [`Client::access`].
     pub access: watch::Receiver<BTreeMap<String, Status>>,
-    /// What the channel shares, whenever it changes.
+    /// What the server or the channel shares, whenever it changes.
     pub objects: mpsc::UnboundedReceiver<Object>,
     /// Names and ids of the microphones, once one has been used.
     pub microphones: watch::Receiver<Vec<(String, String)>>,
@@ -57,18 +57,15 @@ pub struct Engine {
 impl Engine {
     /// Fails if the address is not usable.
     pub fn start(config: Config) -> Result<Self, String> {
-        let (server, invite) = parse_server(&config.url);
-        let (url, behind) = match config.through {
-            Some(gateway) => (parse_server(&gateway).0, Some(server)),
-            None => (server, None),
-        };
+        let (url, invite) = parse_server(&config.url);
         let key = hex(&config.identity.public_key());
-        let mut client = Client::new(config.identity, config.hearing, behind);
+        let mut client = Client::new(config.identity, &url, config.hearing);
         client.allow_direct_voice(config.direct_voice);
         client.set_alias(&config.alias);
         let invited = invite.is_some();
         client.set_invite(invite.unwrap_or_default());
         let (state_sender, state) = watch::channel(client.state().clone());
+        let (voice_sender, voice) = watch::channel(client.voice().clone());
         let (chat_sender, chat) = mpsc::unbounded_channel();
         let (guests_sender, guests) = watch::channel(Vec::new());
         let (access_sender, access) = watch::channel(BTreeMap::new());
@@ -82,6 +79,7 @@ impl Engine {
             client,
             spatial: config.hearing.is_some(),
             state: state_sender,
+            voice: voice_sender,
             chat: chat_sender,
             guests: guests_sender,
             access: access_sender,
@@ -101,6 +99,7 @@ impl Engine {
         let tick = Interval::new(TICK.as_millis() as u32, move || tick.update(Driver::tick));
         Ok(Self {
             state,
+            voice,
             chat,
             guests,
             access,
@@ -157,6 +156,7 @@ struct Driver {
     /// Whether voices come from a direction.
     spatial: bool,
     state: watch::Sender<State>,
+    voice: watch::Sender<State>,
     chat: mpsc::UnboundedSender<Chat>,
     guests: watch::Sender<Vec<Guest>>,
     access: watch::Sender<BTreeMap<String, Status>>,
@@ -232,7 +232,7 @@ impl Handle {
             return;
         }
         match event {
-            SocketEvent::Opened => self.update(|driver| driver.client.opened(&driver.url)),
+            SocketEvent::Opened => self.update(|driver| driver.client.opened()),
             SocketEvent::Received(message) => {
                 self.update(|driver| driver.client.received(&message));
             }
@@ -283,7 +283,7 @@ impl Handle {
 
     /// Has sound and the microphone open only while they are needed.
     fn follow_voice(&self, driver: &mut Driver) {
-        let state = driver.client.state();
+        let state = driver.client.voice();
         let (in_voice, muted) = (state.in_voice, state.muted);
         if !in_voice {
             driver.close_context();
@@ -364,6 +364,7 @@ impl Driver {
         share(&self.access, &self.client.access());
         share(&self.guests, &self.client.guests());
         share(&self.state, self.client.state());
+        share(&self.voice, self.client.voice());
     }
 
     /// Sends the microphone, or nothing if it is closed, over every link with

@@ -7,12 +7,15 @@ use beamspeak_browser::{
     Config, Engine, SignIn, load_alias, load_identity, parse_hex, returned, save_alias, window,
 };
 use beamspeak_core::{Client, Identity, Status, TICK, parse_server};
+use beamspeak_tower::{CHANNEL, LAYOUT, Layout};
 use gloo_timers::callback::Interval;
 use wasm_bindgen::JsCast;
 use web_sys::{Element, Event, HtmlInputElement, KeyboardEvent};
 
 use crate::dom::{get, listen, set_text};
-use crate::page::{self, Page};
+use crate::page::{self, Page, View};
+
+const DEFAULT_CHANNEL: &str = "lobby";
 
 struct App {
     identity: Identity,
@@ -55,6 +58,17 @@ impl Handle {
         on_submit("connect", |app| app.connect(None));
         on_submit("new-channel", Self::enter_channel);
         on_submit("composer", Self::say);
+        on_submit("redeem", |app| {
+            let invite = page::take("invite-link");
+            app.update(|client| client.use_invite(&invite));
+        });
+        on_submit("add-server", |app| {
+            let (name, server) = (page::value("new-name"), page::value("new-server"));
+            if app.change_servers(|layout, _| layout.add(&name, &server)) {
+                page::take("new-name");
+                page::take("new-server");
+            }
+        });
 
         let on = |id, event, action: fn(&Self)| {
             let app = self.clone();
@@ -68,7 +82,6 @@ impl Handle {
         on("server", "input", |_| page::show_destination());
         // Or nobody sees what is wrong.
         on("server", "invalid", |_| page::show_options());
-        on("through", "invalid", |_| page::show_options());
         on("leave", "click", Self::leave);
         on("sign-in", "click", |app| {
             if let Some(engine) = &app.0.borrow().engine {
@@ -78,9 +91,18 @@ impl Handle {
         on("invite", "click", |app| app.update(Client::create_invite));
         on("dismiss", "click", |app| app.update(Client::dismiss_invite));
         on("copy", "click", |_| page::copy_invite());
-        on("members", "click", |app| app.manage(true));
-        on("close-members", "click", |app| app.manage(false));
+        on("members", "click", |app| app.turn_to(View::Members));
+        on("close-members", "click", |app| app.turn_to(View::Chat));
+        on("manage-servers", "click", |app| app.turn_to(View::Servers));
+        on("close-servers", "click", |app| app.turn_to(View::Chat));
         on("voice", "click", Self::toggle_voice);
+        on("talk-here", "click", |app| {
+            app.update(|client| client.set_voice(true))
+        });
+        on("return", "click", |app| {
+            let server = app.0.borrow().page.talking_at();
+            app.show(&server);
+        });
         on("mute", "click", Self::toggle_mute);
         on("microphone", "change", |app| {
             if let Some(engine) = &app.0.borrow().engine {
@@ -99,24 +121,26 @@ impl Handle {
             listen(id, "mousedown", |event: Event| event.prevent_default());
         }
 
-        let app = self.clone();
-        listen("channels", "click", move |event: Event| {
-            let target = event.target().map(|target| target.unchecked_into());
-            let button = target.and_then(|it: Element| it.closest("button").ok()?);
-            if let Some(channel) = button.and_then(|it| it.get_attribute("data-channel")) {
-                app.join(&channel);
-            }
+        let on_button = |id, action: fn(&Self, &Element)| {
+            let app = self.clone();
+            listen(id, "click", move |event: Event| {
+                let target = event.target().map(|target| target.unchecked_into());
+                if let Some(button) = target.and_then(|it: Element| it.closest("button").ok()?) {
+                    action(&app, &button);
+                }
+            });
+        };
+        on_button("channels", |app, button| {
+            app.join(&button.get_attribute("data-channel").unwrap_or_default());
         });
-        let app = self.clone();
-        listen("roster-lists", "click", move |event: Event| {
-            let target = event.target().map(|target| target.unchecked_into());
-            let button = target.and_then(|it: Element| it.closest("button").ok()?);
-            let Some(button) = button else {
-                return;
-            };
+        on_button("strip", |app, button| {
+            app.show(&button.get_attribute("data-server").unwrap_or_default());
+        });
+        on_button("server-list", Self::manage_server);
+        on_button("roster-lists", |app, button| {
             if let Some(link) = button.get_attribute("data-link") {
                 if page::copy(&link) {
-                    set_text(&button, "Copied");
+                    set_text(button, "Copied");
                 }
                 return;
             }
@@ -161,8 +185,7 @@ impl Handle {
     }
 
     fn connect(&self, sign_in: Option<SignIn>) {
-        let value = |id| get::<HtmlInputElement>(id).value().trim().to_string();
-        let (url, through) = (value("server"), value("through"));
+        let url = page::value("server");
         let alias = page::alias();
         save_alias(&alias);
         let mut app = self.0.borrow_mut();
@@ -170,7 +193,6 @@ impl Handle {
         app.sign_in = sign_in.is_none();
         let started = Engine::start(Config {
             url: url.clone(),
-            through: Some(through).filter(|through| !through.is_empty()),
             identity: app.identity.clone(),
             sign_in,
             alias,
@@ -180,8 +202,7 @@ impl Handle {
         match started {
             Ok(engine) => {
                 app.page.open(&parse_server(&url).0);
-                let channel = app.page.first_channel();
-                engine.update(|client| client.join(&channel));
+                engine.update(|client| client.join(DEFAULT_CHANNEL));
                 app.engine = Some(engine);
                 app.refresh();
             }
@@ -205,17 +226,65 @@ impl Handle {
     }
 
     fn join(&self, channel: &str) {
-        self.manage(false);
+        self.turn_to(View::Chat);
         self.update(|client| client.join(channel));
         page::focus("text");
     }
 
-    /// Shows who may use the server, for owners.
-    fn manage(&self, on: bool) {
-        if self.0.borrow().page.is_managing() != on {
-            self.0.borrow_mut().page.manage(on);
-            self.update(|client| client.watch_members(on));
+    /// Goes to the server at this URL.
+    fn show(&self, server: &str) {
+        self.turn_to(View::Chat);
+        let channel = self.0.borrow().page.lobby(server);
+        self.update(|client| client.show(server, &channel));
+        page::focus("text");
+    }
+
+    fn turn_to(&self, view: View) {
+        if self.0.borrow().page.view() != view {
+            self.0.borrow_mut().page.turn_to(view);
+            self.update(|client| client.watch_members(view == View::Members));
         }
+    }
+
+    /// Changes which servers there are to choose from. They appear once the
+    /// home server agrees. Returns whether this can work.
+    fn change_servers(
+        &self,
+        change: impl FnOnce(&mut Layout, &str) -> beamspeak_tower::Result<()>,
+    ) -> bool {
+        let changed = self.0.borrow().page.changed_layout(change);
+        if let Some(layout) = &changed {
+            let value = layout.to_json();
+            self.update(|client| client.set_object(CHANNEL, LAYOUT, value));
+        }
+        changed.is_some()
+    }
+
+    fn manage_server(&self, button: &Element) {
+        let get = |name| button.get_attribute(name).unwrap_or_default();
+        let (url, name) = (get("data-server"), get("data-name"));
+        match get("data-action").as_str() {
+            "rename" => {
+                let answer = window().prompt_with_message_and_default("Name of the server", &name);
+                if let Ok(Some(name)) = answer {
+                    self.change_servers(|layout, _| layout.rename(&url, &name));
+                }
+            }
+            "remove" => {
+                let question =
+                    format!("Remove {name} from the list? Everyone who is there leaves it.");
+                if window().confirm_with_message(&question).unwrap_or(false) {
+                    self.change_servers(|layout, _| layout.remove(&url));
+                }
+            }
+            action => {
+                self.change_servers(|layout, home| {
+                    layout.shift(&url, home, action == "later");
+                    Ok(())
+                });
+            }
+        }
+        page::focus("servers");
     }
 
     fn say(&self) {
@@ -227,16 +296,15 @@ impl Handle {
 
     fn toggle_voice(&self) {
         self.update(|client| {
-            let state = client.state();
-            let in_voice = !state.in_voice && state.is_online();
+            let in_voice = !client.voice().in_voice && client.state().is_online();
             client.set_voice(in_voice);
         });
     }
 
     fn toggle_mute(&self) {
         self.update(|client| {
-            if client.state().in_voice {
-                client.set_muted(!client.state().muted);
+            if client.voice().in_voice {
+                client.set_muted(!client.voice().muted);
             }
         });
     }
@@ -262,13 +330,24 @@ impl App {
         let Some(engine) = &mut self.engine else {
             return;
         };
+        while let Ok(object) = engine.objects.try_recv() {
+            if (&*object.scope, &*object.name) == (CHANNEL, LAYOUT)
+                && let Ok(layout) = Layout::parse(&object.value)
+            {
+                let urls = layout.urls();
+                self.page.set_layout(layout, object.writable);
+                engine.update(|client| client.keep_open(&urls));
+            }
+        }
         while let Ok(chat) = engine.chat.try_recv() {
             self.page.add_chat(chat);
         }
         // Fails only without an engine.
-        if engine.state.has_changed().unwrap_or(false) || self.page.is_blank() {
+        let changed = engine.state.has_changed().unwrap_or(false)
+            || engine.voice.has_changed().unwrap_or(false);
+        if changed || self.page.is_blank() {
             let state = engine.state.borrow_and_update().clone();
-            self.page.show(&state);
+            self.page.show(&state, &engine.voice.borrow_and_update());
             match state.status {
                 Status::Online => self.sign_in = false,
                 Status::SignIn(_) if std::mem::take(&mut self.sign_in) => sign_in(engine),

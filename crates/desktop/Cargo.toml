@@ -14,6 +14,7 @@ driver = ["gpui-kit/driver"]
 anyhow.workspace = true
 beamspeak-core.workspace = true
 beamspeak-native.workspace = true
+beamspeak-tower.workspace = true
 beamspeak-voice.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap.workspace = true

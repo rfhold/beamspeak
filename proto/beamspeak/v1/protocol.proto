@@ -316,17 +316,19 @@ message GatewayClose {
   string reason = 2;
 }
 
-// Something everyone in a scope shares, such as a map or the state of a lift.
+// Something everyone in a scope shares, such as a map or the state of a lift,
+// or everyone on the server, such as a list of others.
 // The server decides which objects exist and who may change them, but does not
-// look inside. The latest change wins.
+// have to look inside. The latest change wins.
 message ObjectPublish {
   string scope = 1;
   string name = 2;
   bytes value = 3;
 }
 
-// Sent for every object on entering a scope, and to everyone, including the
-// sender, after a change.
+// Sent for every object on entering a scope, or after SessionReady if it is for
+// everyone on the server. Also sent to all of them, including the sender, after
+// a change.
 message ObjectEvent {
   string scope = 1;
   string name = 2;

@@ -161,10 +161,17 @@ impl Scope {
 
 #[derive(Default)]
 pub struct Hub {
+    /// Everyone connected, by participant id.
+    clients: HashMap<String, Client>,
     scopes: HashMap<String, Scope>,
     last_number: u32,
     /// What each scope shares, by scope and name. Outlives the scope.
     objects: HashMap<String, BTreeMap<String, Object>>,
+}
+
+struct Client {
+    user: [u8; 32],
+    outbox: Outbox,
 }
 
 /// Something everyone in a scope sees and may be able to change.
@@ -173,11 +180,31 @@ pub struct Object {
     pub changed: Instant,
     /// Whether only the server's owners may change it.
     pub owners_only: bool,
+    /// Whether everyone connected sees it, in the scope or not.
+    pub everywhere: bool,
 }
 
 impl Hub {
     pub fn add_object(&mut self, scope: String, name: String, object: Object) {
         self.objects.entry(scope).or_default().insert(name, object);
+    }
+
+    /// Shows someone who just logged in what everyone sees.
+    pub fn connect(&mut self, member: &Member, is_owner: bool) {
+        for (scope, objects) in &self.objects {
+            for (name, object) in objects.iter().filter(|(_, it)| it.everywhere) {
+                member.outbox.send(0, object.event(scope, name, is_owner));
+            }
+        }
+        let client = Client {
+            user: member.user,
+            outbox: member.outbox.clone(),
+        };
+        self.clients.insert(member.id.clone(), client);
+    }
+
+    pub fn disconnect(&mut self, id: &str) {
+        self.clients.remove(id);
     }
 
     /// Everyone in any scope, with their alias.
@@ -199,31 +226,43 @@ impl Hub {
         }
     }
 
+    /// Changes an object if `id` may do that and `approve` has no objection.
     pub fn change_object(
         &mut self,
         update: pb::ObjectPublish,
         id: &str,
         is_owner: impl Fn(&[u8; 32]) -> bool,
+        approve: impl Fn(&str, &[u8]) -> Result<(), Refusal>,
     ) -> Result<(), Refusal> {
-        let user = self.member(&update.scope, id)?.user;
+        let objects = self.objects.get(&update.scope);
+        let known = objects.and_then(|it| it.get(&update.name));
+        if !known.is_some_and(|it| it.everywhere) {
+            self.member(&update.scope, id)?;
+        }
         let objects = self.objects.get_mut(&update.scope);
         let Some(object) = objects.and_then(|it| it.get_mut(&update.name)) else {
             return refuse("unknown_object", "there is no such thing here");
         };
-        if object.owners_only && !is_owner(&user) {
+        let may_change = |client: &Client| !object.owners_only || is_owner(&client.user);
+        if !self.clients.get(id).is_some_and(may_change) {
             return refuse("not_allowed", "only the server's owners may change that");
         }
+        approve(&update.name, &update.value)?;
         object.value = update.value.into();
         object.changed = Instant::now();
         let event = |is_owner| encode(0, object.event(&update.scope, &update.name, is_owner));
         let (for_owners, for_others) = (event(true), event(false));
-        for member in self.scopes[&update.scope].members.values() {
-            let frame = if is_owner(&member.user) {
-                &for_owners
-            } else {
-                &for_others
-            };
-            member.outbox.push(frame.clone());
+        let scope = self.scopes.get(&update.scope);
+        let is_there = |id| scope.is_some_and(|it| it.members.contains_key(id));
+        for (id, client) in &self.clients {
+            if object.everywhere || is_there(id) {
+                let frame = if is_owner(&client.user) {
+                    &for_owners
+                } else {
+                    &for_others
+                };
+                client.outbox.push(frame.clone());
+            }
         }
         Ok(())
     }

@@ -17,9 +17,9 @@ use tokio::time::{interval, sleep};
 struct Args {
     #[arg(default_value = "ws://127.0.0.1:8080")]
     url: String,
-    /// Go through this server.
+    /// Open this server through the one at `url`.
     #[arg(long)]
-    through: Option<String>,
+    open: Option<String>,
     #[arg(long, default_value = "lobby")]
     channel: String,
     /// Tone to send; 0 sends nothing.
@@ -60,7 +60,6 @@ async fn main() -> Result<()> {
     let mut engine = Engine::start(Config {
         alias: String::new(),
         url: args.url,
-        through: args.through,
         identity: Identity::generate()?,
         pass: None,
         audio: Box::new(audio),
@@ -74,7 +73,10 @@ async fn main() -> Result<()> {
         if let Some(pose) = args.at {
             session.set_pose(pose);
         }
-        session.join(&args.channel);
+        match &args.open {
+            Some(url) => session.show(url, &args.channel),
+            None => session.join(&args.channel),
+        }
         session.set_voice(true);
     });
 

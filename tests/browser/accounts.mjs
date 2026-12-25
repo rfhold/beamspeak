@@ -9,6 +9,8 @@ import { join } from "node:path";
 import { launch, sleep, until } from "./firefox.mjs";
 
 const [PRIVATE, PRIVATE_WEB, PUBLIC, PUBLIC_WEB, ACCOUNTS] = [18820, 18821, 18822, 18823, 18824];
+// Apart from the others, as each takes three ports in a row.
+const [FRIEND, FRIEND_WEB] = [18830, 18835];
 const accounts = `http://localhost:${ACCOUNTS}`;
 const url = (port) => `ws://127.0.0.1:${port}`;
 const web = (port) => `http://127.0.0.1:${port}/`;
@@ -50,17 +52,23 @@ try {
   const issuer = manage("public-key").trim();
   const service = run("target/debug/beamspeak-accounts", [
     "--data", folder, "serve", `127.0.0.1:${ACCOUNTS}`, "--url", accounts, "--domain", "localhost",
-    "--server", url(PRIVATE), "--server", url(PUBLIC),
+    "--server", url(PRIVATE), "--server", url(PUBLIC), "--server", url(FRIEND),
   ]);
   const serve = (port, webPort, ...options) =>
     run("target/debug/beamspeak-server", [
       `127.0.0.1:${port}`, "--web-dir", "target/web", "--web-addr", `127.0.0.1:${webPort}`,
       "--trust-issuer", issuer, "--accounts", accounts, ...options,
     ]);
-  const hidden = serve(PRIVATE, PRIVATE_WEB, "--members", join(folder, "members"));
+  const hidden = serve(
+    PRIVATE, PRIVATE_WEB, "--members", join(folder, "members"), "--tower", join(folder, "tower.json"),
+    "--gateway-port", "18827",
+  );
+  const friend = serve(
+    FRIEND, FRIEND_WEB, "--members", join(folder, "friends"), "--trust-gateway", url(PRIVATE),
+  );
   const open = serve(PUBLIC, PUBLIC_WEB);
   await until("servers", () =>
-    service.log && [hidden, open].every((it) => it.log.includes("web client")));
+    service.log && [hidden, open, friend].every((it) => it.log.includes("web client")));
   const claim = hidden.log.match(/become the owner: (\S+)/)[1];
 
   firefox = await launch(18825, {}, { passkeys: true });
@@ -179,6 +187,56 @@ try {
   await connect(page, url(PRIVATE));
   await status(page, "Connected");
   step("the 3D client leads to signing in, and back");
+
+  const fill = (id, value) =>
+    page.eval(`void (document.getElementById("${id}").value = ${JSON.stringify(value)})`);
+  const submit = (id) => page.eval(`document.getElementById("${id}").requestSubmit()`);
+  const visible = (id) => page.eval(`!document.getElementById("${id}").hidden`);
+  const go = (index) => page.eval(`void document.querySelectorAll("#strip button")[${index}].click()`);
+  assert.equal(await visible("strip"), false);
+  await press(page, "manage-servers");
+  await fill("new-name", "Friend");
+  await fill("new-server", url(PRIVATE));
+  await submit("add-server");
+  assert.match(await page.text("servers-problem"), /already there/);
+  await fill("new-server", url(FRIEND));
+  await submit("add-server");
+  await until("the new server", async () => (await page.count("#strip button")) === 2);
+  assert.match(readFileSync(join(folder, "tower.json"), "utf8"), /Friend/);
+  await go(1);
+  await shows(page, "redeem");
+  assert.equal(await page.text("host"), "Friend");
+  await fill("invite-link", friend.log.match(/become the owner: (\S+)/)[1]);
+  await submit("redeem");
+  await status(page, "Connected");
+  await shows(page, "members");
+  assert.equal(await visible("manage-servers"), false);
+  step("owners add servers, and an invite is used through the home server");
+
+  await go(0);
+  await status(page, "Connected");
+  await press(page, "voice");
+  await shows(page, "mute");
+  await go(1);
+  await shows(page, "return");
+  assert.match(await page.text("return"), /127.0.0.1:18820 #lobby/);
+  assert.match(await page.text("people"), /Text only/);
+  await press(page, "talk-here");
+  await until("voice there", async () => /In voice/.test(await page.text("people")));
+  assert.equal(await visible("return"), false);
+  await go(0);
+  await shows(page, "return");
+  assert.match(await page.text("people"), /Text only/);
+  await press(page, "voice");
+  await until("no voice", async () => !(await visible("mute")));
+  step("voice stays where it is until it is moved");
+
+  await page.eval(`void (window.confirm = () => true)`);
+  await press(page, "manage-servers");
+  await page.eval(`void document.querySelector('#server-list [data-action="remove"]').click()`);
+  await until("no strip", async () => !(await visible("strip")));
+  await press(page, "close-servers");
+  step("a removed server is gone from the list");
 
   // The port sets apart what the two pages store.
   const guest = await firefox.page(web(PUBLIC_WEB));

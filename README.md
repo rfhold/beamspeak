@@ -96,6 +96,46 @@ Whoever runs the service can `list` accounts, `block` them, and `recover` one
 whose passkeys are lost, which prints a link for making a new one. `--domain` is
 what passkeys belong to: changing it makes all of them useless.
 
+## Several servers
+
+With `--tower FILE`, a server offers others to everyone who connects to it. The
+text clients list them down the left side, and the 3D client shows them as a
+tower. The first server you connect to is home, and it reaches the others for
+you, so only home ever sees your IP address. The file is created if missing.
+
+Owners get a "Servers" page at home, where they add, rename, reorder and remove
+servers. Everyone sees the change at once.
+
+You can be in voice on one server while you read and write on another. "Talk
+here" moves your voice. A dot marks servers you have opened that have new
+messages, and a ring the one where you are in voice.
+
+### Hosting a server for someone else's list
+
+Say that a friend runs `wss://friend.example`, and `wss://home.example` should
+list it:
+
+```sh
+beamspeak-server --members members --public-url wss://friend.example \
+  --trust-gateway wss://home.example
+```
+
+1. It needs a TLS proxy in front that leads `friend.example` to port 8080, and
+   the same port open for UDP, which is for voice.
+2. When it starts, it prints a link that makes one person the owner.
+3. The owner of `home.example` adds the server on the "Servers" page.
+4. Whoever clicks on it there is asked for an invite. The friend makes those on
+   the "Members" page. Pasting one there, rather than opening it, keeps the IP
+   address hidden.
+
+People then are known by the key of their device. To use the accounts of
+`home.example` instead, add `--trust-issuer KEY --accounts URL` as it does, and
+have whoever runs the account service add `--server wss://friend.example` to it.
+
+Each server has its own members, channels and voice. A game world is a program of
+its own with its own positions, so people hear each other nearby only within one
+world. Voice in a channel does not depend on the world that someone plays in.
+
 ## The tower
 
 | Key | |
@@ -124,8 +164,9 @@ their doors. Being heard works the same way. People who use a server with the
 other clients stand around the table in the lobby or room of their channel.
 
 The tower file lists floors from the ground up, each with a server on the
-`left`, on the `right`, or both. Start the home server with `--owner KEY` to let
-someone rearrange it; the key is printed by `beamspeak-desktop --show-key`.
+`left`, on the `right`, or both. Owners can rearrange it. With `--members` that is
+whoever used the first link; otherwise start the home server with `--owner KEY`,
+as printed by `beamspeak-desktop --show-key`.
 Everybody sees the change at once, and the file is updated.
 
 Everyone who wants to meet in a tower connects to the same home server. It
@@ -134,9 +175,8 @@ addresses. The other servers need no changes, unless they have an allowlist or
 a trusted issuer: then they must also allow the home server with
 `--trust-gateway URL`.
 
-The other clients can go through a server as well, with "Through" among the
-options when connecting or `--through URL`. The server in between must allow it
-with `--gateway-to URL` or have the other in its tower.
+The text clients list the same servers down the left side; see "Several
+servers".
 
 ## Captions
 

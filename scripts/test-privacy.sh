@@ -38,7 +38,7 @@ far=ws://10.9.0.2:8080
 (on $FAR_SERVER target/debug/beamspeak-server 10.9.0.2:8080 >"$logs/far" 2>&1) &
 (on $HOME_SERVER target/debug/beamspeak-server 10.9.0.1:8080 --gateway-to $far >"$logs/home" 2>&1) &
 sleep 1
-(on $GUEST target/debug/examples/probe $far --through ws://10.9.0.1:8080 --hz 440 --seconds 10 >"$logs/guest" 2>&1) &
+(on $GUEST target/debug/examples/probe ws://10.9.0.1:8080 --open $far --hz 440 --seconds 10 >"$logs/guest" 2>&1) &
 (on $LOCAL target/debug/examples/probe $far --hz 1000 --seconds 10 >"$logs/local" 2>&1) &
 sleep 9
 

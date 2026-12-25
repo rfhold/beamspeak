@@ -10,11 +10,13 @@ mod dots;
 mod log;
 mod members;
 mod people;
+mod servers;
 mod sidebar;
 mod theme;
 mod welcome;
 
 use beamspeak_core::{Chat, State};
+use beamspeak_tower::Layout;
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, WindowOptions};
@@ -30,13 +32,22 @@ pub enum Command {
         channel: String,
         /// What others should call the user.
         alias: String,
-        /// Another server to go through, which hides the user's IP address.
-        through: Option<String>,
         /// Whether others in voice may see the user's IP address, on servers
         /// that do not relay voice.
         direct_voice: bool,
     },
     Disconnect,
+    /// Look at another server, through the one connected to.
+    Show {
+        /// Its URL.
+        server: String,
+        /// Where to begin there.
+        channel: String,
+    },
+    /// Get into the server in view with this link.
+    UseInvite(String),
+    /// Offer these servers to everyone.
+    SetServers(Layout),
     Join(String),
     Say(String),
     SetVoice(bool),
@@ -61,7 +72,11 @@ pub enum Command {
 
 #[derive(Debug, Clone)]
 pub enum Update {
-    State(Box<State>),
+    /// The server in view, and the one where the user is in voice. While they
+    /// are not, these are the same.
+    State(Box<State>, Box<State>),
+    /// The servers to choose from, and whether the user may change them.
+    Servers(Layout, bool),
     Chat(Chat),
     /// The last [`Command::Connect`] cannot work, for this reason.
     Problem(String),
@@ -73,8 +88,6 @@ pub struct Start {
     pub server: String,
     /// Suggested to the user.
     pub alias: String,
-    /// Suggested to the user, as in [`Command::Connect`].
-    pub through: Option<String>,
     /// Connect to the server without asking.
     pub connect: bool,
     /// Suggested to the user, as in [`Command::Connect`].

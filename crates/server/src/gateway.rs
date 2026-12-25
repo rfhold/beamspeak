@@ -11,13 +11,13 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use beamspeak_protocol as pb;
 use beamspeak_protocol::{Body, Envelope, Message, Signal};
 use beamspeak_relay::{Arrivals, Entrance, Peer, Port, Streams};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 use tokio::time::{interval, timeout};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -35,7 +35,8 @@ const MAX_DATAGRAM: usize = 2048;
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// The servers that clients may reach, as `ws://` or `wss://`.
+    /// The servers that clients may reach, as `ws://` or `wss://`. See
+    /// [`crate::Config::on_change`] for changing them later.
     pub neighbors: Vec<String>,
     /// Where clients reach this machine. It may belong to a router that
     /// forwards the port.
@@ -46,7 +47,7 @@ pub struct Config {
 }
 
 pub struct Gateway {
-    neighbors: Vec<String>,
+    neighbors: watch::Sender<Vec<String>>,
     voice: Arc<Forwarder>,
     receiver: AbortHandle,
 }
@@ -70,7 +71,7 @@ impl Gateway {
             async move { tokio::join!(voice.receive(), voice.receive_streams(arrivals)) }
         });
         Ok(Self {
-            neighbors: config.neighbors,
+            neighbors: watch::Sender::new(config.neighbors),
             voice,
             receiver: receiver.abort_handle(),
         })
@@ -81,15 +82,28 @@ impl Gateway {
         self.voice.entrance
     }
 
+    /// Replaces the servers that clients may reach, and disconnects them from
+    /// the others.
+    pub fn set_neighbors(&self, neighbors: Vec<String>) {
+        self.neighbors.send_replace(neighbors);
+    }
+
     /// Connects to a neighbor. `None` if `url` is not one.
     pub fn open(&self, number: u32, url: &str, outbox: Outbox) -> Option<Tunnel> {
         let address = pb::address(url)?;
-        let mut neighbors = self.neighbors.iter();
-        let url = neighbors.find(|url| pb::address(url).as_ref() == Some(&address))?;
+        let mut neighbors = self.neighbors.subscribe();
+        let leads_there = |url: &&String| pb::address(url).as_ref() == Some(&address);
+        let url = neighbors.borrow().iter().find(leads_there)?.clone();
         let (sender, messages) = mpsc::channel(BACKLOG);
-        let (url, voice) = (url.clone(), Arc::clone(&self.voice));
+        let voice = Arc::clone(&self.voice);
         let task = tokio::spawn(async move {
-            let result = converse(&url, number, messages, &outbox, &voice).await;
+            let removed = async {
+                let _ = neighbors.wait_for(|all| !all.contains(&url)).await;
+            };
+            let result = tokio::select! {
+                result = converse(&url, number, messages, &outbox, &voice) => result,
+                () = removed => Err(anyhow!("this server no longer connects to that one")),
+            };
             let reason = match result {
                 Ok(()) => "connection lost".into(),
                 Err(err) => format!("{err:#}"),

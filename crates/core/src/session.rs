@@ -73,13 +73,17 @@ pub enum Call {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Chat {
+    /// The URL of the server.
+    pub server: String,
     pub channel: String,
     pub entry: Entry,
 }
 
-/// Something that everyone in the channel shares.
+/// Something that everyone in a channel shares, or everyone on the server.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Object {
+    /// The channel it belongs to.
+    pub scope: String,
     pub name: String,
     pub value: Vec<u8>,
     /// How long ago it got this value.
@@ -171,7 +175,6 @@ pub struct Session {
     watching: bool,
     /// Whether that list may have changed.
     stale: bool,
-    url: String,
     /// How loud others should play the user, from 0 to 1.
     volume: f32,
     /// Present for proximity voice; otherwise everyone is at full volume.
@@ -193,7 +196,9 @@ pub struct Session {
 impl Session {
     pub fn new(identity: Identity, hearing: Option<Hearing>) -> Self {
         let state = State {
+            server: String::new(),
             status: Status::Connecting,
+            needs_invite: false,
             id: String::new(),
             name: identity::name(&identity.public_key()),
             alias: String::new(),
@@ -223,7 +228,6 @@ impl Session {
             invite: String::new(),
             watching: false,
             stale: false,
-            url: String::new(),
             volume: 1.0,
             hearing,
             direct_allowed: false,
@@ -374,10 +378,10 @@ impl Session {
         }
     }
 
-    pub(crate) fn set_object(&mut self, name: &str, value: Vec<u8>) {
+    pub(crate) fn set_object(&mut self, scope: &str, name: &str, value: Vec<u8>) {
         if self.state.is_online() {
             self.send(Body::ObjectPublish(pb::ObjectPublish {
-                scope: self.state.channel.clone(),
+                scope: scope.into(),
                 name: name.into(),
                 value: value.into(),
             }));
@@ -468,6 +472,11 @@ impl Session {
         };
     }
 
+    /// Says where this will lead, before it is opened.
+    pub(crate) fn set_server(&mut self, url: &str) {
+        self.state.server = url.into();
+    }
+
     pub(crate) fn user(&self) -> [u8; 32] {
         self.user
     }
@@ -554,7 +563,8 @@ impl Session {
             return;
         };
         self.address = address;
-        self.url = url.into();
+        self.state.server = url.into();
+        self.state.needs_invite = false;
         self.state.status = Status::Connecting;
         self.send(Body::ClientHello(pb::ClientHello {
             supported_versions: vec![pb::VERSION],
@@ -574,6 +584,11 @@ impl Session {
         if let Status::Refused(_) | Status::SignIn(_) = other {
             self.state.status = other.clone();
         }
+    }
+
+    /// Has the user think again about how to get in.
+    pub(crate) fn refuse(&mut self, why: &str) {
+        self.state.status = Status::Refused(why.into());
     }
 
     fn log_in(&mut self, challenge: &[u8], pass: Vec<u8>) {
@@ -648,19 +663,25 @@ impl Session {
             }
             Body::MemberList(list) if self.watching => self.listed(list),
             Body::Invite(invite) => {
-                self.state.invite = Some(invite_link(&self.url, &invite.code));
+                self.state.invite = Some(invite_link(&self.state.server, &invite.code));
             }
             Body::Error(error) if self.state.is_online() => self.notice(&error.message),
             // Worth another try, because a new pass may be on its way.
             Body::Error(error) if error.code == "pass_expired" => {}
-            Body::Error(error) => self.state.status = Status::Refused(error.message),
+            Body::Error(error) => {
+                // Directly, they would have to connect again.
+                self.state.needs_invite = !self.gateway.is_empty()
+                    && matches!(&*error.code, "invite_required" | "invalid_invite");
+                self.state.status = Status::Refused(error.message);
+            }
             Body::PresenceEvent(event) if event.scope == *channel => self.presence(event),
             Body::VoiceEvent(event) if event.scope == *channel => self.voice(event),
             Body::SpatialEvent(event) if event.scope == *channel => self.moved(event),
             Body::TextEvent(event) if event.scope == *channel => self.text(event),
             Body::UtteranceEvent(event) if event.scope == *channel => self.uttered(event),
-            Body::ObjectEvent(event) if event.scope == *channel => {
+            Body::ObjectEvent(event) => {
                 self.outputs.push_back(Output::Object(Object {
+                    scope: event.scope,
                     name: event.name,
                     value: event.value.into(),
                     age: Duration::from_millis(event.age_ms),
@@ -689,7 +710,7 @@ impl Session {
         let mut people: Vec<_> = people.collect();
         people.sort_by_key(|it| (!it.is_owner, it.name.to_lowercase(), it.user));
         let invites = list.invites.into_iter().map(|invite| OpenInvite {
-            link: invite_link(&self.url, &invite.code),
+            link: invite_link(&self.state.server, &invite.code),
             code: invite.code,
             expires_ms: invite.expires_ms,
         });
@@ -907,9 +928,11 @@ impl Session {
     }
 
     fn chat(&mut self, entry: Entry) {
-        let channel = self.state.channel.clone();
-        self.outputs
-            .push_back(Output::Chat(Chat { channel, entry }));
+        self.outputs.push_back(Output::Chat(Chat {
+            server: self.state.server.clone(),
+            channel: self.state.channel.clone(),
+            entry,
+        }));
     }
 
     fn next_id(&mut self) -> u64 {
@@ -1700,6 +1723,7 @@ mod tests {
         };
         receive(&mut session, Body::TextEvent(event));
         let expected = Chat {
+            server: session.state().server.clone(),
             channel: "lobby".into(),
             entry: Entry::Message {
                 name: "bbbbbbbb".into(),

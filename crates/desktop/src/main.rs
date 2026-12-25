@@ -10,6 +10,7 @@ use beamspeak_core::{Identity, Status, hex, parse_server};
 use beamspeak_desktop::{Command, Icons, Start, Update};
 use beamspeak_native::Engine;
 use beamspeak_native::cli::{ClientArgs, DEFAULT_SERVER};
+use beamspeak_tower::{CHANNEL, LAYOUT, Layout};
 use clap::Parser;
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures_util::StreamExt;
@@ -49,7 +50,6 @@ fn main() -> Result<()> {
     let start = Start {
         connect: args.client.url.is_some(),
         direct_voice: args.client.direct_voice,
-        through: args.client.through.clone(),
         alias: args.client.load_alias(),
         server: args.client.url.clone().unwrap_or_else(|| {
             let last = args.client.load_server();
@@ -103,6 +103,10 @@ impl Client {
                 },
                 update = news(&mut self.engine) => {
                     self.sign_in(&update);
+                    if let Update::Servers(layout, _) = &update {
+                        let urls = layout.urls();
+                        self.update(move |client| client.keep_open(&urls));
+                    }
                     self.report(update);
                 }
             }
@@ -115,7 +119,6 @@ impl Client {
                 server,
                 channel,
                 alias,
-                through,
                 direct_voice,
             } => {
                 if let Err(err) = self.args.save_alias(&alias) {
@@ -128,13 +131,20 @@ impl Client {
                 let args = ClientArgs {
                     url: Some(server),
                     alias: Some(alias),
-                    through,
                     direct_voice,
                     ..self.args.clone()
                 };
                 self.connect(args, channel);
             }
             Command::Disconnect => self.engine = None,
+            Command::Show { server, channel } => {
+                self.update(move |client| client.show(&server, &channel));
+            }
+            Command::UseInvite(link) => self.update(move |client| client.use_invite(&link)),
+            Command::SetServers(layout) => {
+                let value = layout.to_json();
+                self.update(move |client| client.set_object(CHANNEL, LAYOUT, value));
+            }
             Command::VisitIn3d => {
                 self.engine = None;
                 if let Err(err) = self.visit_in_3d() {
@@ -169,7 +179,7 @@ impl Client {
 
     /// Opens the browser if that is what connecting takes.
     fn sign_in(&mut self, update: &Update) {
-        let (Update::State(state), Some(engine)) = (update, &self.engine) else {
+        let (Update::State(state, _), Some(engine)) = (update, &self.engine) else {
             return;
         };
         match state.status {
@@ -199,7 +209,7 @@ impl Client {
         match Engine::start(args.config(self.identity.clone(), None)) {
             Ok(engine) => {
                 engine.update(move |session| session.join(&channel));
-                self.report(Update::State(Box::new(engine.state.borrow().clone())));
+                self.report(state(&engine));
                 self.engine = Some(engine);
             }
             Err(err) => self.report(Update::Problem(format!("{err:#}"))),
@@ -217,16 +227,29 @@ impl Client {
     }
 }
 
+fn state(engine: &Engine) -> Update {
+    let (state, voice) = (engine.state.borrow(), engine.voice.borrow());
+    Update::State(Box::new(state.clone()), Box::new(voice.clone()))
+}
+
 /// Waits for the engine to have something to say.
 async fn news(engine: &mut Option<Engine>) -> Update {
     let Some(engine) = engine else {
         return std::future::pending().await;
     };
-    tokio::select! {
-        Some(chat) = engine.chat.recv() => Update::Chat(chat),
-        Ok(()) = engine.state.changed() => {
-            Update::State(Box::new(engine.state.borrow_and_update().clone()))
+    loop {
+        tokio::select! {
+            Some(chat) = engine.chat.recv() => return Update::Chat(chat),
+            Some(object) = engine.objects.recv() => {
+                if (&*object.scope, &*object.name) == (CHANNEL, LAYOUT)
+                    && let Ok(layout) = Layout::parse(&object.value)
+                {
+                    return Update::Servers(layout, object.writable);
+                }
+            }
+            Ok(()) = engine.state.changed() => return state(engine),
+            Ok(()) = engine.voice.changed() => return state(engine),
+            else => std::future::pending().await,
         }
-        else => std::future::pending().await,
     }
 }

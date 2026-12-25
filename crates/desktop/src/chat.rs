@@ -3,13 +3,14 @@
 use beamspeak_core::{Entry, MAX_TEXT_BYTES, Member, State, Status, is_web};
 use chrono::{DateTime, Local};
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::Textarea;
+use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::message_scroller::MessageScroller;
 use gpui_kit::component::text::{MarkdownExtensions, TextView, TextViewStyle};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconNamed, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, FontWeight, ImageSource, Resource, StyleRefinement, div, px, rems,
+    AnyElement, App, Context, FontWeight, ImageSource, Resource, StyleRefinement, TestSupportExt,
+    div, px, rems,
 };
 
 use crate::app::BeamSpeak;
@@ -54,22 +55,17 @@ impl BeamSpeak {
             .min_w_0()
             .h_full()
             .child(heading)
-            .children(self.trouble(&state.status, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .children(self.messages(&state.channel, cx)),
-            )
+            .children(self.trouble(state, cx))
+            .child(div().flex_1().min_h_0().children(self.messages(state, cx)))
             .children(captions(state, cx))
             .child(self.composer(state, cx))
     }
 
-    fn messages(&self, channel: &str, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let log = self.logs.get(channel).filter(|log| !log.is_empty())?;
-        let channel = channel.to_string();
+    fn messages(&self, state: &State, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let place = (state.server.clone(), state.channel.clone());
+        let log = self.logs.get(&place).filter(|log| !log.is_empty())?;
         let row = cx.processor(move |this: &mut Self, index: usize, _, cx| {
-            let row = this.logs.get(&channel).and_then(|log| Log::get(log, index));
+            let row = this.logs.get(&place).and_then(|log| Log::get(log, index));
             row.map_or_else(|| div().into_any_element(), |row| draw(row, cx))
         });
         let list = MessageScroller::new("messages", log.scroller.clone(), row)
@@ -158,7 +154,8 @@ fn captions(state: &State, cx: &App) -> Option<impl IntoElement + use<>> {
 
 impl BeamSpeak {
     /// Explains why nothing is happening, if that is so.
-    fn trouble(&self, status: &Status, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+    fn trouble(&self, state: &State, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let status = &state.status;
         let text = status.trouble()?;
         let theme = cx.theme();
         // Waiting is no problem yet.
@@ -183,7 +180,28 @@ impl BeamSpeak {
                 .label("Sign in with your browser")
                 .on_click(cx.listener(|this, _, _, _| this.sign_in()))
         });
-        Some(banner.children(sign_in))
+        let redeem = state.needs_invite.then(|| {
+            let link = Input::new(&self.invite_link).small();
+            h_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .id("invite-link")
+                        .w(px(220.))
+                        .child(link.aria_label("Invite link"))
+                        .test_support(),
+                )
+                .child(
+                    Button::new("use-invite")
+                        .primary()
+                        .small()
+                        .label("Use invite")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.use_invite(window, cx);
+                        })),
+                )
+        });
+        Some(banner.children(sign_in).children(redeem))
     }
 }
 

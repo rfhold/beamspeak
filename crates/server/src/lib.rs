@@ -59,11 +59,13 @@ pub struct Config {
     pub objects: Vec<Object>,
     /// Users who may change every object.
     pub owners: HashSet<[u8; 32]>,
-    /// Told the name and new value of every object that changes.
+    /// Asked before an object gets a new value, given its name and that. An
+    /// error prevents it. Otherwise this may return new
+    /// [`gateway::Config::neighbors`].
     pub on_change: Option<OnChange>,
 }
 
-pub type OnChange = Arc<dyn Fn(&str, &[u8]) + Send + Sync>;
+pub type OnChange = Arc<dyn Fn(&str, &[u8]) -> Result<Option<Vec<String>>> + Send + Sync>;
 
 /// Something shared, such as a map or the state of a lift. The server does
 /// not look inside.
@@ -74,6 +76,8 @@ pub struct Object {
     pub value: Vec<u8>,
     /// Whether only the owners may change it.
     pub owners_only: bool,
+    /// Whether everyone connected sees it, in the scope or not.
+    pub everywhere: bool,
 }
 
 impl Config {
@@ -140,8 +144,27 @@ struct Shared {
     last_voice_id: AtomicU32,
 }
 
+impl Shared {
+    fn approve(&self, name: &str, value: &[u8]) -> Result<(), Refusal> {
+        let Some(on_change) = &self.config.on_change else {
+            return Ok(());
+        };
+        match on_change(name, value) {
+            Ok(neighbors) => {
+                if let (Some(neighbors), Some(gateway)) = (neighbors, &self.gateway) {
+                    gateway.set_neighbors(neighbors);
+                }
+                Ok(())
+            }
+            Err(err) => refuse("invalid_object", format!("{err:#}")),
+        }
+    }
+}
+
 impl Server {
     pub async fn bind(addr: SocketAddr, config: Config) -> Result<Self> {
+        // First, as voice does without a TCP port that is taken.
+        let listener = TcpListener::bind(addr).await?;
         let voices = config.relay.as_ref().map_or(0, |relay| relay.rules.slots);
         let mut hub = Hub::default();
         for object in &config.objects {
@@ -149,6 +172,7 @@ impl Server {
                 value: object.value.clone(),
                 changed: Instant::now(),
                 owners_only: object.owners_only,
+                everywhere: object.everywhere,
             };
             hub.add_object(object.scope.clone(), object.name.clone(), shared);
         }
@@ -165,7 +189,7 @@ impl Server {
             hub: Mutex::new(hub),
         };
         Ok(Self {
-            listener: TcpListener::bind(addr).await?,
+            listener,
             shared: Arc::new(shared),
         })
     }
