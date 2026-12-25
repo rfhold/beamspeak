@@ -6,11 +6,14 @@
 <!-- A second line of defence: nothing in a message can run or load anything. -->
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self' ws: wss: https: http://localhost:*; form-action 'none'; base-uri 'none'">
 <title>BeamSpeak</title>
+<link rel="preload" href="fonts/NotoSans-Regular.ttf" as="font" type="font/ttf" crossorigin>
+<link rel="preload" href="fonts/NotoSans-Medium.ttf" as="font" type="font/ttf" crossorigin>
 <link rel="stylesheet" href="style.css">
 <script type="module" src="main.js"></script>
 </head>
 <body id="page">
-<main id="welcome">
+<!-- Shown once its fields are filled in. -->
+<main id="welcome" class="loading">
   <form id="connect">
     <h1><span class="wordmark" role="img" aria-label="BeamSpeak"></span></h1>
     <p id="destination"></p>
@@ -65,7 +68,10 @@
         </div>
       </div>
       <button id="return" title="Go there" hidden></button>
-      <select id="microphone" aria-label="Microphone" hidden><option value="">Default microphone</option></select>
+      <div id="microphone" class="menu" hidden>
+        <button type="button" aria-label="Microphone" aria-haspopup="listbox" aria-expanded="false"><span></span></button>
+        <ul role="listbox" aria-label="Microphone" hidden></ul>
+      </div>
       <div class="buttons">
         <button id="mute" title="F3" hidden></button>
         <button id="voice" title="F2"></button>
@@ -80,7 +86,10 @@
       <h1 id="title"></h1>
       <span id="count"></span>
       <span id="kept" hidden></span>
-      <select id="keep" aria-label="How long messages are kept" hidden></select>
+      <div id="keep" class="menu" hidden>
+        <button type="button" aria-label="How long messages are kept" aria-haspopup="listbox" aria-expanded="false"><span></span></button>
+        <ul role="listbox" aria-label="How long messages are kept" hidden></ul>
+      </div>
     </header>
     <div id="notice" hidden>
       <p id="trouble" role="alert"></p>

@@ -40,16 +40,16 @@ strong, h1 { font-weight: 500; color: var(--bright); }
 
 /* Controls */
 
-button, input, select, textarea { font: inherit; font-size: 0.875rem; line-height: 1.25rem; color: inherit; }
-button, input, select { height: 2rem; padding: 0 10px; }
-button, input, select, textarea { background: var(--plate); border: 1px solid var(--line); border-radius: 10px; }
-input, select, textarea { width: 100%; }
+button, input, textarea { font: inherit; font-size: 0.875rem; line-height: 1.25rem; color: inherit; }
+button, input { height: 2rem; padding: 0 10px; }
+button, input, textarea { background: var(--plate); border: 1px solid var(--line); border-radius: 10px; }
+input, textarea { width: 100%; }
 input, textarea { caret-color: var(--you); }
 ::placeholder { color: var(--faint); opacity: 1; }
 
 /* The ring is for the keyboard, though browsers show it on any focused field. */
 :focus-visible { outline: 2px solid var(--you); outline-offset: 2px; }
-:is(input, select, textarea):focus-visible { outline: 0; border-color: var(--you); }
+:is(input, textarea):focus-visible { outline: 0; border-color: var(--you); }
 
 button { display: inline-flex; align-items: center; justify-content: center; gap: 0.5rem; white-space: nowrap; cursor: pointer; }
 button:hover { background: var(--hover); color: var(--bright); }
@@ -62,14 +62,23 @@ button.danger { color: var(--failed); }
 button.danger:hover { border-color: rgb(from var(--failed) r g b / 0.5); }
 button.quiet { width: 1.75rem; height: 1.75rem; padding: 0; color: var(--muted); background: none; border-color: transparent; }
 button.quiet:hover { color: var(--bright); background: var(--hover); }
-button:disabled { opacity: 0.5; pointer-events: none; }
+/* Not at once, as most of what they wait for is over before anyone notices. */
+button:disabled { opacity: 0.5; pointer-events: none; transition: opacity 0.15s 0.4s; }
 
-select { appearance: none; padding-right: 2rem; text-overflow: ellipsis; background: url(icons/select.svg) right 10px center / 0.875rem no-repeat; cursor: pointer; }
-select:hover { background-color: var(--hover); }
-option { background: var(--plate); }
+/* Dropdowns. Browsers do not let styles reach into the lists of their own. */
+.menu { position: relative; }
+.menu button { width: 100%; justify-content: space-between; }
+.menu button::after { content: ""; flex: none; width: 0.875rem; height: 0.875rem; background: var(--muted); mask: url(icons/chevron-down.svg) center / contain no-repeat; }
+.menu button[aria-expanded="true"] { background: var(--hover); color: var(--bright); }
+.menu span { overflow: hidden; text-overflow: ellipsis; }
+.menu ul { position: absolute; z-index: 10; top: calc(100% + 4px); right: 0; min-width: 100%; max-height: 50vh; overflow-y: auto; padding: 4px; background: var(--plate); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 8px 24px #000; font-size: 0.875rem; }
+.menu li { display: flex; align-items: center; gap: 0.5rem; padding: 0.4rem 0.75rem 0.4rem 0.5rem; border-radius: 8px; white-space: nowrap; cursor: pointer; outline: 0; }
+.menu li::before { content: ""; flex: none; width: 0.875rem; height: 0.875rem; }
+.menu li[aria-selected="true"]::before { background: var(--you); mask: url(icons/check.svg) center / contain no-repeat; }
+.menu li:is(:hover, :focus) { background: var(--hover); color: var(--bright); }
 
 /* Safari on phones zooms in on fields with smaller text. */
-@media (pointer: coarse) { input, select, textarea { font-size: 16px; } }
+@media (pointer: coarse) { input, textarea { font-size: 16px; } .menu li { padding-block: 0.6rem; } }
 
 /* Firefox can only make them thin; the others can draw the desktop client's. */
 ::-webkit-scrollbar { width: 14px; height: 14px; }
@@ -138,7 +147,10 @@ i.busy::after { content: none; }
 /* First screen */
 
 #welcome { min-height: 100%; display: grid; place-items: center; padding: 1rem; }
-#connect { width: min(360px, 100%); display: grid; gap: 0.75rem; }
+#welcome.loading > * { visibility: hidden; }
+#welcome.loading::after { content: ""; grid-area: 1 / 1; width: 72px; height: 6px; background: radial-gradient(circle, var(--system) 2.1px, transparent 2.6px) 0 0 / 6px 6px; opacity: 0; animation: late 0.2s 0.5s forwards; }
+@keyframes late { to { opacity: 1; } }
+#connect { grid-area: 1 / 1; width: min(360px, 100%); display: grid; gap: 0.75rem; }
 #connect h1 { margin-bottom: 0.75rem; }
 #connect p { color: var(--muted); }
 #connect label { margin-top: 0.75rem; font-size: 0.875rem; }
@@ -248,7 +260,11 @@ i.busy::after { content: none; }
 #title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 1.125rem; }
 #count { flex: none; padding-left: 0.4rem; font-size: 0.875rem; color: var(--muted); }
 #kept { margin-left: auto; flex: none; font-size: 0.875rem; color: var(--muted); }
-#keep { width: auto; margin-left: auto; flex: none; }
+#keep { margin-left: auto; flex: none; }
+#keep button { min-width: 10.5rem; }
+/* It is at the bottom. */
+#microphone { min-width: 0; }
+#microphone ul { top: auto; bottom: calc(100% + 4px); right: auto; left: 0; max-width: min(24rem, 90vw); }
 #trouble::before { content: ""; display: inline-block; width: 0.875rem; height: 0.875rem; margin-right: 0.5rem; vertical-align: -0.1rem; background: var(--note); mask: url(icons/triangle-alert.svg) center / contain; }
 #notice { --note: var(--system); flex: none; display: flex; align-items: center; gap: 0.75rem; padding: 0.5rem 1.25rem; font-size: 0.875rem; color: var(--bright); background: rgb(from var(--note) r g b / 0.1); border-bottom: 1px solid var(--border); }
 
@@ -320,6 +336,10 @@ i.busy::after { content: none; }
 .body .image::before { content: "\1f5bc\fe0e  "; }
 
 #logs .earlier { flex: none; align-self: center; margin: 0.75rem; }
+/* Nothing to see unless it takes a while. */
+#logs .earlier.first { opacity: 0; animation: late 0.2s 0.5s forwards; }
+#notice.late { animation: unfold 0.01s 0.7s backwards; }
+@keyframes unfold { from { max-height: 0; padding-block: 0; border-width: 0; overflow: hidden; } }
 #latest { position: absolute; bottom: 1rem; left: 50%; translate: -50%; width: 2rem; padding: 0; border-radius: 50%; background: var(--plate); }
 #latest:hover { background: var(--hover); }
 #captions { flex: none; padding: 0 1.25rem; font-size: 0.875rem; overflow-wrap: anywhere; }

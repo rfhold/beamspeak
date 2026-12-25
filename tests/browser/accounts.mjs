@@ -241,11 +241,10 @@ try {
 
   const logged = () => page.text("logs");
   const choose = (label) => page.eval(`(() => {
-    const select = document.getElementById("keep");
-    select.selectedIndex = [...select.options].findIndex((it) => it.text === ${JSON.stringify(label)});
-    select.dispatchEvent(new Event("change"));
+    document.querySelector("#keep button").click();
+    [...document.querySelectorAll("#keep li")].find((it) => it.textContent === ${JSON.stringify(label)}).click();
   })()`);
-  const kept = () => page.eval(`document.getElementById("keep").selectedOptions[0]?.text`);
+  const kept = () => page.eval(`document.querySelector("#keep button").textContent`);
   const again = async () => {
     await page.reload();
     await connect(page, url(PRIVATE));
@@ -274,6 +273,31 @@ try {
     Array.from({ length: 60 }, (_, index) => `kept ${index + 100}`),
   );
   step("channels keep messages, and older ones load on the way up");
+
+  await page.eval(`(() => {
+    window.vanished = [];
+    const watched = ["keep", "managing", "members", "manage-servers"].map((id) => document.getElementById(id));
+    new MutationObserver((changes) => {
+      for (const { target } of changes) if (watched.includes(target) && target.hidden) vanished.push(target.id);
+    }).observe(document.body, { subtree: true, attributes: true, attributeFilter: ["hidden"] });
+  })()`);
+  const enter = (name) => page.eval(`void document.querySelector('#channels [data-channel="${name}"]').click()`);
+  await fill("channel", "side");
+  await submit("new-channel");
+  await until("the other limit", async () => (await kept()) === "Not kept");
+  await enter("lobby");
+  await until("the limit again", async () => (await kept()) === "Kept for good");
+  assert.deepEqual(await page.eval("vanished"), []);
+  await until("the server's word", () => page.eval(`!document.querySelector("#keep button").disabled`));
+  await page.eval(`document.querySelector("#keep button").focus()`);
+  await page.keys("ArrowDown");
+  assert.equal(await page.eval("document.activeElement.textContent"), "Kept for good");
+  await page.keys("ArrowUp");
+  assert.equal(await page.eval("document.activeElement.textContent"), "Kept for 365 days");
+  await page.keys("Escape");
+  assert.equal(await page.eval(`document.querySelector("#keep ul").hidden`), true);
+  assert.equal(await kept(), "Kept for good");
+  step("controls stay while channels load, and the dropdown works with keys");
 
   await page.eval(`void (window.confirm = () => false)`);
   await choose("Not kept");

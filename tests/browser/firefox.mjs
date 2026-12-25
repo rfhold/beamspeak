@@ -140,7 +140,7 @@ function open(url) {
 }
 
 // As WebDriver names them.
-const KEYS = { Enter: "\uE007", F2: "\uE032", F3: "\uE033" };
+const KEYS = { Enter: "\uE007", F2: "\uE032", F3: "\uE033", Escape: "\uE00C", ArrowUp: "\uE013", ArrowDown: "\uE015" };
 
 class Page {
   constructor(send, context) {

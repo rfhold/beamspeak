@@ -13,6 +13,7 @@ use wasm_bindgen::JsCast;
 use web_sys::{Element, Event, HtmlInputElement, KeyboardEvent};
 
 use crate::dom::{get, listen, set_text};
+use crate::menu;
 use crate::page::{self, Page, View};
 
 const DEFAULT_CHANNEL: &str = "lobby";
@@ -104,13 +105,16 @@ impl Handle {
             app.show(&server);
         });
         on("mute", "click", Self::toggle_mute);
-        on("microphone", "change", |app| {
+        let app = self.clone();
+        menu::on_choose("microphone", move |id| {
+            menu::choose("microphone", &id);
             if let Some(engine) = &app.0.borrow().engine {
-                engine.choose_microphone(page::chosen_microphone());
+                engine.choose_microphone(id);
             }
         });
-        on("keep", "change", |app| {
-            let limit = app.0.borrow().page.chosen_limit();
+        let app = self.clone();
+        menu::on_choose("keep", move |choice| {
+            let limit = app.0.borrow().page.chosen_limit(&choice);
             if let Some(limit) = limit {
                 app.update(|client| client.set_keep(limit));
             }

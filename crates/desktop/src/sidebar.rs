@@ -143,7 +143,7 @@ impl BeamSpeak {
         ];
         let links = links
             .into_iter()
-            .filter(|(allowed, ..)| *allowed && state.is_online());
+            .filter(|(allowed, ..)| *allowed && state.is_admitted());
         let links = links.map(|(_, id, glyph, name, view)| {
             place(id, glyph, name, self.view == view, cx)
                 .on_click(cx.listener(move |this, _, _, cx| this.turn_to(view, cx)))

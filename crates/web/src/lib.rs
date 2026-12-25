@@ -7,6 +7,7 @@
 mod app;
 mod dom;
 mod markdown;
+mod menu;
 mod page;
 
 use wasm_bindgen::prelude::*;

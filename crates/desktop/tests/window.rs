@@ -393,7 +393,11 @@ fn servers_are_chosen_and_managed_at_home() {
 fn owners_choose_how_long_messages_are_kept() {
     let mut tester = Tester::online();
     let keeping = |limit, writable| State {
-        keep: Some(Keep { limit, writable }),
+        keep: Some(Keep {
+            limit,
+            writable,
+            settled: true,
+        }),
         ..state()
     };
     tester.update(at(&keeping(Limit::Nothing, true)));

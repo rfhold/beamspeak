@@ -134,6 +134,7 @@ fn state() -> State {
         keep: Some(Keep {
             limit: Limit::CHOICES[2],
             writable: true,
+            settled: true,
         }),
         members: members.map(|m| (m.name.clone(), m)).into(),
         ..session.state().clone()

@@ -56,6 +56,9 @@ pub struct Keep {
     pub limit: Limit,
     /// Whether the user may change it.
     pub writable: bool,
+    /// Whether the server has said so since the user came. Until then it is what
+    /// was last known, so that nothing has to vanish for a moment.
+    pub settled: bool,
 }
 
 /// How long a channel keeps messages. Shorter ones are less.
@@ -253,6 +256,11 @@ pub enum LinkPhase {
 }
 
 impl State {
+    /// Whether the user is let in, or will be once there is a connection.
+    pub fn is_admitted(&self) -> bool {
+        !matches!(self.status, Status::Refused(_) | Status::SignIn(_))
+    }
+
     pub fn is_online(&self) -> bool {
         self.status == Status::Online
     }

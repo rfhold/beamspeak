@@ -168,6 +168,8 @@ struct Past {
     last: u64,
     /// Whether there are some before the first.
     more: bool,
+    /// The last known limit of the channel.
+    limit: Option<Limit>,
 }
 
 /// A request for messages that a channel has kept.
@@ -370,7 +372,7 @@ impl Session {
 
     /// Has the channel keep messages for this long, for owners.
     pub fn set_keep(&mut self, limit: Limit) {
-        if self.state.is_online() && self.state.keep.is_some_and(|keep| keep.writable) {
+        if self.state.is_online() && self.state.keep.is_some_and(|it| it.writable && it.settled) {
             let seconds = match limit {
                 Limit::Seconds(seconds) => seconds,
                 Limit::Nothing | Limit::Forever => 0,
@@ -932,8 +934,13 @@ impl Session {
             (true, seconds) => Limit::Seconds(seconds),
         };
         let writable = event.writable;
-        let before = self.state.keep.replace(Keep { limit, writable });
-        if let Some(before) = before {
+        let keep = Keep {
+            limit,
+            writable,
+            settled: true,
+        };
+        let before = self.state.keep.replace(keep);
+        if let Some(before) = before.filter(|before| before.settled) {
             if before.limit != limit {
                 self.notice(&limit.news());
             }
@@ -947,7 +954,7 @@ impl Session {
                 *past = Past {
                     first: 1,
                     last: past.last.max(1),
-                    more: false,
+                    ..Past::default()
                 };
             } else if past.last == 0 {
                 self.ask(Want::Latest, Vec::new());
@@ -955,6 +962,7 @@ impl Session {
                 self.ask(Want::Missed, Vec::new());
             }
         }
+        self.past().limit = Some(limit);
         self.show_earlier();
     }
 
@@ -1030,7 +1038,12 @@ impl Session {
     /// Anything asked for will be asked for again on the way back in.
     fn leave_past(&mut self) {
         self.ask = None;
-        self.state.keep = None;
+        let known = self.pasts.get(&self.state.channel);
+        let known = known.and_then(|past| past.limit);
+        if let Some(keep) = &mut self.state.keep {
+            keep.settled = false;
+            keep.limit = known.unwrap_or(keep.limit);
+        }
         self.state.earlier = Earlier::Nothing;
     }
 
@@ -2085,6 +2098,30 @@ mod tests {
         session.join("lobby");
         receive(&mut session, keeps(9));
         assert_eq!(past(&mut session), (vec![], String::new()));
+    }
+
+    #[test]
+    fn the_limit_does_not_vanish_while_its_channel_loads() {
+        let mut session = session(None);
+        receive(&mut session, keeps(0));
+        let shown = |session: &Session| {
+            let keep = session.state().keep.unwrap();
+            (keep.limit, keep.settled)
+        };
+        assert_eq!(shown(&session), (Limit::Forever, true));
+        session.join("other");
+        assert_eq!(shown(&session), (Limit::Forever, false));
+        let nothing = pb::KeepEvent {
+            scope: "other".into(),
+            ..Default::default()
+        };
+        receive(&mut session, Body::KeepEvent(nothing));
+        assert_eq!(shown(&session), (Limit::Nothing, true));
+        session.join("lobby");
+        assert_eq!(shown(&session), (Limit::Forever, false));
+        session.closed("lost");
+        login(&mut session);
+        assert_eq!(shown(&session), (Limit::Forever, false));
     }
 
     #[test]

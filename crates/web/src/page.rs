@@ -11,12 +11,11 @@ use beamspeak_core::{
 use beamspeak_tower::{Layout, Site};
 use wasm_bindgen::prelude::*;
 use web_sys::{
-    Element, HtmlButtonElement, HtmlElement, HtmlInputElement, HtmlOptionElement,
-    HtmlSelectElement, HtmlTextAreaElement, UrlSearchParams,
+    Element, HtmlButtonElement, HtmlElement, HtmlInputElement, HtmlTextAreaElement, UrlSearchParams,
 };
 
 use crate::dom::{create, document, get, listen, set, set_text};
-use crate::markdown;
+use crate::{markdown, menu};
 
 const MAX_ROWS: u32 = 10_000;
 
@@ -90,6 +89,8 @@ impl Page {
         } else if server.value().is_empty() {
             server.set_value(&default_server());
         }
+        // Hidden fields cannot have the focus.
+        get::<Element>("welcome").set_class_name("");
         get::<HtmlButtonElement>("enter").set_disabled(false);
         // Elsewhere, the default is only a guess.
         let is_known = window()
@@ -272,8 +273,12 @@ impl Page {
         let trouble = state.status.trouble();
         let notice = get::<HtmlElement>("notice");
         notice.set_hidden(trouble.is_none());
-        let refused = matches!(state.status, Status::Refused(_));
-        notice.set_class_name(if refused { "refused" } else { "" });
+        notice.set_class_name(match state.status {
+            Status::Refused(_) => "refused",
+            // Often over at once.
+            Status::Offline(_) => "late",
+            _ => "",
+        });
         let sign_in = matches!(state.status, Status::SignIn(_));
         get::<HtmlElement>("sign-in").set_hidden(!sign_in);
         get::<HtmlElement>("redeem").set_hidden(!state.needs_invite);
@@ -417,8 +422,8 @@ impl Page {
 
     /// Leads owners to what they manage.
     fn show_managing(&self, state: &State) {
-        let members = state.can_invite && state.is_online();
-        let servers = self.writable && state.server == self.home && state.is_online();
+        let members = state.can_invite && state.is_admitted();
+        let servers = self.writable && state.server == self.home && state.is_admitted();
         get::<HtmlElement>("members").set_hidden(!members);
         get::<HtmlElement>("manage-servers").set_hidden(!servers);
         get::<HtmlElement>("managing").set_hidden(!members && !servers);
@@ -547,8 +552,8 @@ impl Page {
         } else {
             label_button(&mute, "", "mic", "Mute");
         }
-        let microphone = get::<HtmlSelectElement>("microphone");
-        microphone.set_hidden(!voice.in_voice || microphone.length() < 2);
+        let choice = voice.in_voice && menu::count("microphone") > 1;
+        get::<HtmlElement>("microphone").set_hidden(!choice);
     }
 
     fn log(&mut self, place: (String, String)) -> &mut Log {
@@ -574,20 +579,18 @@ impl Page {
         }
     }
 
-    /// How long the channel should keep messages from now on, if the user just
-    /// chose that and stands by it.
-    pub fn chosen_limit(&self) -> Option<Limit> {
+    /// The limit with this label, if the user stands by it. It is not shown
+    /// until the server agrees.
+    pub fn chosen_limit(&self, label: &str) -> Option<Limit> {
         let state = self.state.as_ref()?;
         let keep = state.keep?;
-        let index = get::<HtmlSelectElement>("keep").selected_index();
-        let limit = *limits(keep.limit).get(usize::try_from(index).ok()?)?;
+        let mut limits = limits(keep.limit).into_iter();
+        let limit = limits.find(|limit| limit.label() == label)?;
         let question = match limit {
             Limit::Nothing => "Delete all messages that this channel has kept, for everyone?",
             _ => "Delete the messages that are older than that, for everyone?",
         };
         let sure = limit >= keep.limit || window().confirm_with_message(question).unwrap_or(false);
-        // Until the server agrees.
-        show_keep(Some(keep));
         sure.then_some(limit)
     }
 
@@ -670,15 +673,19 @@ impl Log {
     /// Lets the user load what was said before all this.
     fn offer_earlier(&self, earlier: Earlier) {
         let full = self.rows.child_element_count() >= MAX_ROWS;
+        let was_hidden = self.earlier.hidden();
         self.earlier.set_hidden(full || earlier == Earlier::Nothing);
+        if earlier == Earlier::Loading {
+            // Keeps its words if it was there, so that nothing jumps.
+            if was_hidden {
+                self.earlier.set_class_name("earlier first");
+                set_text(&self.earlier, "Loading");
+            }
+        } else {
+            self.earlier.set_class_name("earlier");
+            set_text(&self.earlier, "Show earlier messages");
+        }
         self.earlier.set_disabled(earlier == Earlier::Loading);
-        set_text(
-            &self.earlier,
-            match earlier {
-                Earlier::Loading => "Loading",
-                _ => "Show earlier messages",
-            },
-        );
     }
 
     fn add_earlier(&mut self, entry: Entry) {
@@ -727,15 +734,10 @@ fn show_keep(keep: Option<Keep>) {
     let kept = get::<HtmlElement>("kept");
     kept.set_hidden(writable || limit == Limit::Nothing);
     set_text(&kept, &limit.label());
-    let select = get::<HtmlSelectElement>("keep");
-    select.set_hidden(!writable);
-    select.set_length(0);
-    for choice in limits(limit) {
-        if let Ok(option) = HtmlOptionElement::new_with_text(&choice.label()) {
-            option.set_selected(choice == limit);
-            append(&select, &option);
-        }
-    }
+    get::<HtmlElement>("keep").set_hidden(!writable);
+    menu::set_disabled("keep", !keep.is_some_and(|keep| keep.settled));
+    let choices = limits(limit).into_iter().map(|it| (it.label(), it.label()));
+    menu::fill("keep", &choices.collect::<Vec<_>>(), &limit.label());
 }
 
 fn row(entry: &Entry, heading: bool) -> Element {
@@ -1043,26 +1045,13 @@ pub fn take(id: &str) -> String {
     value
 }
 
-/// The chosen device id. Empty for the default microphone.
-pub fn chosen_microphone() -> String {
-    get::<HtmlSelectElement>("microphone").value()
-}
-
 /// Offers these microphones, given as name and device id.
 pub fn list_microphones(microphones: &[(String, String)]) {
-    let select = get::<HtmlSelectElement>("microphone");
-    let chosen = select.value();
-    // The first entry is the default microphone.
-    select.set_length(1);
-    for (name, id) in microphones {
-        if let Ok(option) = HtmlOptionElement::new_with_text_and_value(name, id) {
-            append(&select, &option);
-        }
-    }
-    select.set_value(&chosen);
-    if select.selected_index() < 0 {
-        select.set_selected_index(0);
-    }
+    let first = ("Default microphone".into(), String::new());
+    let choices: Vec<_> = std::iter::once(first)
+        .chain(microphones.iter().cloned())
+        .collect();
+    menu::fill("microphone", &choices, &menu::value("microphone"));
 }
 
 /// Calls `action` when a form is submitted, by button or by key.
