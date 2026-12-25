@@ -290,8 +290,9 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
   players running on it too: 2,000 players, 8 voices each, 800,000 packets/s on
   8 workers. Real networks, packet loss and long runs are untested.
 - Passkeys were tested only with a pretend security key in Firefox.
-- NATS and standbys were tested with processes on one computer, so neither power
-  loss nor real networks. Which address a browser tries, and for how long, is up
+- Three machines were tested as containers on one computer, by killing and
+  freezing them, with a stand-in for Let's Encrypt. So neither power loss, real
+  networks nor Hetzner. Which address a browser tries, and for how long, is up
   to the browser.
 - A message sent just as the server dies can be lost without a notice.
 - The account service does not limit how often someone may ask.

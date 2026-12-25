@@ -1,11 +1,15 @@
 [Unit]
 Description=BeamSpeak server %i
 Wants=network-online.target
-After=network-online.target
+After=network-online.target nats-server.service
+# Tries for as long as NATS is out of reach.
+StartLimitIntervalSec=0
 
 [Service]
 # Sets BEAMSPEAK_ARGS. Files to keep belong in /var/lib/beamspeak/%i.
 EnvironmentFile=/etc/beamspeak/%i.env
+# NATS_USER and NATS_PASSWORD, if the store is there.
+EnvironmentFile=-/etc/beamspeak/%i.nats
 # What a new store begins with: `--members=` and `--tower=` these files.
 ExecStartPre=/bin/touch /var/lib/beamspeak/%i/members
 ExecStartPre=/bin/sh -c 'test -e /var/lib/beamspeak/%i/tower.json || test ! -e /etc/beamspeak/%i.tower.json || cp /etc/beamspeak/%i.tower.json /var/lib/beamspeak/%i/tower.json'

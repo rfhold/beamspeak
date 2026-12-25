@@ -3,10 +3,21 @@
 # beamspeak-backup restore  reads one, into stores that are still empty
 #
 # /etc/beamspeak/stores names them, one per line: NAME PLACE, where the place is
-# as for --store. Restore before starting the servers.
+# as for --store. NAME.nats beside it can set NATS_USER and NATS_PASSWORD. Restore
+# before starting the servers. If that is interrupted, do it again.
+#
+# beamspeak-backup check    fails if the last store there has nothing yet
 set -eu
 umask 077
 stores=${BEAMSPEAK_STORES:-/etc/beamspeak/stores}
+store() {
+    (
+        login=$(dirname "$stores")/$1.nats
+        if [ -f "$login" ]; then set -a; . "$login"; fi
+        shift
+        exec beamspeak-store "$@" </dev/null
+    )
+}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 case ${1:-} in
@@ -15,7 +26,7 @@ save)
     while read -r name place; do
         [ -n "$name" ] || continue
         echo "$name" >&2
-        beamspeak-store "$place" "$work/$name.sqlite" </dev/null
+        store "$name" "$place" "$work/$name.sqlite"
     done <"$stores"
     cd "$work"
     # Also shows that nothing is missing.
@@ -33,11 +44,16 @@ restore)
         echo "$name" >&2
         # The servers' users have to get through; the stores stay private.
         case $place in *://*) ;; *) (umask 022 && mkdir -p "$(dirname "$place")") ;; esac
-        beamspeak-store "$work/$name.sqlite" "$place" </dev/null
+        store "$name" "$work/$name.sqlite" "$place"
     done <"$stores"
     ;;
+check)
+    # Restoring gets to it last.
+    last=$(grep . "$stores" | tail -n 1)
+    store "${last%% *}" "${last#* }"
+    ;;
 *)
-    sed -n '2,6s/^# \{0,1\}//p' "$0" >&2
+    sed -n '2,9s/^# \{0,1\}//p' "$0" >&2
     exit 1
     ;;
 esac

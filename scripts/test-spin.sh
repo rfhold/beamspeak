@@ -11,7 +11,7 @@ cat >"$work/bin/pulumi" <<'END'
 #!/bin/sh
 echo "pulumi $* ${BEAMSPEAK_RESTORE:-}" >>"$WORK/log"
 case "$*" in
-*ipv4) echo 192.0.2.1 ;;
+*ipv4s) printf '[\n  "192.0.2.1",\n  "192.0.2.2",\n  "192.0.2.3"\n]\n' ;;
 *deployKey | *hostPublicKey) echo key ;;
 *" up "*) exit "${ANSWER:-0}" ;;
 esac

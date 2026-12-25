@@ -14,18 +14,18 @@ use clap::{Args, Parser, Subcommand};
 #[command(version)]
 struct Cli {
     /// Directory for the accounts.
-    #[arg(long, default_value = ".")]
+    #[arg(long, default_value = ".", global = true)]
     data: PathBuf,
 
     /// Keep them here instead: in another SQLite file, or on NATS, as
     /// `nats://HOST:PORT,HOST:PORT/BUCKET`. Those in the directory are taken
     /// over once.
-    #[arg(long, value_name = "PLACE")]
+    #[arg(long, value_name = "PLACE", global = true)]
     store: Option<String>,
 
     /// The key that signs passes, which is created if missing. Whoever has it
     /// can be anyone. [default: issuer.key beside the accounts]
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", global = true)]
     issuer_key: Option<PathBuf>,
 
     #[command(subcommand)]

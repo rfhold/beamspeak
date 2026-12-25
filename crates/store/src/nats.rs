@@ -1,3 +1,4 @@
+use std::env;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
@@ -28,7 +29,10 @@ impl Nats {
     pub async fn open(servers: &str, bucket: &str, copies: usize) -> Result<Self> {
         let servers = servers.split(',').map(|it| it.trim().parse());
         let servers: Vec<ServerAddr> = servers.collect::<Result<_, _>>()?;
-        let options = async_nats::ConnectOptions::new().name("beamspeak");
+        let mut options = async_nats::ConnectOptions::new().name("beamspeak");
+        if let (Ok(user), Ok(password)) = (env::var("NATS_USER"), env::var("NATS_PASSWORD")) {
+            options = options.user_and_password(user, password);
+        }
         let client = options.connect(servers).await.context("NATS")?;
         let mut jetstream = jetstream::new(client);
         jetstream.set_timeout(TIMEOUT);

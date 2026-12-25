@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use anyhow::{Context, Result, ensure};
 use futures_util::{StreamExt, TryStreamExt, stream};
 
@@ -7,12 +9,21 @@ use crate::{Entry, PARALLEL, Store};
 /// How much to hold in memory and to save at once.
 const BATCH: usize = 500;
 
-/// Copies everything to a store that is still empty, and returns how many
-/// values that was. The first store can be in use: each value is copied as it
-/// is at some moment meanwhile.
+/// Copies everything to a store that is empty, or has only some of the same
+/// because an earlier try was interrupted. Returns how many values that was.
+/// The first store can be in use: each value is copied as it is at some moment
+/// meanwhile.
 pub async fn copy(from: &Store, to: &Store) -> Result<usize> {
-    ensure!(to.keys("").await?.is_empty(), "there is something already");
     let keys = from.keys("").await?;
+    let mut done = HashSet::new();
+    for key in to.keys("").await? {
+        if let Some(there) = to.get(&key).await? {
+            let entry = from.get(&key).await?.filter(|_| key != LEASE);
+            let same = entry.is_some_and(|entry| entry.value == there.value);
+            ensure!(same, "there is something else already");
+            done.insert(key);
+        }
+    }
     let mut count = 0;
     for keys in keys.chunks(BATCH) {
         let found = stream::iter(keys).map(async |key| {
@@ -23,8 +34,10 @@ pub async fn copy(from: &Store, to: &Store) -> Result<usize> {
         // Whoever is active there is not so here.
         let found = found.into_iter().flatten().filter(|(key, _)| key != LEASE);
         let found: Vec<_> = found.collect();
-        to.add(&found).await?;
-        for (key, entry) in &found {
+        let missing = found.iter().filter(|(key, _)| !done.contains(key));
+        let missing: Vec<_> = missing.cloned().collect();
+        to.add(&missing).await?;
+        for (key, entry) in &missing {
             let copy = to.get(key).await?;
             let is_over = entry.lifetime.is_some() && copy.is_none();
             let same = copy.is_some_and(|copy| copy.value == entry.value);

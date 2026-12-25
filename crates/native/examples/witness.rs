@@ -12,12 +12,13 @@ use beamspeak_native::{Config, Engine};
 use beamspeak_voice::vad::VoiceGate;
 use tokio::time::{Instant, interval, sleep, timeout};
 
+/// Unless `BEAMSPEAK_URL` says otherwise.
 const URL: &str = "ws://beamspeak.test:18870";
 
 fn start(identity: Identity, hz: f64) -> Result<Engine> {
     let engine = Engine::start(Config {
         alias: String::new(),
-        url: URL.into(),
+        url: std::env::var("BEAMSPEAK_URL").unwrap_or(URL.into()),
         identity,
         pass: None,
         audio: Box::new(ToneAudio::new(hz).0),
@@ -50,7 +51,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let end = Instant::now() + Duration::from_secs(argument.parse()?);
-    let mut engine = start(owner, 440.0)?;
+    let mut engine = start(owner.clone(), 440.0)?;
     engine.update(|client| client.set_voice(true));
     let online = engine.state.wait_for(|state| state.keep.is_some());
     timeout(Duration::from_secs(10), online).await??;
@@ -92,7 +93,7 @@ async fn main() -> Result<()> {
     );
     drop(engine);
 
-    let mut late = start(Identity::generate()?, 0.0)?;
+    let mut late = start(owner, 0.0)?;
     let mut kept = VecDeque::new();
     let collect = async {
         while kept.front() != seen.first() {

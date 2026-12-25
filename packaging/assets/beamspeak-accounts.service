@@ -1,11 +1,15 @@
 [Unit]
 Description=BeamSpeak accounts
 Wants=network-online.target
-After=network-online.target
+After=network-online.target nats-server.service
+# Tries for as long as NATS is out of reach.
+StartLimitIntervalSec=0
 
 [Service]
 # Sets BEAMSPEAK_ACCOUNTS_ARGS.
 EnvironmentFile=/etc/beamspeak/accounts.env
+# NATS_USER and NATS_PASSWORD, if the store is there.
+EnvironmentFile=-/etc/beamspeak/accounts.nats
 LoadCredential=issuer.key:/etc/beamspeak/issuer.key
 ExecStart=/usr/bin/beamspeak-accounts --data /var/lib/beamspeak-accounts --issuer-key %d/issuer.key serve $BEAMSPEAK_ACCOUNTS_ARGS
 Restart=always

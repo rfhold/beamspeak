@@ -47,7 +47,8 @@ enum Backend {
 impl Store {
     /// The path of a SQLite file, or a bucket on NATS, as
     /// `nats://HOST:PORT,HOST:PORT/BUCKET`. Either is created if missing, with
-    /// three copies if there are as many hosts.
+    /// three copies if there are as many hosts. For NATS, the environment may
+    /// have `NATS_USER` and `NATS_PASSWORD`.
     pub async fn open(place: &str) -> Result<Self> {
         if !place.starts_with("nats://") && !place.starts_with("tls://") {
             return Self::file(place.as_ref()).with_context(|| place.to_string());

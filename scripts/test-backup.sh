@@ -43,13 +43,17 @@ echo "main $NATS_URLS/restored" >"$BEAMSPEAK_STORES"
 head -c 20000 "$backup" >"$work/broken.tar"
 ! beamspeak-backup restore <"$work/broken.tar" 2>/dev/null || fail "it takes a broken backup"
 beamspeak-backup restore <"$backup"
-! beamspeak-backup restore <"$backup" 2>/dev/null || fail "it overwrites a store"
+beamspeak-backup restore <"$backup" || fail "it cannot finish what was interrupted"
+beamspeak-backup check || fail "it sees nothing"
 beamspeak-store "$NATS_URLS/restored" "$work/again.sqlite"
 tar -xf "$backup" -C "$work" main.sqlite
 before=$(content "$work/main.sqlite")
 [[ $before == *member* && $(content "$work/again.sqlite") == "$before" ]] || fail "something changed on the way"
 start new "$NATS_URLS/restored"
 stop
+! beamspeak-backup restore <"$backup" 2>/dev/null || fail "it overwrites a store"
+echo "main $NATS_URLS/nothing" >"$BEAMSPEAK_STORES"
+! beamspeak-backup check 2>/dev/null || fail "it sees something"
 
 echo "main $work/missing.sqlite" >"$BEAMSPEAK_STORES"
 ! scripts/fetch-backup.sh somewhere "$work/backups" 2>/dev/null || fail "it accepts a failed backup"

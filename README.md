@@ -169,7 +169,9 @@ beamspeak-server 127.0.0.1:8080 --public-url wss://voice.example \
 - The name in `--public-url` needs the address of every machine in DNS, and the
   proxy on each has to lead to whichever server listens.
 - NATS needs two of its three servers, and `sync_interval: always` so that a
-  power cut loses nothing. Nobody else may reach it: it holds everything.
+  power cut loses nothing. It has to be version 2.11 or later. Nobody else may
+  reach it, as it holds everything.
+- If NATS asks for a login, set `NATS_USER` and `NATS_PASSWORD`.
 - Three copies are no backup, as a mistake reaches all of them.
 
 What someone sends in the very moment of the loss can be gone. They do not see it
@@ -178,7 +180,7 @@ in the channel then.
 ## Backups
 
 `beamspeak-store FROM TO` copies everything from one store into another that is
-still empty, even while the first is in use. Either can be a file or on NATS, so
+still empty, even while the first is in use. If interrupted, run it again. Either can be a file or on NATS, so
 it makes backups, restores them, and moves a server from one machine to three.
 
 For all stores of a machine at once, list them in `/etc/beamspeak/stores`, one
@@ -306,9 +308,9 @@ just deploy            # installs the server package on the machine behind beams
 The packages install the clients as `beamspeak` and `beamspeak-tower`. macOS has
 a place in these commands but no package yet.
 
-`infra/pulumi` describes one Hetzner machine, its DNS records and what runs on it:
-all servers and the account service, each as a user of its own, and Caddy for
-TLS. `just deploy` needs the tokens for Hetzner, Cloudflare and the Pulumi
+`infra/pulumi` describes a Hetzner machine, or three, the DNS records and what
+runs there: all servers and the account service, each as a user of its own, and
+Caddy for TLS. `just deploy` needs the tokens for Hetzner, Cloudflare and the Pulumi
 backend, and must run from an address in `adminCidrs`. The private server's tower
 has the others in it, never the other way around.
 
@@ -328,6 +330,22 @@ and Let's Encrypt gives only five a week for the same name.
 `backupKeys` in the stack's configuration lists the public SSH keys that may
 fetch backups from the machine, and can do nothing else there. A new machine
 refuses to start without a backup, unless told to begin with `none`.
+
+### Three machines
+
+With `machines: 3` in the configuration there are three of them in one location,
+on separate hardware, and everything goes on when one dies. Each runs NATS, all
+servers and Caddy, and the names lead to all three.
+
+- To change between one and three, spin down, set `machines`, and spin up with
+  the backup.
+- Each machine gets its own certificates. Whoever checks a name may ask any
+  machine, so they pass such questions on to each other. That makes three
+  certificates per name each time, so spinning up twice within a week reaches
+  the limit of Let's Encrypt. Caddy then tries ZeroSSL.
+- The machines talk over a private network at Hetzner, where NATS needs a
+  password but nothing is encrypted.
+- Deploying goes through the machines one by one. Clients reconnect a few times.
 
 ## Security
 

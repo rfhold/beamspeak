@@ -181,7 +181,13 @@ async fn copies_have_everything_but_the_lease() {
                 "{left:?}"
             );
             assert_eq!(to.get("log.0008").await.unwrap().unwrap().lifetime, None);
-            assert!(copy(&from, &to).await.is_err(), "it is not empty");
+            // As if it had been interrupted.
+            let missing = to.get("log.0100").await.unwrap().unwrap();
+            to.delete("log.0100", missing.revision).await.unwrap();
+            copy(&from, &to).await.unwrap();
+            assert_eq!(to.keys("").await.unwrap(), keys);
+            to.set("log.0100", b"other").await.unwrap();
+            assert!(copy(&from, &to).await.is_err(), "it has something else");
             for key in from.keys("").await.unwrap() {
                 if let Some(entry) = from.get(&key).await.unwrap() {
                     from.delete(&key, entry.revision).await.unwrap();
