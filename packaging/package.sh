@@ -54,6 +54,7 @@ case "$#:${1:-}" in
     1:debian) for it in amd64 arm64; do package_release "linux-deb-$it" debian "$it"; done ;;
     1:windows) for it in amd64 arm64; do package_release "windows-$it" windows "$it"; done ;;
     1:macos) package_release macos packaging/macos/build.sh ;;
+    1:ios) package_release ios packaging/ios/build.sh ;;
     1:android) package_release android android ;;
     1:server)
         # Only for `just deploy`, so it is not published.
@@ -63,6 +64,5 @@ case "$#:${1:-}" in
         mkdir -p target/packages
         in_container debian packaging/debian/build.sh amd64 server "$file"
         echo "$file" ;;
-    1:ios) die "there is no app for $1 yet" ;;
-    *) die "usage: just package arch|debian|windows|macos|android|server" ;;
+    *) die "usage: just package arch|debian|windows|macos|ios|android|server" ;;
 esac

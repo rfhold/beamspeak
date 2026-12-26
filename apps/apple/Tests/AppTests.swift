@@ -1,0 +1,79 @@
+import XCTest
+
+/// Uses the app as a person would, on the server in BEAMSPEAK_TEST_SERVER.
+/// Someone who answers to nothing but is in voice should be in its lobby.
+final class AppTests: XCTestCase {
+    @MainActor private var app: XCUIApplication { XCUIApplication() }
+
+    override func setUp() { continueAfterFailure = false }
+
+    @MainActor func testWritingAndVoice() throws {
+        guard let server = ProcessInfo.processInfo.environment["BEAMSPEAK_TEST_SERVER"] else {
+            throw XCTSkip("There is no server to test with")
+        }
+        app.launch()
+        keep("welcome")
+        fill("Your name (optional)", "Ada")
+        fill("Server address or invite link", server)
+        app.buttons["Connect"].firstMatch.tap()
+
+        let message = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label == 'Message #lobby' OR placeholderValue == 'Message #lobby'")).firstMatch
+        XCTAssert(message.waitForExistence(timeout: 20))
+        keep("lobby")
+        message.tap()
+        message.typeText("hello from a phone")
+        app.buttons["Send"].tap()
+        XCTAssert(text(containing: "hello from a phone").waitForExistence(timeout: 10))
+        keep("message")
+
+        app.buttons["Join voice"].tap()
+        let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Don’t Allow"].firstMatch
+        if allow.waitForExistence(timeout: 3) { allow.tap() }
+        XCTAssert(app.buttons["Leave voice"].waitForExistence(timeout: 20))
+        let joining = app.staticTexts["Joining lobby"]
+        let linked = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: joining)
+        XCTAssertEqual(XCTWaiter.wait(for: [linked], timeout: 15), .completed)
+        keep("voice")
+        XCTAssert(text(containing: "hello from a phone").isHittable)
+        // With the keyboard up there is less room.
+        message.tap()
+        sleep(1)
+        keep("typing")
+        XCTAssert(text(containing: "hello from a phone").isHittable)
+        app.buttons["Leave voice"].tap()
+        XCTAssert(app.buttons["Join voice"].waitForExistence(timeout: 10))
+
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'People:'")).firstMatch.tap()
+        sleep(1)
+        XCTAssert(app.staticTexts["Ada"].exists)
+        keep("people")
+        app.swipeDown(velocity: .fast)
+        app.swipeDown(velocity: .fast)
+        sleep(1)
+        if app.navigationBars.buttons.firstMatch.exists { app.navigationBars.buttons.firstMatch.tap() }
+        sleep(1)
+        keep("places")
+    }
+
+    @MainActor private func fill(_ label: String, _ text: String) {
+        let field = app.textFields[label]
+        XCTAssert(field.waitForExistence(timeout: 10))
+        field.tap()
+        if let old = field.value as? String, old != label, !old.isEmpty {
+            field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: old.count))
+        }
+        field.typeText(text)
+    }
+
+    @MainActor private func text(containing part: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", part)).firstMatch
+    }
+
+    @MainActor private func keep(_ name: String) {
+        let picture = XCTAttachment(screenshot: app.screenshot())
+        picture.name = name
+        picture.lifetime = .keepAlways
+        add(picture)
+    }
+}

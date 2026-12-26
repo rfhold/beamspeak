@@ -36,6 +36,8 @@ artifact_metadata() {
         windows-amd64) architecture=amd64; artifact="beamspeak-windows-amd64-$release.zip" ;;
         windows-arm64) architecture=arm64; artifact="beamspeak-windows-arm64-$release.zip" ;;
         macos) architecture=arm64,x86_64; artifact="beamspeak-macos-$release.zip"; signature=developer-id-notarized ;;
+        # Only for the App Store, so it is not among the targets to publish.
+        ios) architecture=arm64; artifact="beamspeak-ios-$release.xcarchive.zip" ;;
         android) architecture=arm64-v8a,x86_64; artifact="beamspeak-android-$release.apk"; signature=release-key ;;
         *) die "unknown package target: $1 (choose ${targets[*]})" ;;
     esac

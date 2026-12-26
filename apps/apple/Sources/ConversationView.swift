@@ -1,0 +1,255 @@
+import SwiftUI
+
+struct ConversationView: View {
+    @Environment(Model.self) private var model
+    let opened: () -> Void
+    @State private var people = false
+
+    var body: some View {
+        let screen = model.screen
+        VStack(spacing: 0) {
+            TroubleView()
+            // Each place has its own, so that nothing gets to another one.
+            MessagesView().id(screen.place)
+            CaptionsView()
+            VoiceBar()
+            Composer(place: screen.place).id(screen.place)
+        }
+        .background(Color.black)
+        .navigationTitle(screen.place.title).navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                HStack(spacing: 6) {
+                    Sign(screen.place.isPrivate ? .message : .hash, size: 18).foregroundStyle(Color.muted)
+                    Text(screen.place.title).font(.ours(17, "Medium")).foregroundStyle(Color.bright).lineLimit(1)
+                }
+            }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if screen.place.isPrivate { call }
+                Button { people = true } label: { Sign(.people) }.accessibilityLabel("People: \(screen.headCount)")
+            }
+        }
+        .toolbarBackground(Color.black, for: .navigationBar)
+        .sheet(isPresented: $people) {
+            PeopleView {
+                people = false
+                model.phone.writeTo(people: $0)
+                opened()
+            }
+        }
+    }
+
+    @ViewBuilder private var call: some View {
+        let screen = model.screen
+        if screen.voice.here {
+            Button("Hang up") { model.phone.leaveVoice() }.tint(.failed)
+        } else {
+            let ringing = screen.conversations.contains { $0.shown && $0.calling }
+            Button(ringing ? "Join call" : "Call") { model.joinVoice() }.disabled(!screen.online)
+        }
+    }
+}
+
+private struct TroubleView: View {
+    @Environment(Model.self) private var model
+    @State private var link = ""
+
+    var body: some View {
+        let screen = model.screen
+        if let trouble = screen.trouble ?? (screen.waiting ? screen.status : nil) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(trouble).foregroundStyle(screen.trouble == nil || screen.needsSignIn ? Color.system : .failed)
+                if screen.needsSignIn {
+                    Button("Sign in") { model.signIn() }.buttonStyle(MainButton())
+                }
+                if screen.needsInvite {
+                    Field("Paste your invite link", text: $link, send: use)
+                    Button("Use invite", action: use).buttonStyle(MainButton()).disabled(link.isEmpty)
+                }
+            }
+            .padding(16).frame(maxWidth: .infinity, alignment: .leading).background(Color.plate)
+        }
+    }
+
+    private func use() {
+        let link = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !link.isEmpty { model.phone.useInvite(link: link) }
+    }
+}
+
+private struct MessagesView: View {
+    @Environment(Model.self) private var model
+
+    var body: some View {
+        let screen = model.screen
+        ScrollViewReader { reader in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if screen.hasEarlier {
+                        ProgressView().frame(maxWidth: .infinity).padding(8).onAppear { loadEarlier(reader) }
+                    }
+                    ForEach(model.log, id: \.id) { MessageView(line: $0).id($0.id) }
+                }
+                .padding(.vertical, 8)
+            }
+            .defaultScrollAnchor(.bottom)
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: model.log.last?.id) { _, latest in
+                if let latest { reader.scrollTo(latest, anchor: .bottom) }
+            }
+            // The keyboard and the captions take room from it.
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in
+                if let latest = model.log.last?.id { reader.scrollTo(latest, anchor: .bottom) }
+            }
+            // What was at the top stays in view when others come before it.
+            .onChange(of: model.log.first?.id) { before, _ in
+                if let before { reader.scrollTo(before, anchor: .top) }
+                if model.screen.hasEarlier { loadEarlier(reader) }
+            }
+        }
+    }
+
+    private func loadEarlier(_ reader: ScrollViewProxy) {
+        if !model.screen.loadingEarlier { model.phone.loadEarlier() }
+    }
+}
+
+private struct MessageView: View {
+    let line: Line
+
+    var body: some View {
+        if line.name.isEmpty {
+            Text(line.text).font(.small).foregroundStyle(Color.muted).padding(.horizontal, 16).padding(.vertical, 4)
+        } else {
+            HStack(alignment: .top, spacing: 12) {
+                if line.heading { Dots(face: faceOf(name: line.name)).padding(.top, 3) } else { Color.clear.frame(width: 28, height: 1) }
+                VStack(alignment: .leading, spacing: 0) {
+                    if line.heading {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(line.name).font(.name).foregroundStyle(Color(hue: line.hue)).lineLimit(1)
+                            Text(Date(timeIntervalSince1970: Double(line.timeMs) / 1000), style: .time)
+                                .font(.small).foregroundStyle(Color.muted)
+                        }
+                    }
+                    Text(line.text).textSelection(.enabled)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 2)
+            .background(line.mentionsMe ? Color.you.opacity(0.07) : .clear)
+            .padding(.top, line.heading ? 10 : 0)
+            .accessibilityElement(children: .combine)
+        }
+    }
+}
+
+private struct CaptionsView: View {
+    @Environment(Model.self) private var model
+
+    var body: some View {
+        if !model.screen.captions.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(Array(model.screen.captions.suffix(3).enumerated()), id: \.offset) { _, caption in
+                    HStack(alignment: .top, spacing: 8) {
+                        Text(caption.name).font(.name).foregroundStyle(Color(hue: caption.hue))
+                        Text(caption.text).foregroundStyle(Color.bright)
+                    }
+                }
+            }
+            .padding(.horizontal, 16).padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading).background(Color.plate)
+        }
+    }
+}
+
+private struct VoiceBar: View {
+    @Environment(Model.self) private var model
+
+    var body: some View {
+        let screen = model.screen, voice = screen.voice
+        // A private conversation has its call button at the top.
+        if voice.on || !screen.place.isPrivate {
+            HStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 0) {
+                    if voice.on {
+                        Text(voice.connecting ? "Joining \(voice.title)" : voice.title).font(.name).lineLimit(1)
+                            .foregroundStyle(voice.speaking ? Color.you : .system)
+                    }
+                    Text(voice.summary).font(.small).foregroundStyle(Color.muted).lineLimit(2)
+                }
+                Spacer(minLength: 8)
+                if voice.on {
+                    if !voice.here && !screen.place.isPrivate {
+                        Button("Talk here") { model.joinVoice() }.padding(.horizontal, 8)
+                    }
+                    GlyphButton(
+                        .captions, voice.captions ? "Stop showing what you say as text" : "Show what you say as text",
+                        voice.captions ? .you : .muted
+                    ) { model.setCaptions(!voice.captions) }
+                    GlyphButton(voice.muted ? .micOff : .mic, voice.muted ? "Unmute" : "Mute", voice.muted ? .failed : .you) {
+                        model.phone.setMuted(muted: !voice.muted)
+                    }
+                    GlyphButton(.hangUp, "Leave voice", .failed) { model.phone.leaveVoice() }
+                } else {
+                    Button("Join voice") { model.joinVoice() }.buttonStyle(MainButton()).disabled(!screen.online)
+                        .padding(.trailing, 10)
+                }
+            }
+            .padding(.leading, 16).padding(.trailing, 4).frame(minHeight: 54)
+            .overlay(alignment: .top) { Color.edge.frame(height: 1) }
+        }
+    }
+}
+
+private struct Composer: View {
+    @Environment(Model.self) private var model
+    let place: Place
+    @State private var draft = ""
+
+    var body: some View {
+        let ready = model.screen.online && !text.isEmpty
+        VStack(spacing: 0) {
+            if !suggested.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack {
+                        ForEach(suggested, id: \.self) { handle in
+                            Button("@\(handle)") { complete(handle) }.frame(minHeight: 40).padding(.horizontal, 8)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+            }
+            HStack(alignment: .bottom, spacing: 0) {
+                TextField(hint, text: $draft, prompt: Text(hint).foregroundStyle(Color.muted), axis: .vertical)
+                    .lineLimit(1...6).foregroundStyle(Color.bright).padding(.vertical, 11)
+                GlyphButton(.send, "Send", ready ? .you : .muted, act: send).disabled(!ready)
+            }
+            .padding(.leading, 14)
+            .background(Color.plate, in: .rect(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(.white.opacity(0.13)))
+            .padding(.horizontal, 12).padding(.vertical, 8)
+        }
+    }
+
+    private var text: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var hint: String { place.isPrivate ? "Message \(place.title)" : "Message #\(place.title)" }
+
+    /// A mention that is being typed at the end.
+    private var typed: String? {
+        guard let word = draft.split(omittingEmptySubsequences: false, whereSeparator: \.isWhitespace).last,
+            word.first == "@"
+        else { return nil }
+        return String(word.dropFirst())
+    }
+
+    private var suggested: [String] { typed.map { model.phone.suggest(typed: $0) } ?? [] }
+
+    private func complete(_ handle: String) {
+        guard let typed else { return }
+        draft = draft.dropLast(typed.count) + "\(handle) "
+    }
+
+    private func send() {
+        if !text.isEmpty, model.phone.say(place: place, text: text) { draft = "" }
+    }
+}

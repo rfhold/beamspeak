@@ -351,6 +351,7 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 | The tower in Firefox: voice through the home server, lift, walking to a room, owners dragging servers | `tests/browser/tower.mjs` |
 | Captions: pauses, long speech, failures | `crates/native/src/captions.rs` |
 | What the phone apps show and do: rooms, messages, voice both ways, captions, recent servers | `crates/phone/tests/app.rs` |
+| The iPhone app: connecting, writing, joining voice, messages above the keyboard | `apps/apple/scripts/test.sh` |
 | Recorded speech to captions, through the desktop client | `scripts/test-captions.sh` |
 | The desktop window: buttons, keys, narrow sizes, hostile Markdown, 10,000 messages | `crates/desktop/tests/window.rs` |
 | Desktop client with sound devices (virtual) | `scripts/test-desktop-client.sh` |
@@ -379,6 +380,8 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 - No security review.
 - The Android app was tried by hand in an emulator with Android 16, with its own
   speech recognition: no real phone, Bluetooth headset or other speech service.
+- The app for iPhones was tried in a simulator, writing and joining voice without a
+  microphone: no sound, captions, signing in or real phone.
 - Captions were tested with one 8 second recording, not with real microphones.
 - Disconnecting waits for a speech model that is still loading.
 - The relay limits voices by distance without knowing the tower's walls, so

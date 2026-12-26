@@ -10,7 +10,7 @@ check:
 web:
     scripts/build-web.sh
 
-# Build packages into target/packages: arch, debian, windows, macos or android. `server` is for `just deploy`.
+# Build packages into target/packages: arch, debian, windows, macos, ios or android. `server` is for `just deploy`.
 package platform:
     packaging/package.sh {{ quote(platform) }}
 

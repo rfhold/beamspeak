@@ -371,6 +371,7 @@ just package arch      # on Arch
 just package debian    # for x64 and ARM; needs Docker
 just package windows   # for x64 and ARM; needs Docker
 just package macos     # on a Mac, for both kinds
+just package ios       # on a Mac, an archive for the App Store
 just package android   # needs Docker
 just publish linux     # to the feeds for Debian and Arch
 just publish windows   # as files to download; also macos and android
@@ -402,7 +403,9 @@ there and in `Cargo.toml`.
   password is in `android.password` beside it. `BEAMSPEAK_ANDROID_KEY` names another
   one, without the ending. Keep a copy of both files: Android installs an update
   only if it has the same signature.
-- There is no app for iOS yet, only the web app.
+- The app for iPhones and iPads needs Xcode and XcodeGen, and is not signed: open the
+  archive in Xcode, which signs and uploads it. It is not in the App Store yet.
+  `apps/apple/scripts/test.sh` tries it in a simulator.
 
 On Android, [Obtainium](https://obtainium.imranr.dev) installs the app and its
 updates from `https://github.com/rfhold/beamspeak`.

@@ -1,0 +1,71 @@
+name: BeamSpeak
+options:
+  minimumXcodeGenVersion: 2.44.1
+  bundleIdPrefix: io.beamspeak
+  preGenCommand: scripts/glyphs.sh
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: 0.1.0
+    CURRENT_PROJECT_VERSION: 1
+targets:
+  BeamSpeak:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - Sources
+      - Resources
+      - path: ../../target/phone/bindings/BeamSpeakCore.swift
+        group: Core
+      - path: ../../crates/desktop/fonts
+        group: Fonts
+        includes: ["NotoSans-*.ttf"]
+        buildPhase: resources
+    dependencies:
+      - framework: ../../target/phone/apple/BeamSpeakCore.xcframework
+        embed: false
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.beamspeak
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1,2"
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: BeamSpeak
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSApplicationCategoryType: public.app-category.social-networking
+        NSMicrophoneUsageDescription: So that others hear you when you join voice.
+        NSSpeechRecognitionUsageDescription: So that this device can write down what you say, if you turn on captions. Your voice is not sent to Apple.
+        UIAppFonts: [NotoSans-Regular.ttf, NotoSans-Medium.ttf, NotoSans-Bold.ttf]
+        UIBackgroundModes: [audio]
+        UILaunchScreen:
+          UIColorName: Launch
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UIUserInterfaceStyle: Dark
+  BeamSpeakTests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources: [Tests]
+    dependencies:
+      - target: BeamSpeak
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.beamspeak.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
+schemes:
+  BeamSpeak:
+    build:
+      targets:
+        BeamSpeak: all
+    test:
+      targets: [BeamSpeakTests]
+      environmentVariables:
+        BEAMSPEAK_TEST_SERVER: $(BEAMSPEAK_TEST_SERVER)
