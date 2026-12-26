@@ -14,7 +14,8 @@ case "$#:${1:-}:${2:-}" in
     [12]:all: | 2:all:--dry-run) publish_targets=("${targets[@]}") ;;
     [12]:windows: | 2:windows:--dry-run) publish_targets=("${windows_targets[@]}") ;;
     [12]:macos: | 2:macos:--dry-run) publish_targets=(macos) ;;
-    *) die 'usage: just publish windows|macos [--dry-run] or just publish-archive [--dry-run]' ;;
+    [12]:android: | 2:android:--dry-run) publish_targets=(android) ;;
+    *) die 'usage: just publish windows|macos|android [--dry-run] or just publish-archive [--dry-run]' ;;
 esac
 need jq shasum
 release_identity

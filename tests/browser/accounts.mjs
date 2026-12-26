@@ -187,6 +187,16 @@ try {
   step("codes go only to BeamSpeak");
 
   await browser.navigate("about:blank");
+  await browser.navigate(`${accounts}/#key=${"ab".repeat(32)}&return=${encodeURIComponent("io.beamspeak:/signed-in?code=")}`);
+  await signIn(browser);
+  await shows(browser, "done");
+  assert.match(
+    await browser.eval(`document.getElementById("back").hidden ? "" : document.getElementById("back").href`),
+    /^io\.beamspeak:\/signed-in\?code=\w+$/,
+  );
+  step("signing in leads back to the phone apps");
+
+  await browser.navigate("about:blank");
   await browser.navigate(accounts);
   await signIn(browser);
   await shows(browser, "account");

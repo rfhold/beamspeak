@@ -2,7 +2,7 @@
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 linux_targets=(linux-deb-amd64 linux-deb-arm64 linux-arch-amd64)
 windows_targets=(windows-amd64 windows-arm64)
-targets=("${linux_targets[@]}" "${windows_targets[@]}" macos)
+targets=("${linux_targets[@]}" "${windows_targets[@]}" macos android)
 forgejo_package_base=https://git.holdenitdown.net/api/packages/rfhold
 
 die() { printf '%s: %s\n' "${0##*/}" "$*" >&2; exit 1; }
@@ -36,6 +36,7 @@ artifact_metadata() {
         windows-amd64) architecture=amd64; artifact="beamspeak-windows-amd64-$release.zip" ;;
         windows-arm64) architecture=arm64; artifact="beamspeak-windows-arm64-$release.zip" ;;
         macos) architecture=arm64,x86_64; artifact="beamspeak-macos-$release.zip"; signature=developer-id-notarized ;;
+        android) architecture=arm64-v8a,x86_64; artifact="beamspeak-android-$release.apk"; signature=release-key ;;
         *) die "unknown package target: $1 (choose ${targets[*]})" ;;
     esac
 }

@@ -97,6 +97,11 @@ async function goOn() {
     return: wanted.get("return") ?? "",
   });
   show("done");
+  // Browsers may open an app only after a click.
+  if (!/^https?:/.test(go)) {
+    get("back").href = go;
+    get("back").hidden = false;
+  }
   location.replace(go);
 }
 

@@ -51,6 +51,13 @@ The desktop window has no network or sound code: it sends `Command`s into one
 channel and draws the `Update`s that come out of another. `web::page` is
 likewise only the page; `web::app` drives it.
 
+The phone apps have native interfaces over one crate, `phone`, which runs
+`native::Engine` and hands them a `Screen` to draw, already in the order and
+wording of the other clients. UniFFI makes the Kotlin and Swift for it. The apps
+lend it what only they can reach: microphone, speaker and speech recognition.
+Signing in returns to them by an `io.beamspeak:` address. Another app could catch
+the code in it, but the code works only with the key of the device that asked.
+
 In `native`, everything that happens goes through one inbox to one loop, so
 nothing about the session needs a lock. Only the mixer is shared, between
 WebRTC (packets in), the audio thread (sound out) and that loop (volume).
@@ -343,6 +350,7 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 | Gateway: trust, limits, voice and text both ways | `crates/server/tests`, `crates/native/tests/engine.rs` |
 | The tower in Firefox: voice through the home server, lift, walking to a room, owners dragging servers | `tests/browser/tower.mjs` |
 | Captions: pauses, long speech, failures | `crates/native/src/captions.rs` |
+| What the phone apps show and do: rooms, messages, voice both ways, captions, recent servers | `crates/phone/tests/app.rs` |
 | Recorded speech to captions, through the desktop client | `scripts/test-captions.sh` |
 | The desktop window: buttons, keys, narrow sizes, hostile Markdown, 10,000 messages | `crates/desktop/tests/window.rs` |
 | Desktop client with sound devices (virtual) | `scripts/test-desktop-client.sh` |
@@ -369,6 +377,8 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 - The account service does not limit how often someone may ask.
 - No measurements of latency or capacity of the mesh.
 - No security review.
+- The Android app was tried by hand in an emulator with Android 16, with its own
+  speech recognition: no real phone, Bluetooth headset or other speech service.
 - Captions were tested with one 8 second recording, not with real microphones.
 - Disconnecting waits for a speech model that is still loading.
 - The relay limits voices by distance without knowing the tower's walls, so

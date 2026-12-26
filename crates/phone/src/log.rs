@@ -1,0 +1,120 @@
+//! What was said in one channel.
+
+use std::collections::VecDeque;
+
+use beamspeak_core::{Entry, name_hue};
+
+/// Older ones can be loaded again.
+const MAX_ROWS: usize = 1000;
+
+/// One message, or a notice from the app itself.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct Line {
+    /// Unlike its place, this never changes.
+    pub id: i64,
+    /// Who wrote it. Empty for notices.
+    pub name: String,
+    pub hue: f32,
+    pub text: String,
+    /// In Unix time.
+    pub time_ms: i64,
+    /// Whether to name the author, rather than leave that to the line above.
+    pub heading: bool,
+    /// Whether it mentions the user.
+    pub mentions_me: bool,
+}
+
+#[derive(Default)]
+pub struct Log {
+    rows: VecDeque<(i64, Entry)>,
+    /// Of the first and after the last, so that lines can be added on both ends.
+    first: i64,
+    next: i64,
+}
+
+impl Log {
+    pub fn add(&mut self, entry: Entry, earlier: bool) {
+        if earlier {
+            self.first -= 1;
+            self.rows.push_front((self.first, entry));
+            return;
+        }
+        self.rows.push_back((self.next, entry));
+        self.next += 1;
+        if self.rows.len() > MAX_ROWS {
+            self.rows.pop_front();
+        }
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.rows.len() >= MAX_ROWS
+    }
+
+    pub fn lines(&self) -> Vec<Line> {
+        let mut above: Option<&Entry> = None;
+        let line = |(id, entry): &'_ (i64, Entry), heading| match entry.clone() {
+            Entry::Message {
+                name,
+                text,
+                timestamp_ms,
+                mentions,
+            } => Line {
+                id: *id,
+                hue: name_hue(&name),
+                name,
+                text,
+                time_ms: timestamp_ms,
+                heading,
+                mentions_me: mentions.is_some(),
+            },
+            Entry::Notice(text) => Line {
+                id: *id,
+                name: String::new(),
+                hue: 0.0,
+                text,
+                time_ms: 0,
+                heading: false,
+                mentions_me: false,
+            },
+        };
+        let mut lines = Vec::with_capacity(self.rows.len());
+        for row in &self.rows {
+            let heading = !above.is_some_and(|above| row.1.continues(above));
+            lines.push(line(row, heading));
+            above = Some(&row.1);
+        }
+        lines
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_keep_their_ids_when_earlier_ones_arrive() {
+        let said = |text: &str, timestamp_ms| Entry::Message {
+            name: "Ann".into(),
+            text: text.into(),
+            timestamp_ms,
+            mentions: None,
+        };
+        let mut log = Log::default();
+        log.add(said("two", 2_000), false);
+        log.add(said("three", 3_000), false);
+        let id = |log: &Log, text: &str| {
+            let lines = log.lines();
+            lines.iter().find(|it| it.text == text).unwrap().id
+        };
+        let two = id(&log, "two");
+        log.add(said("one", 1_000), true);
+        assert_eq!(id(&log, "two"), two);
+        let lines = log.lines();
+        let texts: Vec<_> = lines.iter().map(|it| (&*it.text, it.heading)).collect();
+        assert_eq!(texts, [("one", true), ("two", false), ("three", false)]);
+        for number in 0..2 * MAX_ROWS {
+            log.add(Entry::Notice(number.to_string()), false);
+        }
+        assert_eq!(log.lines().len(), MAX_ROWS);
+    }
+}

@@ -10,11 +10,11 @@ check:
 web:
     scripts/build-web.sh
 
-# Build packages into target/packages: arch, debian, windows or macos. `server` is for `just deploy`.
+# Build packages into target/packages: arch, debian, windows, macos or android. `server` is for `just deploy`.
 package platform:
     packaging/package.sh {{ quote(platform) }}
 
-# Upload packages to Forgejo: linux, windows or macos. `github` puts all that are built there.
+# Upload packages to Forgejo: linux, windows, macos or android. `github` puts all that are built there.
 publish platform *mode:
     packaging/{{ if platform =~ "^(linux|github)$" { "publish-" + platform + ".sh" } else { "publish-archive.sh " + quote(platform) } }} {{ mode }}
 

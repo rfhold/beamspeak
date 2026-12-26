@@ -180,6 +180,14 @@ impl Engine {
         let _ = self.inputs.send(Input::SignIn);
     }
 
+    /// Takes the code from [`beamspeak_core::sign_in_link`], for apps that open
+    /// that page themselves, and connects again.
+    pub fn signed_in(&self, code: String) {
+        if let Status::SignIn(accounts) = &self.state.borrow().status {
+            let _ = self.inputs.send(Input::SignedIn(accounts.clone(), code));
+        }
+    }
+
     /// Applies what the user wants, soon.
     pub fn update(&self, change: impl FnOnce(&mut Client) + Send + 'static) {
         let _ = self.inputs.send(Input::Update(Box::new(change)));

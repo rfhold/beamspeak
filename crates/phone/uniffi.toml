@@ -1,0 +1,7 @@
+[bindings.swift]
+module_name = "BeamSpeakCore"
+ffi_module_name = "BeamSpeakCoreFFI"
+
+[bindings.kotlin]
+package_name = "io.beamspeak.core"
+cdylib_name = "beamspeak_phone"

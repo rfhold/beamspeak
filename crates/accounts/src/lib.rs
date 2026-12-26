@@ -213,6 +213,9 @@ fn random() -> Result<[u8; 32]> {
     Ok(bytes)
 }
 
+/// What leads to the phone apps.
+const APP_SCHEME: &str = "io.beamspeak";
+
 impl Service {
     /// The account of whoever holds this session.
     async fn account(&self, session: &str) -> Result<Account, Failure> {
@@ -232,13 +235,14 @@ impl Service {
     }
 
     /// Whether a code may go to this address: a program on the user's own
-    /// machine, or the page of a server. So nobody can link their own device by
-    /// having someone else open a link.
+    /// machine, the app on their phone, or the page of a server. So nobody can
+    /// link their own device by having someone else open a link.
     fn may_return_to(&self, url: &Url) -> bool {
         let local = url.scheme() == "http" && url.host_str() == Some("127.0.0.1");
         let origin = url.origin().ascii_serialization();
         let ours = self.origins.contains(&origin);
-        (local || ours) && url.username().is_empty() && url.password().is_none()
+        let app = url.scheme() == APP_SCHEME;
+        (local || app || ours) && url.username().is_empty() && url.password().is_none()
     }
 }
 

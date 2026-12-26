@@ -99,7 +99,7 @@ cargo run -p beamspeak-server -- --web-dir target/web \
 Connecting then includes signing in, once per device: users enter their name, or
 a new one to create an account. The browser client asks a server first, so it
 offers either to sign in or, if that is done, only to connect. The desktop and 3D
-clients open the browser for signing in. Each account has a name that no other has,
+clients and the Android app open the browser for signing in. Each account has a name that no other has,
 whatever the case of its letters. On the service's page, users can change it, add passkeys,
 sign out devices, and get a link and QR code for using their account on another
 device, such as a phone.
@@ -308,12 +308,13 @@ servers".
 
 ## Captions
 
-The desktop and 3D clients can write down what you say, for whoever would hear
-you. Turn that on while in voice with F4, the button, or `--captions` from the
+The desktop, 3D and Android clients can write down what you say, for whoever would
+hear you. Turn that on while in voice with the button, F4, or `--captions` from the
 start. Everyone, including those in browsers, sees the captions; browsers cannot
 make them.
 
-Speech is recognized on your machine, never on the server, by one of these:
+On computers, speech is recognized on your machine by one of these, and never on
+the server:
 
 - [Hex](https://github.com/anomalyco/hex), if it is running. Its own dictation goes
   first.
@@ -323,6 +324,12 @@ Speech is recognized on your machine, never on the server, by one of these:
   ```sh
   cargo run --release -p beamspeak-desktop --features speech-model -- --speech-model MODEL.gguf
   ```
+
+On Android 13 and later, the phone's own recognition does it, without a network.
+If a phone has none, the speech service chosen in Android's settings does. Should
+that app have access to the internet, BeamSpeak asks you first, because it cannot
+tell whether what you say then stays on the phone. The service has to accept sound
+from other apps.
 
 ## Other machines
 
@@ -364,13 +371,14 @@ just package arch      # on Arch
 just package debian    # for x64 and ARM; needs Docker
 just package windows   # for x64 and ARM; needs Docker
 just package macos     # on a Mac, for both kinds
+just package android   # needs Docker
 just publish linux     # to the feeds for Debian and Arch
-just publish windows   # as files to download; also macos
+just publish windows   # as files to download; also macos and android
 just publish github    # whatever is built, as a release there
 just publish-archive   # the files for all platforms, with a list of them
 ```
 
-They have the desktop and the 3D client, called `beamspeak` and
+Those for computers have the desktop and the 3D client, called `beamspeak` and
 `beamspeak-tower`. Packages go to `target/packages/v<version>-<build>/`, each
 with a manifest that says from which commit it is. To publish the same version
 again, raise `build` in `packaging/release.env`; for a new one, change `version`
@@ -390,7 +398,14 @@ there and in `Cargo.toml`.
   Mac that made them.
 - The programs for Windows are not signed, so Windows warns about them. They
   need no installation.
-- There are no apps for iOS and Android yet, only the web app.
+- The Android app is signed with the key in `~/.config/beamspeak/android.p12`, whose
+  password is in `android.password` beside it. `BEAMSPEAK_ANDROID_KEY` names another
+  one, without the ending. Keep a copy of both files: Android installs an update
+  only if it has the same signature.
+- There is no app for iOS yet, only the web app.
+
+On Android, [Obtainium](https://obtainium.imranr.dev) installs the app and its
+updates from `https://github.com/rfhold/beamspeak`.
 
 To get updates on Debian, save the
 [key](https://git.holdenitdown.net/api/packages/rfhold/debian/repository.key) as
@@ -520,3 +535,8 @@ many players the voice relay can take. With `--converge --players 100`, everyone
 walks from 30 cells to one spot, reported second by second.
 
 After editing `proto/`, run `buf generate`.
+
+## License
+
+[Apache 2.0](LICENSE). The [fonts](crates/desktop/fonts/OFL.txt) and
+[icons](crates/desktop/icons/LICENSE) come with licenses of their own.

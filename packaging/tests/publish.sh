@@ -83,7 +83,7 @@ sends_nothing() {
 }
 
 fixtures
-[[ $(publish linux --dry-run | wc -l) -eq 3 && $(publish archive all --dry-run | wc -l) -eq 7 && ! -e $SENT ]]
+[[ $(publish linux --dry-run | wc -l) -eq 3 && $(publish archive all --dry-run | wc -l) -eq 8 && ! -e $SENT ]]
 sends_nothing usage linux --upload
 sends_nothing usage archive ios
 sends_nothing usage archive all --dry-run extra
@@ -122,7 +122,7 @@ publish archive windows >/dev/null
 FAIL=beamspeak-macos-1.2.3-4.zip refuses 'could not confirm' archive all
 [[ ! -e $REMOTE/release.json ]]
 publish archive all >/dev/null
-jq -e '.app == "beamspeak" and .build == 4 and (.artifacts | length == 6)' "$REMOTE/release.json" >/dev/null
+jq -e '.app == "beamspeak" and .build == 4 and (.artifacts | length == 7)' "$REMOTE/release.json" >/dev/null
 [[ $(tail -n 1 "$SENT") == 'release.json generic/beamspeak/v1.2.3-4/release.json' ]]
 cp "$SENT" "$work/before"
 publish archive all >/dev/null
@@ -163,13 +163,14 @@ publish github >/dev/null 2>&1
 [[ $(cat "$REMOTE/hub.draft") == false ]]
 fixture macos
 publish github >/dev/null
-diff - <(ls "$REMOTE/hub") <<'FILES'
-beamspeak_amd64.deb
-beamspeak_arm64.deb
+diff - <(LC_ALL=C ls "$REMOTE/hub") <<'FILES'
+beamspeak-android.apk
 beamspeak-macos.zip
 beamspeak-windows-amd64.zip
 beamspeak-windows-arm64.zip
 beamspeak-x86_64.pkg.tar.zst
+beamspeak_amd64.deb
+beamspeak_arm64.deb
 FILES
 echo another >"$REMOTE/hub/beamspeak-macos.zip"
 refuses 'GitHub has another' github

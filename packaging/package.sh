@@ -7,6 +7,8 @@ cd -- "$root"
 
 # in_container NAME COMMAND... uses packaging/NAME/Dockerfile, and target/NAME
 # for what it builds.
+# `mounts` may hold more arguments for Docker.
+mounts=()
 in_container() {
     local name=$1 user
     shift
@@ -17,7 +19,7 @@ in_container() {
     # turns root into them.
     user=$(id -u):$(id -g)
     [[ $(docker info --format '{{.SecurityOptions}}') != *name=rootless* ]] || user=0:0
-    docker run --rm --user "$user" -v "$root:/src" -w /src \
+    docker run --rm --user "$user" -v "$root:/src" -w /src "${mounts[@]}" \
         -e HOME=/tmp -e CARGO_HOME="/src/target/$name/cargo" -e CARGO_TARGET_DIR="/src/target/$name/target" \
         "beamspeak-$name" "$@" >&2
 }
@@ -39,11 +41,20 @@ arch() {
 debian() { in_container debian packaging/debian/build.sh "$1" client "${2#"$root"/}/$3"; }
 windows() { in_container windows packaging/windows/build.sh "$1" "${2#"$root"/}/$3"; }
 
+# Phones only take an update that has the same signature as what it replaces.
+android() {
+    local key=${BEAMSPEAK_ANDROID_KEY:-$HOME/.config/beamspeak/android}
+    [[ -s $key.p12 && -s $key.password ]] || die "missing $key.p12 and $key.password, which sign the app"
+    mounts=(-v "$key.p12:/key.p12:ro" -v "$key.password:/key.password:ro")
+    in_container android packaging/android/build.sh "$release_version" "$release_build" "${1#"$root"/}/$2"
+}
+
 case "$#:${1:-}" in
     1:arch) package_release linux-arch-amd64 arch ;;
     1:debian) for it in amd64 arm64; do package_release "linux-deb-$it" debian "$it"; done ;;
     1:windows) for it in amd64 arm64; do package_release "windows-$it" windows "$it"; done ;;
     1:macos) package_release macos packaging/macos/build.sh ;;
+    1:android) package_release android android ;;
     1:server)
         # Only for `just deploy`, so it is not published.
         [[ -f target/web/index.html ]] || die "run just web first, as the server package has the browser client"
@@ -52,6 +63,6 @@ case "$#:${1:-}" in
         mkdir -p target/packages
         in_container debian packaging/debian/build.sh amd64 server "$file"
         echo "$file" ;;
-    1:ios | 1:android) die "there is no app for $1 yet" ;;
-    *) die "usage: just package arch|debian|windows|macos|server" ;;
+    1:ios) die "there is no app for $1 yet" ;;
+    *) die "usage: just package arch|debian|windows|macos|android|server" ;;
 esac

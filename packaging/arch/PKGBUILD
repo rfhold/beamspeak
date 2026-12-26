@@ -3,7 +3,7 @@ pkgver=${BEAMSPEAK_VERSION:?run just package arch}
 pkgrel=${BEAMSPEAK_BUILD:?}
 pkgdesc='Text chat and voice, in a window or a 3D tower'
 arch=(x86_64)
-license=('MIT OR Apache-2.0')
+license=('Apache-2.0')
 depends=(alsa-lib fontconfig gcc-libs glibc libxkbcommon libxkbcommon-x11 opus vulkan-icd-loader wayland)
 options=(!debug)
 
