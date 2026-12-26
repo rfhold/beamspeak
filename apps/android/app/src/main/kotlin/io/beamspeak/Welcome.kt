@@ -58,6 +58,13 @@ fun Welcome(screen: Screen, phone: Phone) = Surface(Modifier.fillMaxSize(), colo
             Button(connect, Modifier.fillMaxWidth(), enabled = server.isNotBlank(), shape = RoundedCornerShape(10.dp)) {
                 Text("Connect")
             }
+            Column {
+                Text(
+                    "By connecting you agree to the terms, which do not tolerate abuse.", color = Muted,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Rules()
+            }
             screen.trouble?.let { Text(it, color = Failed) }
             if (screen.recent.size > 1) Column {
                 Text("Recent servers", Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.titleSmall)

@@ -45,6 +45,14 @@ struct PlacesView: View {
                 .padding(.top, 8)
                 if screen.hasDirects { directs }
                 if screen.canInvite { invite }
+                if !screen.blocked.isEmpty { blocked }
+                VStack(alignment: .leading, spacing: 0) {
+                    if let link = screen.deleteAccountLink.flatMap(URL.init) {
+                        Link("Delete my account", destination: link).tint(.failed).frame(minHeight: 44)
+                    }
+                    RulesView()
+                }
+                .padding(.top, 18).padding(.leading, 4)
             }
             .padding(.horizontal, 12).padding(.bottom, 24)
         }
@@ -100,6 +108,18 @@ struct PlacesView: View {
         }
     }
 
+    @ViewBuilder private var blocked: some View {
+        section("Blocked", unread: false)
+        ForEach(model.screen.blocked, id: \.user) { face in
+            HStack {
+                Text(face.name).lineLimit(1)
+                Spacer(minLength: 4)
+                Button("Unblock") { model.phone.block(user: face.user, handle: face.handle, blocked: false) }
+            }
+            .padding(.horizontal, 12).frame(minHeight: 44)
+        }
+    }
+
     private func section(_ title: String, unread: Bool) -> some View {
         HStack(spacing: 8) {
             Text(title).font(.ours(14, "Medium")).foregroundStyle(Color.muted)
@@ -135,6 +155,7 @@ struct PlacesView: View {
 struct PeopleView: View {
     @Environment(Model.self) private var model
     let write: (String) -> Void
+    @State private var matter: Matter?
 
     var body: some View {
         ScrollView {
@@ -151,6 +172,7 @@ struct PeopleView: View {
             .padding(20)
         }
         .background(Color.side)
+        .asks(about: $matter)
         .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
     }
 
@@ -159,16 +181,36 @@ struct PeopleView: View {
             Dots(face: face)
             Text(face.name).lineLimit(1).foregroundStyle(face.speaking ? Color.bright : .body)
             Spacer(minLength: 4)
-            if face.muted {
+            if face.blocked {
+                Text("Blocked").font(.small).foregroundStyle(Color.failed)
+            } else if face.muted {
                 Sign(.micOff).foregroundStyle(Color.failed).accessibilityHidden(false).accessibilityLabel("Muted")
             } else if face.inVoice {
                 Sign(.voice).foregroundStyle(face.speaking ? Color.you : .muted)
                     .accessibilityHidden(false).accessibilityLabel(face.speaking ? "Talking" : "In voice")
             }
-            if model.screen.hasDirects, !face.isMe, !face.handle.isEmpty {
+            if model.screen.hasDirects, !face.isMe, !face.blocked, !face.handle.isEmpty {
                 GlyphButton(.message, "Write to \(face.name) in private") { write(face.handle) }
             }
+            if !face.user.isEmpty { options(face) }
         }
         .frame(minHeight: 48)
+    }
+
+    private func options(_ face: Face) -> some View {
+        let ask = { (act: Matter.Act) in
+            matter = Matter(act: act, place: model.screen.place, name: face.name, user: face.user)
+        }
+        return Menu {
+            Button("Report", role: .destructive) { ask(.report) }
+            if face.blocked {
+                Button("Unblock") { model.phone.block(user: face.user, handle: face.handle, blocked: false) }
+            } else {
+                Button("Block", role: .destructive) { ask(.block) }
+            }
+        } label: {
+            Sign(.more).foregroundStyle(Color.muted).frame(width: 44, height: 44).contentShape(.rect)
+        }
+        .accessibilityLabel("Options for \(face.name)")
     }
 }

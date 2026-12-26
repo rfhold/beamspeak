@@ -14,7 +14,7 @@ use beamspeak_store::Store;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::Message as Frame;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
@@ -2147,4 +2147,258 @@ async fn agents_walk_around_in_the_tower() {
         .await;
     assert!(!gone.present);
     assert_eq!(scout.read(around).await["in_tower"], false);
+}
+
+struct Person {
+    client: Client,
+    user: [u8; 32],
+}
+
+impl Person {
+    async fn arrive(issuer: &Issuer, url: &str, account: u8, name: &str) -> Self {
+        let identity = Identity::generate().unwrap();
+        let expires = SystemTime::now() + Duration::from_secs(60);
+        let user = [account; 32];
+        let pass = issuer.issue(identity.public_key(), Some((user, name)), &[url], expires);
+        let mut client = Client::connect(url).await;
+        let hello = client.hello(&identity).await;
+        let proof = proof_with_pass(url, &identity, &hello, &pass);
+        client.send(proof).await;
+        assert!(matches!(client.next().await, Some(Body::SessionReady(_))));
+        client.request(subscribe("lobby")).await.unwrap();
+        Self { client, user }
+    }
+
+    async fn hears(&mut self) -> pb::TextEvent {
+        let next = self.client.until(|body| match body {
+            Body::TextEvent(event) => Some(event),
+            _ => None,
+        });
+        next.await
+    }
+
+    async fn history(&mut self, scope: &str) -> Vec<pb::TextEvent> {
+        let request = pb::HistoryRequest {
+            scope: scope.into(),
+            ..Default::default()
+        };
+        self.client.send(Body::HistoryRequest(request)).await;
+        let history = self.client.until(|body| match body {
+            Body::History(history) => Some(history.messages),
+            _ => None,
+        });
+        let history = history.await;
+        self.acked().await;
+        history
+    }
+
+    async fn acked(&mut self) {
+        let ack = |body| matches!(body, Body::Ack(_)).then_some(());
+        self.client.until(ack).await;
+    }
+
+    async fn blocks(&mut self, user: [u8; 32], blocked: bool) -> Vec<String> {
+        let user = user.to_vec().into();
+        let block = Body::Block(pb::Block { user, blocked });
+        self.client.send(block).await;
+        let list = self.block_list().await;
+        self.acked().await;
+        list
+    }
+
+    async fn block_list(&mut self) -> Vec<String> {
+        let list = self.client.until(|body| match body {
+            Body::BlockList(list) => Some(list),
+            _ => None,
+        });
+        list.await.people.into_iter().map(|it| it.handle).collect()
+    }
+}
+
+fn keep_in(scope: &str) -> Body {
+    Body::KeepPublish(pb::KeepPublish {
+        scope: scope.into(),
+        keep: true,
+        seconds: 0,
+    })
+}
+
+#[tokio::test]
+async fn people_erase_report_and_block() {
+    let issuer = Issuer::from_seed([5; 32]);
+    let config = Config {
+        owners: [[1; 32]].into(),
+        refused_words: ["darn".to_string()].into(),
+        ..with_agents(&issuer, Store::memory().unwrap())
+    };
+    let url = start(config).await;
+    let mut owner = Person::arrive(&issuer, &url, 1, "Olga").await;
+    let mut ann = Person::arrive(&issuer, &url, 2, "Ann").await;
+    let mut bob = Person::arrive(&issuer, &url, 3, "Bob").await;
+    owner.client.request(keep_in("lobby")).await.unwrap();
+    let erase = |scope: &str, number| {
+        let scope = scope.into();
+        Body::TextErase(pb::TextErase { scope, number })
+    };
+
+    let refused = bob.client.request(text("lobby", "well, DARN it")).await;
+    assert_eq!(refused.unwrap_err(), "refused_word");
+    let alias = Body::Profile(pb::Profile {
+        alias: "darn".into(),
+    });
+    assert_eq!(bob.client.request(alias).await.unwrap_err(), "refused_word");
+    bob.client
+        .request(text("lobby", "darning, @Ann"))
+        .await
+        .unwrap();
+    // Once in the lobby, and once as a mention.
+    let mut heard = [ann.hears().await, ann.hears().await];
+    heard.sort_by_key(|it| it.scope != "lobby");
+    let [said, copy] = heard;
+    assert_eq!(copy.origin, "lobby");
+
+    // Only its author and the owners may erase it, and the copy goes along.
+    let refused = ann.client.request(erase("lobby", said.number)).await;
+    assert_eq!(refused.unwrap_err(), "not_allowed");
+    owner
+        .client
+        .request(erase("lobby", said.number))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let gone = ann.hears().await;
+        assert!(gone.erased && gone.text.is_empty() && gone.user.is_empty());
+    }
+    let left = ann.history("lobby").await;
+    assert!(left.iter().all(|it| it.erased) && left.len() == 1);
+    let refused = bob.client.request(erase("lobby", said.number)).await;
+    assert_eq!(refused.unwrap_err(), "unknown_message");
+
+    bob.client
+        .request(text("lobby", "rude\nthing"))
+        .await
+        .unwrap();
+    let rude = ann.hears().await;
+    let report = |number, user: [u8; 32]| {
+        Body::Report(pb::Report {
+            scope: "lobby".into(),
+            number,
+            user: user.to_vec().into(),
+            text: "made up".into(),
+            reason: "that hurts".into(),
+        })
+    };
+    let own = ann.client.request(report(0, ann.user)).await;
+    assert_eq!(own.unwrap_err(), "not_allowed");
+    ann.client
+        .request(report(rude.number, [0; 32]))
+        .await
+        .unwrap();
+    let told = owner
+        .client
+        .until(|body| match body {
+            Body::TextEvent(event) if event.scope.starts_with("direct/") => Some(event),
+            _ => None,
+        })
+        .await;
+    assert_eq!(told.handle, "Ann");
+    assert_eq!(
+        told.text,
+        "Report about @Bob in #lobby\n\nReason: that hurts\n\nThey wrote:\n\n> rude\n> thing"
+    );
+    // Whoever owns the server is not told about themselves.
+    let refused = ann.client.request(report(0, owner.user)).await;
+    assert_eq!(refused.unwrap_err(), "no_reports");
+    // Only people in a conversation can erase there, and only what is theirs.
+    let refused = owner.client.request(erase(&told.scope, told.number)).await;
+    assert_eq!(refused.unwrap_err(), "not_subscribed");
+    owner.client.request(subscribe(&told.scope)).await.unwrap();
+    let refused = owner.client.request(erase(&told.scope, told.number)).await;
+    assert_eq!(refused.unwrap_err(), "not_allowed");
+
+    let open = |name: &str| {
+        let people = vec![name.to_string()];
+        Body::DirectOpen(pb::DirectOpen { people })
+    };
+    assert_eq!(ann.blocks(bob.user, true).await, ["Bob"]);
+    let itself = Body::Block(pb::Block {
+        user: ann.user.to_vec().into(),
+        blocked: true,
+    });
+    assert_eq!(ann.client.request(itself).await.unwrap_err(), "not_allowed");
+    let refused = bob.client.request(open("Ann")).await;
+    assert_eq!(refused.unwrap_err(), "unknown_person");
+    bob.client.request(text("lobby", "@Ann?")).await.unwrap();
+    assert_eq!(ann.hears().await.scope, "lobby");
+    // Also on another device, and nothing came by way of the mention.
+    let mut other = Person::arrive(&issuer, &url, 2, "Ann").await;
+    bob.client.request(text("lobby", "bye")).await.unwrap();
+    assert_eq!(ann.hears().await.text, "bye");
+    assert!(ann.blocks(bob.user, false).await.is_empty());
+    assert!(other.block_list().await.is_empty());
+    bob.client.request(open("Ann")).await.unwrap();
+}
+
+#[tokio::test]
+async fn deleted_accounts_leave_nothing_behind() {
+    let issuer = Issuer::from_seed([5; 32]);
+    let store = Store::memory().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let accounts = format!("http://{}", listener.local_addr().unwrap());
+    let list = json!({ "accounts": ["03".repeat(32), "nonsense"] }).to_string();
+    let service = axum::Router::new().route("/api/deleted", axum::routing::get(async || list));
+    tokio::spawn(async { axum::serve(listener, service).await });
+
+    let line = format!("member {} # Bob\n", "03".repeat(32));
+    let members = Members::open(store.clone(), &line).await.unwrap();
+    let config = |accounts: &str| Config {
+        members: Some(Arc::new(members)),
+        owners: [[1; 32], [2; 32]].into(),
+        accounts: accounts.into(),
+        ..with_agents(&issuer, store.clone())
+    };
+    let url = start(config("")).await;
+    let mut ann = Person::arrive(&issuer, &url, 1, "Ann").await;
+    let mut bob = Person::arrive(&issuer, &url, 3, "Bob").await;
+    ann.client.request(keep_in("lobby")).await.unwrap();
+    bob.client
+        .request(text("lobby", "remember me, @Ann"))
+        .await
+        .unwrap();
+    ann.client
+        .request(text("lobby", "I will, @Bob"))
+        .await
+        .unwrap();
+    assert!(!ann.history("lobby").await.is_empty());
+    ann.blocks(bob.user, true).await;
+    drop((ann, bob));
+
+    // Another server on the same store, which learns that Bob is gone.
+    let members = Members::open(store.clone(), "").await.unwrap();
+    let url = start(Config {
+        members: Some(Arc::new(members)),
+        owners: [[1; 32]].into(),
+        accounts,
+        ..with_agents(&issuer, store.clone())
+    })
+    .await;
+    let id = "03".repeat(32);
+    let mark = format!("forgotten.{id}");
+    for _ in 0..100 {
+        if store.get(&mark).await.unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for key in store.keys("").await.unwrap() {
+        assert!(!key.contains(&id) || key == mark, "{key}");
+        let value = store.get(&key).await.unwrap().unwrap().value;
+        let text = String::from_utf8_lossy(&value);
+        assert!(!text.contains("remember") && !text.contains(&id), "{key}");
+        assert!(!value.windows(32).any(|it| it == [3; 32]), "{key}");
+    }
+    let mut ann = Person::arrive(&issuer, &url, 1, "Ann").await;
+    let left = ann.history("lobby").await;
+    let left: Vec<_> = left.iter().map(|it| (it.erased, &*it.text)).collect();
+    assert_eq!(left, [(true, ""), (false, "I will, @Bob")]);
 }

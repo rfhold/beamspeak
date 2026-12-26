@@ -195,6 +195,38 @@ async fn two_phones_write_and_talk() {
     ann.says("hello");
     bob.reads("hello").await;
 
+    // Nothing is kept here, so nobody can delete it, and nobody owns this.
+    let line = bob.phone.log().into_iter().find(|it| it.text == "hello");
+    let line = line.unwrap();
+    assert!(!line.author.is_empty() && !line.may_erase);
+    assert!(ann.phone.log().iter().all(|it| it.author.is_empty()));
+    let place = bob.phone.screen().place;
+    bob.phone
+        .report(place, line.author.clone(), 0, line.text, "rude".into());
+    let refused = |it: &Screen| {
+        let log = bob.phone.log();
+        it.online && log.iter().any(|it| it.text.contains("take reports"))
+    };
+    bob.until("word that nobody takes reports", refused).await;
+    let block = |blocked| {
+        bob.phone
+            .block(line.author.clone(), line.name.clone(), blocked);
+    };
+    block(true);
+    let blocked = |it: &Screen| {
+        let mut people = it.groups.iter().flat_map(|it| &it.people);
+        it.blocked.len() == 1 && people.any(|it| it.blocked && it.user == line.author)
+    };
+    bob.until("blocked Ann", blocked).await;
+    assert!(bob.phone.log().iter().all(|it| it.text != "hello"));
+    ann.says("anyone?");
+    ann.reads("anyone?").await;
+    block(false);
+    bob.until("Ann again", |it| it.blocked.is_empty()).await;
+    ann.says("there you are");
+    bob.reads("there you are").await;
+    assert!(bob.phone.log().iter().all(|it| it.text != "anyone?"));
+
     // What was meant for one channel does not get to another.
     let lobby = ann.phone.screen().place;
     ann.phone.show(url.clone(), "music".into());

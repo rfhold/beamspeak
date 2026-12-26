@@ -40,6 +40,7 @@ button:hover { background: #17181b; color: var(--bright); }
 button:disabled { opacity: 0.5; cursor: default; }
 button.primary { background: var(--you); border-color: var(--you); color: #000; font-weight: 500; }
 button.primary:hover { background: #fff; color: #000; }
+button.danger { color: #ff7a69; }
 li button, .row button { height: 1.75rem; }
 .row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; margin: 0; }
 :focus-visible { outline: 2px solid var(--you); outline-offset: 2px; }

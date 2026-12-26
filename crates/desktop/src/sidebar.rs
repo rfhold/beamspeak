@@ -201,7 +201,14 @@ impl BeamSpeak {
                 .on_click(cx.listener(move |this, _, _, cx| this.turn_to(view, cx)))
                 .test_support()
         });
-        let links: Vec<_> = links.collect();
+        let mut links: Vec<_> = links.collect();
+        if !state.accounts.is_empty() && !state.handle.is_empty() {
+            let page = format!("{}/", state.accounts);
+            // Devices, passkeys, agents, and deleting it.
+            let account = place("account", Glyph::User, "Your account", false, cx);
+            let account = account.on_click(move |_, _, cx| cx.open_url(&page));
+            links.push(account.test_support());
+        }
         let line = v_flex().flex_none().p_2().gap_0p5().border_t_1();
         let line = line.border_color(cx.theme().border);
         (!links.is_empty()).then(|| line.children(links))

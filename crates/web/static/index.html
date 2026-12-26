@@ -39,6 +39,7 @@
     <button id="enter" class="primary" autocomplete="off" disabled>Connect</button>
     <button id="visit" type="button" title="Walk around the server's tower in 3D. Loads about 10 MB.">Visit in 3D</button>
     <p id="problem" role="alert"></p>
+    <p class="hint">By connecting you agree to the <a href="https://beamspeak.io/terms.html" target="_blank" rel="noopener">terms</a>, which do not tolerate abuse. <a href="https://beamspeak.io/privacy.html" target="_blank" rel="noopener">Privacy</a></p>
   </form>
 </main>
 
@@ -68,9 +69,10 @@
         </form>
       </section>
     </nav>
-    <section id="managing" aria-label="This server" hidden>
+    <section id="managing" aria-label="This server and your account" hidden>
       <button id="members"><i class="icon users"></i><span>Members</span></button>
       <button id="manage-servers"><i class="icon server"></i><span>Servers</span></button>
+      <a id="account" target="_blank" rel="noopener" title="Devices, passkeys, agents, and deleting it" hidden><i class="icon user"></i><span>Your account</span></a>
     </section>
     <section id="controls" aria-label="Your voice">
       <div class="myself">
@@ -177,6 +179,7 @@
   <aside id="people" aria-label="People"></aside>
 </div>
 
+<ul id="actions" class="popup" role="menu" aria-label="Options" hidden></ul>
 <div id="playback" hidden></div>
 </body>
 </html>

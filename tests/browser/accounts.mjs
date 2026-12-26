@@ -110,7 +110,7 @@ try {
   await signUp(page, "Ann");
   await status(page, "Connected");
   assert.equal(await page.eval("location.hash"), "", "the code leaves the address bar");
-  await shows(page, "managing");
+  await shows(page, "members");
   step("a new account becomes the owner, with the link that the server printed");
 
   await page.reload();
@@ -126,7 +126,7 @@ try {
   await connect(page, url(PRIVATE));
   await signIn(page, "Ann");
   await status(page, "Connected");
-  await shows(page, "managing");
+  await shows(page, "members");
 
   const type = async (address) => {
     await page.reload();
@@ -248,7 +248,7 @@ try {
   await page.activate();
   await signIn(page);
   await status(page, "Connected");
-  await shows(page, "managing");
+  await shows(page, "members");
   await press(page, "members");
   await press(page, "invite");
   const invite = await until("invite", () => page.eval(`document.getElementById("link").value`));
@@ -539,7 +539,7 @@ try {
   await label(guest, "go", "Sign in as @ann");
   await signUp(guest, "Bob");
   await status(guest, "Connected");
-  assert.equal(await guest.eval(`document.getElementById("managing").hidden`), true);
+  assert.equal(await guest.eval(`document.getElementById("members").hidden`), true);
   step("an invited person makes an account and is let in");
 
   const shot = async (page, name) => {
@@ -684,6 +684,64 @@ try {
   await connect(guest, url(PRIVATE));
   await status(guest, "Connected");
 
+  const lobby = (page) => page.eval(`void document.querySelector('#channels [data-channel="lobby"]').click()`);
+  const seen = (page, text) => page.eval(
+    `[...document.querySelectorAll(".log:not([hidden]) .body")].some((it) => it.textContent === ${JSON.stringify(text)})`);
+  // From the menu of a message or a person.
+  const pick = async (page, button, action) => {
+    await page.eval(`void ${button}.click()`);
+    await holds(action, page, `[...document.querySelectorAll("#actions:not([hidden]) li")].some((it) => it.textContent === "${action}")`);
+    await shot(page, `web-options-${action.toLowerCase()}`);
+    await page.eval(`void [...document.querySelectorAll("#actions li")].find((it) => it.textContent === "${action}").click()`);
+  };
+  const wrote = (text) =>
+    `[...document.querySelectorAll(".log:not([hidden]) .row")].find((it) => it.querySelector(".body")?.textContent === ${JSON.stringify(text)}).querySelector("button.more")`;
+  const bob = `document.querySelector('#people button[data-name="Bob"]')`;
+  for (const each of [page, guest]) {
+    await each.activate();
+    await each.eval(`void (window.confirm = () => true, window.prompt = () => "that hurts")`);
+  }
+  await guest.eval(`void ${direct("Ann")}.click()`);
+  await page.eval(`void ${direct("Bob")}.click()`);
+  await label(guest, "title", "Ann");
+  await label(page, "title", "Bob");
+  // Only then are they connected to it.
+  for (const each of [guest, page]) await says(each, "in the tower");
+  await write(guest, "oh no");
+  await says(page, "oh no");
+  await pick(guest, wrote("oh no"), "Delete");
+  for (const each of [guest, page]) {
+    await until("the message to go", async () => !(await seen(each, "oh no")));
+  }
+  assert.equal(await seen(page, "got it"), true);
+  step("a deleted message is gone for everyone");
+
+  await lobby(page);
+  await lobby(guest);
+  await label(guest, "title", "lobby");
+  await label(page, "title", "lobby");
+  await write(guest, "rude");
+  await says(page, "rude");
+  await pick(page, wrote("rude"), "Report");
+  // The only owner is the one who reports.
+  await trouble(page, "beamspeak.io/support");
+  await pick(page, wrote("rude"), "Block");
+  await until("the message to go", async () => !(await seen(page, "rude")));
+  await trouble(page, "Blocked");
+  await shot(page, "web-blocked");
+  await write(guest, "still here");
+  await write(page, "calm");
+  await says(guest, "calm");
+  await says(page, "calm");
+  assert.equal(await seen(page, "still here"), false);
+  await page.reload();
+  await connect(page, url(PRIVATE));
+  await holds("the block after coming back", page, `${bob}?.closest("li").textContent.includes("Blocked")`);
+  await pick(page, bob, "Unblock");
+  await write(guest, "friends again");
+  await says(page, "friends again");
+  step("a blocked person is hidden, also after coming back, until they are not");
+
   await page.activate();
   await page.eval(`void (window.confirm = () => true)`);
   await press(page, "members");
@@ -710,6 +768,30 @@ try {
   await connect(guest, url(PUBLIC));
   await trouble(guest, "blocked");
   step("a blocked account gets no passes");
+
+  // A pretend device with only her passkey, as nobody could choose one.
+  await firefox.newKey();
+  await browser.activate();
+  await browser.navigate("about:blank");
+  await browser.navigate(manage("recover", "Ann", "--url", accounts).match(/http\S+/)[0]);
+  await shows(browser, "start");
+  await press(browser, "go");
+  await shows(browser, "account");
+  await browser.navigate("about:blank");
+  await browser.navigate(`${accounts}/#delete`);
+  await signIn(browser);
+  await shows(browser, "deletion");
+  await shot(browser, "account-deletion");
+  const confirm = (name) => browser.eval(`(() => {
+    document.getElementById("confirmation").value = ${JSON.stringify(name)};
+    document.getElementById("delete").requestSubmit();
+  })()`);
+  await confirm("Bob");
+  await trouble(browser, "not the name of your account");
+  await confirm("@ann");
+  await shows(browser, "deleted");
+  assert.doesNotMatch(manage("list"), /Ann/);
+  step("a person deletes their account");
   console.log("PASS");
 } catch (error) {
   console.error(error);

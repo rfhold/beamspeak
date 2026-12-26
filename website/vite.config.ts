@@ -5,7 +5,7 @@ export default defineConfig({
   plugins: [cloudflare()],
   build: {
     rolldownOptions: {
-      input: ['index.html', 'privacy.html', 'support.html'],
+      input: ['index.html', 'privacy.html', 'support.html', 'terms.html'],
     },
   },
 })

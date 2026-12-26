@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use beamspeak_core::{Entry, name_hue};
+use beamspeak_core::{Entry, Erase, State, hex, name_hue};
 
 /// Older ones can be loaded again.
 const MAX_ROWS: usize = 1000;
@@ -22,6 +22,12 @@ pub struct Line {
     pub heading: bool,
     /// Whether it mentions the user.
     pub mentions_me: bool,
+    /// For [`crate::Phone::erase`] and [`crate::Phone::report`].
+    pub number: u64,
+    /// Who wrote it, if the user can block and report them. Or else empty.
+    pub author: String,
+    /// Whether the user may delete it for everyone.
+    pub may_erase: bool,
 }
 
 #[derive(Default)]
@@ -46,11 +52,20 @@ impl Log {
         }
     }
 
+    /// Returns whether anything was there to remove.
+    pub fn erase(&mut self, erase: &Erase, server: &str, channel: &str) -> bool {
+        let before = self.rows.len();
+        let covers = |entry: &Entry| erase.covers(server, channel, entry);
+        self.rows.retain(|(_, entry)| !covers(entry));
+        self.rows.len() < before
+    }
+
     pub fn is_full(&self) -> bool {
         self.rows.len() >= MAX_ROWS
     }
 
-    pub fn lines(&self) -> Vec<Line> {
+    /// As the user of `state` sees them.
+    pub fn lines(&self, state: &State) -> Vec<Line> {
         let mut above: Option<&Entry> = None;
         let line = |(id, entry): &'_ (i64, Entry), heading| match entry.clone() {
             Entry::Message {
@@ -58,6 +73,8 @@ impl Log {
                 text,
                 timestamp_ms,
                 mentions,
+                number,
+                user,
             } => Line {
                 id: *id,
                 hue: name_hue(&name),
@@ -66,6 +83,9 @@ impl Log {
                 time_ms: timestamp_ms,
                 heading,
                 mentions_me: mentions.is_some(),
+                number,
+                author: known(state, &user),
+                may_erase: state.may_erase(entry),
             },
             Entry::Notice(text) => Line {
                 id: *id,
@@ -75,6 +95,9 @@ impl Log {
                 time_ms: 0,
                 heading: false,
                 mentions_me: false,
+                number: 0,
+                author: String::new(),
+                may_erase: false,
             },
         };
         let mut lines = Vec::with_capacity(self.rows.len());
@@ -87,8 +110,19 @@ impl Log {
     }
 }
 
+/// What to call this user in [`crate::Phone::block`], or nothing if that is the
+/// user of the app, or unknown.
+pub fn known(state: &State, user: &[u8; 32]) -> String {
+    match state.is_other(user) {
+        true => hex(user),
+        false => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use beamspeak_core::{Identity, Session};
+
     use super::*;
 
     #[test]
@@ -98,23 +132,43 @@ mod tests {
             text: text.into(),
             timestamp_ms,
             mentions: None,
+            number: timestamp_ms as u64 / 1000,
+            user: [1; 32],
         };
+        let session = Session::new(Identity::from_seed([7; 32]), None);
+        let state = session.state();
         let mut log = Log::default();
         log.add(said("two", 2_000), false);
         log.add(said("three", 3_000), false);
         let id = |log: &Log, text: &str| {
-            let lines = log.lines();
+            let lines = log.lines(state);
             lines.iter().find(|it| it.text == text).unwrap().id
         };
         let two = id(&log, "two");
         log.add(said("one", 1_000), true);
         assert_eq!(id(&log, "two"), two);
-        let lines = log.lines();
+        let lines = log.lines(state);
         let texts: Vec<_> = lines.iter().map(|it| (&*it.text, it.heading)).collect();
         assert_eq!(texts, [("one", true), ("two", false), ("three", false)]);
+        assert_eq!(
+            (&*lines[0].author, lines[0].may_erase),
+            (&*hex(&[1; 32]), false)
+        );
+
+        let erase = Erase::Message {
+            server: "a".into(),
+            channel: "lobby".into(),
+            number: 1,
+        };
+        assert!(!log.erase(&erase, "a", "music"));
+        assert!(log.erase(&erase, "a", "lobby"));
+        let lines = log.lines(state);
+        assert_eq!((&*lines[0].text, lines[0].heading), ("two", true));
+        assert!(log.erase(&Erase::Author([1; 32]), "a", "lobby"));
+        assert!(log.lines(state).is_empty());
         for number in 0..2 * MAX_ROWS {
             log.add(Entry::Notice(number.to_string()), false);
         }
-        assert_eq!(log.lines().len(), MAX_ROWS);
+        assert_eq!(log.lines(state).len(), MAX_ROWS);
     }
 }

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use beamspeak_core::{Entry, Identity, Member, Status};
+use beamspeak_core::{Entry, Identity, Member, Status, Talk};
 use beamspeak_native::synthetic::ToneAudio;
 use beamspeak_native::{Config, Engine};
 use beamspeak_voice::proximity::{Falloff, Pose};
@@ -96,7 +96,7 @@ async fn main() -> Result<()> {
                     let (hz, left, right) = (heard.hz, heard.left, heard.right);
                     println!("heard hz={hz:.1} left={left:.4} right={right:.4}");
                 }
-                Some(chat) = engine.chat.recv() => match chat.entry {
+                Some(Talk::Chat(chat)) = engine.chat.recv() => match chat.entry {
                     Entry::Message { name, text, .. } => println!("chat {name}: {text}"),
                     Entry::Notice(text) => println!("notice {text}"),
                 },

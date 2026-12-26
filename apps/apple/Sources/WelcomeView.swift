@@ -16,6 +16,11 @@ struct WelcomeView: View {
                     Field("Your name (optional)", text: $alias)
                     Field("Server address or invite link", text: $server) { connect(server) }.keyboardType(.URL)
                     Button("Connect") { connect(server) }.buttonStyle(MainButton(wide: true)).disabled(address.isEmpty)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("By connecting you agree to the terms, which do not tolerate abuse.").font(.small)
+                            .foregroundStyle(Color.muted)
+                        RulesView()
+                    }
                     if let trouble = model.screen.trouble { Text(trouble).foregroundStyle(Color.failed) }
                     if model.screen.recent.count > 1 { recent }
                 }

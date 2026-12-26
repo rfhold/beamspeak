@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use beamspeak_core::{Earlier, Entry, Identity, Limit, Status, hex};
+use beamspeak_core::{Earlier, Entry, Identity, Limit, Status, Talk, hex};
 use beamspeak_native::synthetic::ToneAudio;
 use beamspeak_native::{Config, Engine};
 use beamspeak_voice::vad::VoiceGate;
@@ -73,7 +73,7 @@ async fn main() -> Result<()> {
                     engine.update(move |client| client.say(&text));
                 }
             }
-            Some(chat) = engine.chat.recv() => if let Some(number) = number(chat.entry) {
+            Some(Talk::Chat(chat)) = engine.chat.recv() => if let Some(number) = number(chat.entry) {
                 let gap = last.elapsed().as_secs_f32();
                 if gap > 1.0 {
                     println!("nothing for {gap:.1} s before {number}");
@@ -98,7 +98,7 @@ async fn main() -> Result<()> {
     let collect = async {
         while kept.front() != seen.first() {
             tokio::select! {
-                Some(chat) = late.chat.recv() => {
+                Some(Talk::Chat(chat)) = late.chat.recv() => {
                     if let Some(number) = number(chat.entry) {
                         if chat.earlier { kept.push_front(number) } else { kept.push_back(number) }
                     }

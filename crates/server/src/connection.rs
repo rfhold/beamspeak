@@ -259,6 +259,7 @@ async fn login(
         user: user.to_vec().into(),
         handle: handle.clone(),
         inbox,
+        is_owner: shared.config.is_owner(&user),
     };
     outbox.send(request_id, Body::SessionReady(ready));
     let voice_id = shared.last_voice_id.fetch_add(1, Ordering::Relaxed) + 1;
@@ -266,8 +267,14 @@ async fn login(
     member.handle = handle;
     let is_owner = shared.config.is_owner(&user);
     shared.hub.lock().unwrap().connect(&member, is_owner);
+    let talker = Talker { member, shared };
+    match talker.block_list().await {
+        Ok(Some(list)) => outbox.send(0, Body::BlockList(list)),
+        Ok(None) => {}
+        Err(err) => eprintln!("cannot tell whom someone has blocked: {err:#}"),
+    }
     Ok(Some(Client {
-        talker: Talker { member, shared },
+        talker,
         scopes: BTreeSet::new(),
         people: HashMap::new(),
         voice_scope: None,
@@ -420,6 +427,14 @@ impl Client {
             Body::DirectRead(pb::DirectRead { scope, number }) => {
                 self.talker.read(&scope, number).await?;
             }
+            Body::TextErase(pb::TextErase { scope, number }) => {
+                self.check_there(&scope)?;
+                self.talker.erase(&scope, number).await?;
+            }
+            Body::Block(pb::Block { user, blocked }) => {
+                self.talker.block(parse_user(&user)?, blocked).await?;
+            }
+            Body::Report(report) => self.talker.report(report).await?,
             Body::KeepPublish(update) => {
                 self.check_there(&update.scope)?;
                 self.talker.keep(update).await?;
@@ -459,6 +474,7 @@ impl Client {
                         "that alias is too long or has odd characters",
                     );
                 }
+                shared.config.check_words(&alias)?;
                 self.talker.member.alias = alias;
                 for scope in &self.scopes {
                     hub.rename(scope, id, &self.talker.member.alias);
@@ -506,6 +522,11 @@ impl Client {
             }
             Body::UtterancePublish(update) => {
                 check_text(&update.text)?;
+                match shared.config.check_words(&update.text) {
+                    // Nobody types captions, so there is nothing to correct.
+                    Err(_) if update.spoken => return Ok(()),
+                    result => result?,
+                }
                 hub.utter(update, id, shared.config.range())
             }
             Body::RtcSignal(signal) => hub.pass_on(&self.scopes, id, signal),
@@ -608,9 +629,7 @@ impl Client {
     /// Their connections end by themselves, at the next check.
     async fn remove(&self, user: &[u8]) -> Result<(), Refusal> {
         let members = self.members()?;
-        let Ok(user) = <[u8; 32]>::try_from(user) else {
-            return refuse("invalid_user", "that is not a user");
-        };
+        let user = parse_user(user)?;
         if self.talker.shared.config.is_owner(&user) {
             return refuse("not_allowed", "owners cannot be removed");
         }
@@ -743,6 +762,13 @@ impl Client {
         };
         self.talker.member.outbox.send(0, Body::RtcSignal(answer));
         Ok(())
+    }
+}
+
+pub fn parse_user(user: &[u8]) -> Result<[u8; 32], Refusal> {
+    match user.try_into() {
+        Ok(user) => Ok(user),
+        Err(_) => refuse("invalid_user", "that is not a user"),
     }
 }
 

@@ -17,12 +17,15 @@ use gpui_kit::{
 use crate::app::{BeamSpeak, Removal};
 use crate::assets::Glyph;
 use crate::log::{Log, Row};
+use crate::matter::{Matter, dots, options};
 use crate::mention::Mentions;
 use crate::people::avatar;
 use crate::theme::{bright, name_color, system, you};
 
 /// As high as the field beside it while that has one line.
 const SEND_SIZE: f32 = 36.75;
+/// The group of everything about one message.
+const ROW: &str = "message";
 
 impl BeamSpeak {
     pub(crate) fn chat(
@@ -78,6 +81,7 @@ impl BeamSpeak {
             .children(self.trouble(troubled, cx))
             .child(div().flex_1().min_h_0().children(self.messages(state, cx)))
             .children(captions(state, cx))
+            .children(self.question(cx))
             .child(self.composer(state, cx))
     }
 
@@ -170,7 +174,23 @@ impl BeamSpeak {
                 this.load_earlier();
             }
             let row = this.logs.get(&place).and_then(|log| Log::get(log, index));
-            row.map_or_else(|| div().into_any_element(), |row| draw(row, cx))
+            let matter = this.in_view().zip(row);
+            let matter = matter.and_then(|(state, row)| Matter::message(state, &row.entry));
+            let this = cx.entity();
+            row.map_or_else(
+                || div().into_any_element(),
+                |row| {
+                    let options = matter.map(|matter| {
+                        // Opacity, as the menu has to stay without the pointer.
+                        let icon = div().opacity(0.).child(dots());
+                        let icon = icon.group_hover(ROW, |icon| icon.opacity(1.));
+                        let label = format!("Options for what {} wrote", matter.0.name);
+                        let id = format!("options-{}", row.id).into();
+                        options(id, label, icon, matter, this).into_any_element()
+                    });
+                    draw(row, options, cx)
+                },
+            )
         });
         let list = MessageScroller::new("messages", log.scroller.clone(), row)
             .with_row_style(StyleRefinement::default().pb_0());
@@ -309,7 +329,7 @@ impl BeamSpeak {
     }
 }
 
-fn draw(row: &Row, cx: &App) -> AnyElement {
+fn draw(row: &Row, options: Option<AnyElement>, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let line = h_flex().w_full().items_start().px_2().gap_3();
     let (name, text, timestamp_ms, mentions) = match &row.entry {
@@ -318,6 +338,7 @@ fn draw(row: &Row, cx: &App) -> AnyElement {
             text,
             timestamp_ms,
             mentions,
+            ..
         } => (name, text, *timestamp_ms, mentions),
         Entry::Notice(text) => {
             return line
@@ -356,7 +377,8 @@ fn draw(row: &Row, cx: &App) -> AnyElement {
         .flex_none()
         .w(px(34.))
         .when(row.heading, |side| side.child(avatar(&author, px(26.), cx)));
-    line.when(row.heading, |line| line.pt_3())
+    line.group(ROW)
+        .when(row.heading, |line| line.pt_3())
         .py_0p5()
         .child(side)
         .child(
@@ -369,6 +391,7 @@ fn draw(row: &Row, cx: &App) -> AnyElement {
                     Some(text) => body.child(markdown(row.id, text, mentions.clone())),
                 }),
         )
+        .children(options)
         .when(mentions.is_some(), |line| {
             let bar = div().absolute().left_0().top_0().bottom_0();
             line.relative()

@@ -21,7 +21,7 @@ use wasm_bindgen::prelude::*;
 use web_sys::{Document, Window};
 
 pub use engine::{Config, Engine};
-pub use identity::{load_alias, load_identity, parse_hex, save_alias};
+pub use identity::{load_alias, load_identity, save_alias};
 pub use sign_in::{SignIn, gave_up, leave, returned};
 pub use standing::{Standing, look_up};
 

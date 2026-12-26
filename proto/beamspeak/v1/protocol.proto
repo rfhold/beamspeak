@@ -50,6 +50,10 @@ message Envelope {
     DirectList direct_list = 50;
     DirectRead direct_read = 51;
     DirectCall direct_call = 52;
+    TextErase text_erase = 53;
+    Block block = 54;
+    BlockList block_list = 55;
+    Report report = 56;
   }
 }
 
@@ -160,6 +164,8 @@ message SessionReady {
   // The scope with messages that mention the recipient. Only they can enter it.
   // Empty without a handle.
   string inbox = 8;
+  // Whether this user may erase what others wrote in channels.
+  bool is_owner = 9;
 }
 
 // Someone who can be mentioned as "@" and their handle.
@@ -312,6 +318,49 @@ message TextEvent {
   string handle = 10;
   // The scope where it was said, if this is a copy for someone it mentions.
   string origin = 11;
+  // It was erased. Only its scope, number and times are left. Sent again like
+  // this to everyone who may have it.
+  bool erased = 12;
+}
+
+// Erases a message that a scope keeps, which the sender must be in: their own,
+// or in a channel any if they own the server.
+message TextErase {
+  string scope = 1;
+  uint64 number = 2;
+}
+
+// Has the server remember that the sender wants nothing to do with a user or
+// their agents. They cannot begin private conversations with the sender or
+// reach them by mentions any more. Clients hide what else they say, and nobody
+// is told.
+message Block {
+  // As in PresenceEvent.
+  bytes user = 1;
+  // False to take it back.
+  bool blocked = 2;
+}
+
+// Everyone whom the recipient has blocked. Sent after SessionReady, and to all
+// of their connections after a change.
+message BlockList {
+  // The handle is empty for those without one.
+  repeated Person people = 1;
+}
+
+// Tells the server's owners about a message or a person, in the sender's
+// conversation with them.
+message Report {
+  // Where it happened.
+  string scope = 1;
+  // The message, if it was kept.
+  uint64 number = 2;
+  // Whom it is about, as in PresenceEvent. Not needed with a number.
+  bytes user = 3;
+  // What they said, if that was not kept.
+  string text = 4;
+  // What is wrong with it, in the sender's words. May be empty.
+  string reason = 5;
 }
 
 // Decides which messages a scope keeps, for owners of the server, or for those

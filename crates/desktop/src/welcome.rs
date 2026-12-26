@@ -4,7 +4,7 @@ use beamspeak_core::parse_server;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{ActiveTheme, Disableable, IconNamed, Sizable, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, IconNamed, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Div, TestSupportExt, div, px, svg};
 
@@ -15,6 +15,15 @@ use crate::theme::you;
 
 const DIRECT_VOICE: &str = "Only matters on servers that do not relay voice. \
                             There, others in voice can see your IP address.";
+
+fn page(name: &'static str, url: &'static str) -> impl IntoElement {
+    div()
+        .id(name)
+        .cursor_pointer()
+        .underline()
+        .child(name)
+        .on_click(move |_, _, cx| cx.open_url(url))
+}
 
 impl BeamSpeak {
     pub(crate) fn welcome(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -80,6 +89,18 @@ impl BeamSpeak {
                     .text_color(theme.danger)
                     .child(format!("Cannot connect: {problem}"))
             }))
+            .child(
+                v_flex()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("By connecting you agree to the terms, which do not tolerate abuse.")
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(page("Terms", "https://beamspeak.io/terms.html"))
+                            .child(page("Privacy", "https://beamspeak.io/privacy.html")),
+                    ),
+            )
             .children(self.recent(cx));
         v_flex()
             .size_full()

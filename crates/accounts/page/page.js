@@ -5,6 +5,7 @@ history.replaceState(null, "", location.pathname);
 const recovery = wanted.get("recover") ?? undefined;
 const linking = wanted.has("key");
 const request = wanted.get("agent");
+let leaving = wanted.has("delete");
 let session;
 // Whether the account has a name that is only theirs.
 let named = true;
@@ -89,6 +90,7 @@ async function register(name = "") {
 async function goOn() {
   if (!named) return chooseName("");
   if (request) return askConsent();
+  if (leaving) return askDeletion();
   if (!linking) return showAccount();
   const { go } = await call("approve", {
     session,
@@ -130,6 +132,14 @@ function chooseName(current) {
   get("new-name").value = current;
   show("naming");
   get("new-name").focus();
+}
+
+async function askDeletion() {
+  const { name } = await call("account", { session });
+  get("leaving").textContent = `@${name}`;
+  get("confirmation").value = "";
+  show("deletion");
+  get("confirmation").focus();
 }
 
 async function showAccount() {
@@ -257,6 +267,16 @@ listen(get("deny"), "click", async () => {
   const { go } = await call("agents/deny", { request });
   location.replace(go);
 });
+listen(get("leave"), "click", askDeletion);
+listen(get("stay"), "click", async () => {
+  leaving = false;
+  await showAccount();
+});
+listen(get("delete"), "submit", async () => {
+  await call("delete", { session, name: get("confirmation").value.trim().replace(/^@/, "") });
+  session = undefined;
+  show("deleted");
+});
 listen(get("change-name"), "click", () => chooseName(get("who").textContent));
 listen(get("add"), "click", async () => {
   await register();
@@ -290,6 +310,7 @@ asked?.then(
   },
   (error) => (get("problem").textContent = error.message),
 );
+if (leaving) get("purpose").textContent = "Sign in to delete your account.";
 if (recovery) {
   get("purpose").textContent = "Make a passkey on this device to use your account here.";
   get("name").hidden = get("name-label").hidden = get("meaning").hidden = true;

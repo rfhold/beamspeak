@@ -193,6 +193,23 @@ impl Client {
             Command::CancelInvite(code) => {
                 self.update(move |session| session.cancel_invite(&code));
             }
+            Command::Block {
+                user,
+                name,
+                blocked,
+            } => self.update(move |client| client.block(user, &name, blocked)),
+            Command::Report {
+                channel,
+                user,
+                number,
+                text,
+                reason,
+            } => self.update(move |client| {
+                client.report(&channel, user, number, &text, &reason);
+            }),
+            Command::Erase { channel, number } => {
+                self.update(move |client| client.erase(&channel, number));
+            }
             Command::Invite(people) => self.update(move |session| session.create_invite(people)),
             Command::DismissInvite => self.update(|session| session.dismiss_invite()),
             Command::SetCaptions(on) => {
@@ -278,7 +295,7 @@ async fn news(engine: &mut Option<Engine>) -> Update {
     };
     loop {
         tokio::select! {
-            Some(chat) = engine.chat.recv() => return Update::Chat(chat),
+            Some(talk) = engine.chat.recv() => return Update::Talk(talk),
             Some(object) = engine.objects.recv() => {
                 if (&*object.scope, &*object.name) == (CHANNEL, LAYOUT)
                     && let Ok(layout) = Layout::parse(&object.value)

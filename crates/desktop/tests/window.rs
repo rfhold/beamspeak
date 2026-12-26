@@ -3,14 +3,14 @@
 use std::sync::Arc;
 
 use beamspeak_core::{
-    Chat, Direct, Earlier, Entry, Identity, Keep, Limit, MAX_TEXT_BYTES, OpenInvite, Person,
-    Roster, Session, State, Status,
+    Chat, Direct, Earlier, Entry, Erase, Identity, Keep, Limit, MAX_TEXT_BYTES, OpenInvite, Person,
+    Roster, Session, State, Status, Talk,
 };
 use beamspeak_desktop::{Command, Icons, Start, Update};
 use beamspeak_tower::Layout;
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{AnyWindowHandle, App, HeadlessAppContext, Window, px, size};
+use gpui_kit::{AnyWindowHandle, App, HeadlessAppContext, SharedString, Window, px, size};
 
 const HERE: &str = "ws://here";
 
@@ -75,7 +75,7 @@ impl Tester {
     }
 
     fn says(&mut self, text: &str) {
-        self.update(Update::Chat(chat(text)));
+        self.update(Update::Talk(Talk::Chat(chat(text))));
     }
 
     fn command(&mut self) -> Option<Command> {
@@ -107,6 +107,8 @@ fn chat(text: &str) -> Chat {
             text: text.into(),
             timestamp_ms: 0,
             mentions: None,
+            number: 3,
+            user: [3; 32],
         },
         earlier: false,
     }
@@ -337,7 +339,7 @@ fn hostile_messages_do_no_harm() {
 fn long_histories_stay_quick() {
     let mut tester = Tester::online();
     for i in 0..10_500 {
-        let update = Update::Chat(chat(&format!("**message** {i}")));
+        let update = Update::Talk(Talk::Chat(chat(&format!("**message** {i}"))));
         tester.updates.unbounded_send(update).unwrap();
     }
     tester.cx.run_until_parked();
@@ -564,11 +566,78 @@ fn earlier_messages_load_at_the_start() {
     assert_eq!(tester.command(), Some(Command::LoadEarlier));
     assert_eq!(tester.command(), None, "one request at a time");
     for index in 0..100 {
-        tester.update(Update::Chat(Chat {
+        tester.update(Update::Talk(Talk::Chat(Chat {
             earlier: true,
             ..chat(&format!("earlier {index}"))
-        }));
+        })));
     }
     tester.update(at(&more));
     assert_eq!(tester.command(), None, "the start is out of view");
+}
+
+#[test]
+fn messages_and_people_have_options() {
+    let mut tester = Tester::online();
+    let owner = State {
+        is_owner: true,
+        user: [7; 32],
+        ..state()
+    };
+    tester.update(at(&owner));
+    tester.says("rude");
+    // Copy, delete, report, block.
+    let choose = |tester: &mut Tester, down: usize| {
+        tester.act(|window, cx| window.click("options-1", cx));
+        for key in vec!["down"; down].into_iter().chain(["enter"]) {
+            tester.act(|window, cx| window.press(key, cx));
+        }
+    };
+    choose(&mut tester, 2);
+    tester.act(|window, cx| window.click("cancel", cx));
+    assert_eq!(tester.command(), None);
+    choose(&mut tester, 2);
+    tester.act(|window, cx| window.click("confirm", cx));
+    let erase = Command::Erase {
+        channel: "lobby".into(),
+        number: 3,
+    };
+    assert_eq!(tester.command(), Some(erase));
+    choose(&mut tester, 3);
+    tester.act(|window, cx| window.input("hurts", cx));
+    tester.act(|window, cx| window.click("confirm", cx));
+    let report = Command::Report {
+        channel: "lobby".into(),
+        user: [3; 32],
+        number: 3,
+        text: "rude".into(),
+        reason: "hurts".into(),
+    };
+    assert_eq!(tester.command(), Some(report));
+    choose(&mut tester, 4);
+    tester.act(|window, cx| window.click("confirm", cx));
+    let block = |blocked| Command::Block {
+        user: [3; 32],
+        name: "3fa1c2d4".into(),
+        blocked,
+    };
+    assert_eq!(tester.command(), Some(block(true)));
+
+    // Blocked people who are away are listed, to be unblocked.
+    tester.update(Update::Talk(Talk::Erase(Erase::Author([3; 32]))));
+    let blocking = State {
+        blocked: [([3; 32], "3fa1c2d4".into())].into(),
+        ..owner
+    };
+    tester.update(at(&blocking));
+    let rows = blocking
+        .groups()
+        .iter()
+        .map(|it| it.1.len() + 1)
+        .sum::<usize>();
+    let person = SharedString::from(format!("person-{}", rows + 1));
+    tester.act(|window, cx| window.click(person, cx));
+    for key in ["down", "down", "enter"] {
+        tester.act(|window, cx| window.press(key, cx));
+    }
+    assert_eq!(tester.command(), Some(block(false)));
 }

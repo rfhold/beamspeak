@@ -1,18 +1,22 @@
 //! Who can be mentioned and written to, and the conversations among them.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, ensure};
-use beamspeak_store::Store;
+use anyhow::{Context, Result, bail, ensure};
+use beamspeak_store::{ABSENT, ATTEMPTS, Store};
 use sha2::{Digest, Sha256};
 
 use crate::hex;
 
 pub const DIRECT: &str = "direct/";
-const INBOX: &str = "inbox/";
+pub const INBOX: &str = "inbox/";
 /// How many conversations to remember without asking the store.
 const MAX_KNOWN: usize = 1000;
+/// How many people one can block.
+const MAX_BLOCKED: usize = 500;
+/// What those are called whose account is gone.
+const NOBODY: &str = "(no account)";
 
 /// Someone with a handle: a person, or an agent of theirs.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -143,17 +147,86 @@ impl Directory {
         Ok(Some(principal))
     }
 
-    async fn name(&self, user: &[u8; 32]) -> Result<Option<String>> {
+    pub async fn name(&self, user: &[u8; 32]) -> Result<Option<String>> {
         self.text(&format!("person.{}", hex(user))).await
     }
 
     /// What they are called now.
     pub async fn handle(&self, principal: &Principal) -> Result<String> {
-        let name = self.name(&principal.user).await?.unwrap_or_default();
+        let Some(name) = self.name(&principal.user).await? else {
+            return Ok(NOBODY.into());
+        };
         Ok(match &principal.agent {
             Some(agent) => format!("{name}/{agent}"),
             None => name,
         })
+    }
+
+    /// Whom a user has blocked.
+    pub async fn blocked(&self, user: &[u8; 32]) -> Result<BTreeSet<[u8; 32]>> {
+        let list = self.text(&format!("block.{}", hex(user))).await?;
+        let list = list.unwrap_or_default();
+        Ok(list.split_whitespace().filter_map(parse_user).collect())
+    }
+
+    /// Returns whether there was room for one more.
+    pub async fn block(&self, user: &[u8; 32], other: &[u8; 32], blocked: bool) -> Result<bool> {
+        let key = format!("block.{}", hex(user));
+        for _ in 0..ATTEMPTS {
+            let revision = self.store.get(&key).await?;
+            let revision = revision.map_or(ABSENT, |it| it.revision);
+            let mut list = self.blocked(user).await?;
+            let changed = match blocked {
+                true => list.insert(*other),
+                false => list.remove(other),
+            };
+            if !changed {
+                return Ok(true);
+            }
+            if list.len() > MAX_BLOCKED {
+                return Ok(false);
+            }
+            let list: Vec<_> = list.iter().map(|it| hex(it)).collect();
+            let list = list.join(" ");
+            let put = self.store.put(&key, list.as_bytes(), revision, None);
+            if put.await?.is_some() {
+                return Ok(true);
+            }
+        }
+        bail!("{key} keeps changing")
+    }
+
+    async fn delete(&self, key: &str) -> Result<()> {
+        if let Some(entry) = self.store.get(key).await? {
+            self.store.delete(key, entry.revision).await?;
+        }
+        Ok(())
+    }
+
+    /// Forgets a user and their agents. Others keep their conversations.
+    pub async fn forget(&self, user: &[u8; 32]) -> Result<()> {
+        let id = hex(user);
+        for kind in ["agent", "talk"] {
+            let start = format!("{kind}.{id}");
+            for key in self.store.keys(kind).await? {
+                if key.starts_with(&start) {
+                    self.delete(&key).await?;
+                }
+            }
+        }
+        self.delete(&format!("block.{id}")).await?;
+        for key in self.store.keys("block").await? {
+            if let Some(other) = key.strip_prefix("block.").and_then(parse_user) {
+                self.block(&other, user, false).await?;
+            }
+        }
+        if let Some(name) = self.name(user).await? {
+            let handle = format!("handle.{}", name.to_ascii_lowercase());
+            if self.text(&handle).await?.as_ref() == Some(&id) {
+                self.delete(&handle).await?;
+            }
+        }
+        self.delete(&format!("person.{id}")).await
     }
 
     /// The conversation of these people, and whether it is new.
@@ -249,6 +322,39 @@ mod tests {
         directory.meet(&bob.user, "ann").await.unwrap();
         assert_eq!(directory.find("Ann").await.unwrap(), Some(bob));
         assert_eq!(directory.handle(&ann).await.unwrap(), "Anna");
+    }
+
+    #[tokio::test]
+    async fn blocked_and_forgotten_people() {
+        let store = Store::memory().unwrap();
+        let directory = Directory::new(store.clone());
+        let (ann, bob) = (Principal::person([1; 32]), Principal::person([2; 32]));
+        let agent = Principal {
+            agent: Some("scout".into()),
+            ..bob.clone()
+        };
+        directory.meet(&ann.user, "Ann").await.unwrap();
+        directory.meet(&bob.user, "Bob").await.unwrap();
+        directory.meet_agent(&agent).await.unwrap();
+        for _ in 0..2 {
+            directory.block(&ann.user, &bob.user, true).await.unwrap();
+        }
+        directory.block(&bob.user, &ann.user, true).await.unwrap();
+        let blocked = directory.blocked(&ann.user).await.unwrap();
+        assert_eq!(blocked, [bob.user].into());
+        directory.block(&ann.user, &[3; 32], true).await.unwrap();
+        directory.block(&ann.user, &[3; 32], false).await.unwrap();
+        let pair = vec![ann.clone(), agent.clone()];
+        let (scope, ..) = directory.open(pair).await.unwrap();
+
+        directory.forget(&bob.user).await.unwrap();
+        assert_eq!(directory.find("bob").await.unwrap(), None);
+        assert_eq!(directory.handle(&agent).await.unwrap(), NOBODY);
+        assert!(directory.blocked(&ann.user).await.unwrap().is_empty());
+        assert_eq!(directory.talks(&ann).await.unwrap(), [scope]);
+        let id = hex(&bob.user);
+        let keys = store.keys("").await.unwrap();
+        assert!(!keys.iter().any(|it| it.contains(&id)), "{keys:?}");
     }
 
     #[tokio::test]

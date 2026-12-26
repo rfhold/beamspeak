@@ -188,7 +188,7 @@ impl Agent {
             is_cut |= more && page.first().is_some_and(|it| it.timestamp_ms > since);
             missed.extend(page.into_iter().filter(|it| {
                 // Or it might answer itself for ever.
-                it.timestamp_ms > since && it.handle != self.0.member.handle
+                !it.erased && it.timestamp_ms > since && it.handle != self.0.member.handle
             }));
         }
         missed.sort_by_key(|it| it.timestamp_ms);

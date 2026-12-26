@@ -34,6 +34,8 @@ pub use store::{Account, Store, hex, parse_hex};
 
 /// How long a device that was signed out can stay on a server at most.
 const PASS_LIFETIME: Duration = Duration::from_secs(15 * 60);
+/// After this long, nobody can use a deleted account on any server.
+const DELETION_DELAY: Duration = Duration::from_secs(16 * 60);
 const CEREMONY_LIFETIME: Duration = Duration::from_secs(5 * 60);
 const SESSION_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const CODE_LIFETIME: Duration = Duration::from_secs(2 * 60);
@@ -145,6 +147,8 @@ pub fn app(config: Config, store: Store) -> Result<Router> {
         .route("/api/login/finish", post(finish_login))
         .route("/api/name", post(name))
         .route("/api/account", post(account))
+        .route("/api/delete", post(delete))
+        .route("/api/deleted", get(deleted))
         .route("/api/devices/add", post(add_device))
         .route("/api/passkeys/remove", post(remove_passkey))
         .route("/api/devices/remove", post(remove_device))
@@ -454,6 +458,30 @@ async fn account(State(service): Shared, Json(request): Json<Session>) -> Answer
         "devices": devices.collect::<Vec<_>>(),
         "servers": service.origins,
     })))
+}
+
+#[derive(Deserialize)]
+struct Delete {
+    session: String,
+    /// Typed once more, so that nobody does this by mistake.
+    name: String,
+}
+
+async fn delete(State(service): Shared, Json(request): Json<Delete>) -> Answer {
+    let account = service.account(&request.session).await?;
+    if !request.name.eq_ignore_ascii_case(&account.name) {
+        return Err(bad("that is not the name of your account"));
+    }
+    service.store.delete_account(&account.id).await?;
+    Ok(Json(json!({})))
+}
+
+/// Tells servers whose messages they have to erase. The ids say nothing to
+/// anyone who does not know them already.
+async fn deleted(State(service): Shared) -> Answer {
+    let end = SystemTime::now() - DELETION_DELAY;
+    let accounts = service.store.deleted(end).await?;
+    Ok(Json(json!({ "accounts": accounts })))
 }
 
 /// A link for making a passkey on another device, also as a picture for its

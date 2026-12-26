@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use beamspeak_core::{
     Chat, Direct, Entry, Identity, Keep, Limit, Member, OpenInvite, Person, Roster, Session, State,
-    Status,
+    Status, Talk,
 };
 use beamspeak_desktop::{Icons, Start, Update};
 use beamspeak_tower::Layout;
@@ -105,6 +105,8 @@ fn main() -> gpui_kit::Result<()> {
         ("voice", 1080., Some(state.clone())),
         ("quiet", 1080., Some(quiet)),
         ("limits", 1080., Some(state.clone())),
+        ("reporting", 1080., Some(state.clone())),
+        ("options", 1080., Some(state.clone())),
         ("mentions", 1080., Some(state.clone())),
         ("private", 1080., Some(state.clone())),
         ("offline", 640., Some(offline)),
@@ -235,15 +237,17 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
                 text: text.into(),
                 timestamp_ms: 1_800_000_000_000 + index * 60_000,
                 mentions: text.contains("**@robin").then(|| "Robin".into()),
+                number: 1,
+                user: [1; 32],
             };
             let channel = channel.into();
             let server = server.clone();
-            let _ = updates.unbounded_send(Update::Chat(Chat {
+            let _ = updates.unbounded_send(Update::Talk(Talk::Chat(Chat {
                 server,
                 channel,
                 entry,
                 earlier: false,
-            }));
+            })));
         }
     }
     cx.run_until_parked();
@@ -255,6 +259,19 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
     if path.ends_with("limits.png") {
         cx.run_until_parked();
         cx.update_window(window, |_, window, cx| window.click("keep", cx))?;
+    }
+    if path.ends_with("options.png") || path.ends_with("reporting.png") {
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("options-7", cx);
+            window.render_frame(cx);
+            if path.ends_with("reporting.png") {
+                window.press("down", cx);
+                window.press("down", cx);
+                window.press("enter", cx);
+            }
+        })?;
     }
     if path.ends_with("moving.png") {
         cx.run_until_parked();

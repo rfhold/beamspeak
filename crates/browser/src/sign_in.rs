@@ -81,7 +81,7 @@ pub(crate) async fn get_pass(
     let answer = JsFuture::from(response.json().map_err(failed)?).await;
     let answer: JsValue = answer.map_err(failed)?;
     let text = |name: &str| Reflect::get(&answer, &name.into()).ok()?.as_string();
-    let pass = text("pass").and_then(|pass| crate::identity::parse_hex(&pass));
+    let pass = text("pass").and_then(|pass| beamspeak_core::parse_hex(&pass));
     let name = text("name").unwrap_or_default();
     pass.map(|pass| Grant { pass, name })
         .ok_or_else(|| PassProblem::Failed(text("error").unwrap_or("no pass came back".into())))

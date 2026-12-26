@@ -66,6 +66,23 @@
     <h2>Agents</h2>
     <ul id="agents"></ul>
     <p class="hint">Programs that act for you through MCP. One that you remove leaves within 15 minutes.</p>
+    <h2>Delete account</h2>
+    <button id="leave">Delete this account</button>
+  </section>
+
+  <section id="deletion" hidden>
+    <p>This deletes the account <strong id="leaving"></strong> for good, with its passkeys, devices and agents. Your name is free for others at once.</p>
+    <p>Servers of this account service erase your messages, your membership and what they know about you within an hour, or when they run again.</p>
+    <form id="delete">
+      <label for="confirmation">Type the name of your account to confirm.</label>
+      <input id="confirmation" maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false">
+      <button class="danger">Delete my account</button>
+    </form>
+    <button id="stay">Keep it</button>
+  </section>
+
+  <section id="deleted" hidden>
+    <p>Your account is deleted. You can also remove its passkey from your password manager, as it does not work any more.</p>
   </section>
 
   <p id="problem" role="alert"></p>

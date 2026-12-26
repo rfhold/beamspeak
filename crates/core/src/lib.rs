@@ -20,10 +20,10 @@ pub use beamspeak_protocol::{
     open_mention,
 };
 pub use client::{Client, Destination, Guest, voice_number};
-pub use identity::{Identity, hex};
+pub use identity::{Identity, hex, parse_hex};
 pub use invite::{parse_server, put_first};
 pub use markdown::{MENTION, is_web, link_mentions, markdown};
-pub use session::{Call, Chat, Entry, Object, Output, Session, TICK};
+pub use session::{Call, Chat, Entry, Erase, Object, Output, Session, TICK, Talk};
 pub use state::{
     Direct, Earlier, Keep, Limit, Link, LinkPhase, Member, NAME_DOTS, OpenInvite, Person, Remark,
     Roster, State, Status, Suggestion, glint, is_direct, name_dots, name_hue, voice_level,

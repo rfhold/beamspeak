@@ -4,6 +4,7 @@
 
 #![cfg(target_arch = "wasm32")]
 
+mod actions;
 mod app;
 mod dom;
 mod markdown;

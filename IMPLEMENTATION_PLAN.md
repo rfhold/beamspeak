@@ -97,6 +97,15 @@ is a SQLite file, or a bucket in NATS JetStream for several machines.
   special case.
 - **Clients name the conversation they write to**, never just "the one in view",
   so that private words cannot land in a channel.
+- **An erased message leaves its number**, since numbers have no gaps. Everyone
+  gets the empty message, and clients remove what they show under that number.
+- **Deleted accounts are listed by the account service** once their last passes
+  have run out, by their random ids alone. Each server asks for the list, erases
+  what it has of them, and notes that this is done. So it also happens on servers
+  that were away at the time.
+- **Clients hide blocked people themselves**, as the server passes voice on
+  without knowing who listens. The server only remembers the list, and keeps
+  blocked people from beginning conversations.
 - **What someone has read is kept by the server**, so it is the same on all their
   devices.
 - **In 3D a call does not end voice nearby**: whoever stands next to someone on
@@ -329,6 +338,7 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 | The store, alike on SQLite and three NATS servers | `scripts/test-nats.sh` |
 | No confirmed write is lost when the leading NATS server is killed | `scripts/test-failover.sh` |
 | Kept messages: pages, limits, catching up, who may change what | `crates/server/src/history.rs`, `crates/server/tests/server.rs`, `crates/core/src/session.rs`, `tests/browser/accounts.mjs`, `crates/desktop/tests/window.rs` |
+| Deleting messages, reports, blocking, refused words, and that nothing is left of deleted accounts | `crates/server/tests/server.rs`, `crates/accounts/src/store.rs`, `crates/core/src/client.rs`, `crates/desktop/tests/window.rs`, `tests/browser/accounts.mjs` |
 | Private conversations and mentions: who may read them, and that they last | `crates/server/src/people.rs`, `crates/server/tests/server.rs` |
 | Mentions stand out, mark other channels, and are completed while typing | `crates/core/src/session.rs`, `crates/desktop/tests/window.rs`, `tests/browser/accounts.mjs` |
 | Private conversations: what is unread, calls, and the phone in 3D | `crates/server/tests/server.rs`, `crates/core/src/client.rs`, `crates/desktop/tests/window.rs`, `tests/browser/accounts.mjs` |
@@ -351,7 +361,7 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 | The tower in Firefox: voice through the home server, lift, walking to a room, owners dragging servers | `tests/browser/tower.mjs` |
 | Captions: pauses, long speech, failures | `crates/native/src/captions.rs` |
 | What the phone apps show and do: rooms, messages, voice both ways, captions, recent servers | `crates/phone/tests/app.rs` |
-| The iPhone app: connecting, writing, joining voice, messages above the keyboard | `apps/apple/scripts/test.sh` |
+| The iPhone app: connecting, writing, joining voice, messages above the keyboard, asking for a report, blocking | `apps/apple/scripts/test.sh` |
 | Recorded speech to captions, through the desktop client | `scripts/test-captions.sh` |
 | The desktop window: buttons, keys, narrow sizes, hostile Markdown, 10,000 messages | `crates/desktop/tests/window.rs` |
 | Desktop client with sound devices (virtual) | `scripts/test-desktop-client.sh` |
@@ -379,9 +389,10 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 - No measurements of latency or capacity of the mesh.
 - No security review.
 - The Android app was tried by hand in an emulator with Android 16, with its own
-  speech recognition: no real phone, Bluetooth headset or other speech service.
+  speech recognition: no real phone, Bluetooth headset or other speech service,
+  and no signing in or deleting an account from there.
 - The app for iPhones was tried in a simulator, writing and joining voice without a
-  microphone: no sound, captions, signing in or real phone.
+  microphone: no sound, captions, signing in, deleting an account or real phone.
 - Captions were tested with one 8 second recording, not with real microphones.
 - Disconnecting waits for a speech model that is still loading.
 - The relay limits voices by distance without knowing the tower's walls, so

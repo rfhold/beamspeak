@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
-use beamspeak_core::{Entry, is_direct};
+use beamspeak_core::{Entry, Talk, is_direct};
 use bevy::prelude::*;
 
 use crate::hud::{Action, button, panel, show_face};
@@ -256,7 +256,20 @@ fn place(
 }
 
 fn receive(mut client: NonSendMut<Client>, mut phone: ResMut<Phone>, mut typing: ResMut<Typing>) {
-    while let Ok(chat) = client.0.chat.try_recv() {
+    while let Ok(talk) = client.0.chat.try_recv() {
+        let chat = match talk {
+            Talk::Chat(chat) => chat,
+            Talk::Erase(erase) => {
+                // Only the host's conversations are here.
+                let host = client.0.phone.borrow().as_ref().map(|it| it.server.clone());
+                let host = host.unwrap_or_default();
+                for (scope, messages) in &mut phone.messages {
+                    messages.retain(|entry| !erase.covers(&host, scope, entry));
+                }
+                phone.version += 1;
+                continue;
+            }
+        };
         if is_direct(&chat.channel) {
             let messages = phone.messages.entry(chat.channel).or_default();
             if !chat.earlier {

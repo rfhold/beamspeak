@@ -39,6 +39,12 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// The opposite of [`hex`].
+pub fn parse_hex(text: &str) -> Option<Vec<u8>> {
+    let byte = |i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok();
+    (0..text.len()).step_by(2).map(byte).collect()
+}
+
 /// A short display name for a public key. Easy to imitate, so not proof of
 /// who someone is.
 pub(crate) fn name(public_key: &[u8]) -> String {

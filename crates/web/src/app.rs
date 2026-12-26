@@ -4,16 +4,19 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use beamspeak_browser::{
-    Config, Engine, SignIn, Standing, leave, load_alias, load_identity, look_up, parse_hex,
-    returned, save_alias, window,
+    Config, Engine, SignIn, Standing, leave, load_alias, load_identity, look_up, returned,
+    save_alias, window,
 };
-use beamspeak_core::{Client, Identity, Status, TICK, hex, is_direct, parse_server};
+use beamspeak_core::{
+    Client, Identity, Status, TICK, Talk, hex, is_direct, parse_hex, parse_server,
+};
 use beamspeak_tower::{CHANNEL, LAYOUT, Layout};
 use gloo_timers::callback::{Interval, Timeout};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{Element, Event, HtmlInputElement, KeyboardEvent};
 
+use crate::actions::{self, Action};
 use crate::dom::{get, listen, set_text};
 use crate::page::{self, Page, View};
 use crate::{mention, menu};
@@ -169,6 +172,8 @@ impl Handle {
         on("text", "click", |_| mention::hide());
         on("text", "blur", |_| mention::hide());
         let app = self.clone();
+        actions::on_choose(move |action| app.act(action));
+        let app = self.clone();
         listen("mentions", "mousedown", move |event: Event| {
             // The message keeps the focus.
             event.prevent_default();
@@ -209,9 +214,15 @@ impl Handle {
             app.show_direct(&button.get_attribute("data-scope").unwrap_or_default());
         });
         on_button("people", |app, button| {
+            if button.has_attribute("data-user") {
+                return app.0.borrow_mut().page.offer_actions(button);
+            }
             app.write_to(&[button.get_attribute("data-handle").unwrap_or_default()]);
         });
-        on_button("logs", |app, _| {
+        on_button("logs", |app, button| {
+            if button.class_list().contains("more") {
+                return app.0.borrow_mut().page.offer_actions(button);
+            }
             app.update(|client| match client.phone() {
                 Some(_) => client.load_earlier_direct(),
                 None => client.load_earlier(),
@@ -429,6 +440,49 @@ impl Handle {
         page::focus("servers");
     }
 
+    /// Does what the user chose for the matter at hand, if they stand by it.
+    fn act(&self, action: Action) {
+        let matter = self.0.borrow().page.matter();
+        let Some(page::Matter {
+            channel,
+            name,
+            user,
+            number,
+            text,
+        }) = matter
+        else {
+            return;
+        };
+        let sure = |question: &str| window().confirm_with_message(question).unwrap_or(false);
+        match action {
+            Action::Copy => drop(page::copy(&text)),
+            Action::Report => {
+                let question = format!(
+                    "Report {name}? The owners of this server will see what this is about, and \
+                     who sent it. They can answer you in private.\n\nWhat is wrong? (optional)"
+                );
+                if let Ok(Some(reason)) = window().prompt_with_message(&question) {
+                    self.update(|client| client.report(&channel, user, number, &text, &reason));
+                }
+            }
+            Action::Block => {
+                let question = format!(
+                    "Block {name}? You will not see or hear them or their agents any more. They \
+                     are not told, and can still follow what you say in channels."
+                );
+                if sure(&question) {
+                    self.update(|client| client.block(user, &name, true));
+                }
+            }
+            Action::Unblock => self.update(|client| client.block(user, &name, false)),
+            Action::Delete => {
+                if sure("Delete this message for everyone?") {
+                    self.update(|client| client.erase(&channel, number));
+                }
+            }
+        }
+    }
+
     fn say(&self) {
         // As the user saw it: private words must never get into a channel.
         let private = self.0.borrow().page.is_private();
@@ -508,8 +562,11 @@ impl App {
                 engine.update(|client| client.keep_open(&urls));
             }
         }
-        while let Ok(chat) = engine.chat.try_recv() {
-            self.page.add_chat(chat);
+        while let Ok(talk) = engine.chat.try_recv() {
+            match talk {
+                Talk::Chat(chat) => self.page.add_chat(chat),
+                Talk::Erase(erase) => self.page.erase(&erase),
+            }
         }
         // Fails only without an engine.
         let changed = engine.state.has_changed().unwrap_or(false)

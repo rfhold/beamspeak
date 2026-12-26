@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use beamspeak_core::{Grant, PassProblem, sign_in_link};
+use beamspeak_core::{Grant, PassProblem, parse_hex, sign_in_link};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -114,11 +114,6 @@ pub fn get_pass(accounts: &str, key: &str, code: Option<&str>) -> Result<Grant, 
     let name = answer.name;
     pass.map(|pass| Grant { pass, name })
         .ok_or_else(|| PassProblem::Failed(answer.error.unwrap_or("no pass came back".into())))
-}
-
-fn parse_hex(text: &str) -> Option<Vec<u8>> {
-    let byte = |i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok();
-    (0..text.len()).step_by(2).map(byte).collect()
 }
 
 #[cfg(test)]

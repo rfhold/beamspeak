@@ -1,4 +1,4 @@
-use beamspeak_core::{Identity, clean_alias, hex};
+use beamspeak_core::{Identity, clean_alias, hex, parse_hex};
 
 use crate::{describe, window};
 
@@ -34,9 +34,4 @@ pub fn save_alias(alias: &str) {
         // Forgetting it would be no disaster.
         let _ = storage.set_item(ALIAS, alias);
     }
-}
-
-pub fn parse_hex(text: &str) -> Option<Vec<u8>> {
-    let byte = |i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok();
-    (0..text.len()).step_by(2).map(byte).collect()
 }

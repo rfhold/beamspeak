@@ -9,6 +9,7 @@
 
 mod agents;
 mod connection;
+mod forget;
 pub mod gateway;
 mod history;
 mod hub;
@@ -25,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
-use beamspeak_protocol::{IceServer, ObjectPublish};
+use beamspeak_protocol::{Body, IceServer, ObjectPublish, TextEvent};
 use beamspeak_relay::{Entrance, Relay};
 use beamspeak_store::{ABSENT, Store};
 use tokio::net::{TcpListener, TcpStream};
@@ -38,7 +39,7 @@ use history::Histories;
 use hub::Hub;
 use mcp::Bodies;
 pub use members::Members;
-use people::Directory;
+use people::{Directory, is_private};
 use trust::Admitted;
 pub use trust::Trust;
 
@@ -72,6 +73,8 @@ pub struct Config {
     pub store: Option<Store>,
     /// Users who may change every object.
     pub owners: HashSet<[u8; 32]>,
+    /// Words in lower case that nobody may use here.
+    pub refused_words: HashSet<String>,
     /// Asked before an object gets a new value, given its name and that, and
     /// about those from the store. An error prevents it. Otherwise this may return new
     /// [`gateway::Config::neighbors`].
@@ -159,6 +162,17 @@ impl Config {
         self.owners.contains(user) || self.members.as_ref().is_some_and(owns)
     }
 
+    fn check_words(&self, text: &str) -> Result<(), Refusal> {
+        let mut words = text.split(|it: char| !it.is_alphanumeric());
+        if words.any(|it| self.refused_words.contains(&it.to_lowercase())) {
+            return refuse(
+                "refused_word",
+                "this server does not allow one of those words",
+            );
+        }
+        Ok(())
+    }
+
     /// How far utterances carry between people with a position.
     fn range(&self) -> f32 {
         self.relay
@@ -191,6 +205,22 @@ struct Shared {
 }
 
 impl Shared {
+    /// Sends messages of one scope to everyone who may read it.
+    async fn announce(&self, scope: &str, news: Vec<TextEvent>) -> Result<()> {
+        let people = match &self.directory {
+            Some(directory) if is_private(scope) => Some(directory.people(scope).await?),
+            _ => None,
+        };
+        let hub = self.hub.lock().unwrap();
+        for event in news {
+            match &people {
+                Some(people) => hub.tell_people(people, Body::TextEvent(event)),
+                None => hub.say(event),
+            }
+        }
+        Ok(())
+    }
+
     /// Changes an object for everyone, if `id` may do that.
     async fn change_object(&self, update: ObjectPublish, id: &str) -> Result<(), Refusal> {
         let is_owner = |user: &[u8; 32]| self.config.is_owner(user);
@@ -286,6 +316,8 @@ impl Server {
     /// Serves until dropped, which disconnects everyone.
     pub async fn run(self) {
         let mut connections = JoinSet::new();
+        let mut chores = JoinSet::new();
+        chores.spawn(forget::run(Arc::clone(&self.shared)));
         loop {
             tokio::select! {
                 accepted = self.listener.accept() => match accepted {

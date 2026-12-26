@@ -18,6 +18,8 @@ const AGENT_LIFETIME: i64 = 90 * 24 * 60 * 60;
 /// How long the previous token of an agent still works, in seconds, because the
 /// answer with the new one may have been lost.
 const GRACE: i64 = 60;
+/// How long servers can learn that an account is gone.
+const DELETED_LIFETIME: Duration = Duration::from_secs(366 * 24 * 60 * 60);
 
 /// Everything about an account is one value, so that it changes all at once.
 /// Other values lead there from its name, passkeys, devices and recovery codes.
@@ -363,6 +365,46 @@ impl Store {
         })
         .await?;
         Ok(())
+    }
+
+    /// Deletes everything about an account. Its name is free again.
+    pub async fn delete_account(&self, id: &[u8; 32]) -> Result<()> {
+        for _ in 0..ATTEMPTS {
+            let Some((record, revision)) = self.load(id).await? else {
+                return Ok(());
+            };
+            // The account comes last, so that trying again finishes this.
+            let mut leads = record.leads();
+            leads.extend(name_key(&record.name));
+            let recovery = record.recovery.as_ref();
+            leads.extend(recovery.and_then(|it| recovery_key(&it.code).ok()));
+            for lead in leads {
+                self.unlead(&lead, id).await?;
+            }
+            let now = seconds(SystemTime::now()).to_string();
+            let mark = format!("deleted.{}", hex(id));
+            let lifetime = Some(DELETED_LIFETIME);
+            self.0.put(&mark, now.as_bytes(), ABSENT, lifetime).await?;
+            if self.0.delete(&account_key(id), revision).await? {
+                return Ok(());
+            }
+        }
+        bail!("an account keeps changing")
+    }
+
+    /// The ids of accounts that were deleted before `end`.
+    pub async fn deleted(&self, end: SystemTime) -> Result<Vec<String>> {
+        let mut deleted = Vec::new();
+        for key in self.0.keys("deleted").await? {
+            let Some(entry) = self.0.get(&key).await? else {
+                continue;
+            };
+            let time: i64 = std::str::from_utf8(&entry.value)?.parse()?;
+            if time < seconds(end) {
+                deleted.extend(key.strip_prefix("deleted.").map(String::from));
+            }
+        }
+        Ok(deleted)
     }
 
     pub async fn passkeys(&self, account: &[u8; 32]) -> Result<Vec<StoredPasskey>> {
@@ -722,6 +764,35 @@ mod tests {
         let too_late = now + Duration::from_secs(AGENT_LIFETIME as u64 + 1);
         assert_eq!(renew(&token, too_late).await, None);
         assert_eq!(renew("a.b.c", now).await, None);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_left_of_a_deleted_account() {
+        let (store, ann, bob) = store().await;
+        store.claim_names().await.unwrap();
+        store.link_device(&ann, &[9; 32], "Phone").await.unwrap();
+        store.link_device(&bob, &[8; 32], "Phone").await.unwrap();
+        let now = SystemTime::now();
+        let later = now + Duration::from_secs(60);
+        let code = store.add_recovery(&ann, later).await.unwrap();
+        let added = store.add_agent(&ann, "claude", "Claude", "app", "https://a/mcp");
+        let (_, token) = added.await.unwrap();
+
+        store.delete_account(&ann).await.unwrap();
+        store.delete_account(&ann).await.unwrap();
+        assert_eq!(store.account(&ann).await.unwrap(), None);
+        assert_eq!(store.device_account(&[9; 32]).await.unwrap(), None);
+        assert_eq!(store.recovery(&code, now).await.unwrap(), None);
+        assert_eq!(store.renew_agent(&token, "app", now).await.unwrap(), None);
+        for kind in ["account", "name", "device"] {
+            assert_eq!(store.0.keys(kind).await.unwrap().len(), 1, "only Bob's");
+        }
+        assert!(store.0.keys("recovery").await.unwrap().is_empty());
+        assert!(store.rename(&bob, "Ann").await.unwrap());
+
+        let hour = Duration::from_secs(60 * 60);
+        assert!(store.deleted(now - hour).await.unwrap().is_empty());
+        assert_eq!(store.deleted(later).await.unwrap(), [hex(&ann)]);
     }
 
     #[tokio::test]

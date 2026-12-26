@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use beamspeak_core::{
-    Call, Chat, Client, Grant, Guest, Identity, Object, Output, PassProblem, State, Status, TICK,
+    Call, Client, Grant, Guest, Identity, Object, Output, PassProblem, State, Status, TICK, Talk,
     hex, parse_server,
 };
 use beamspeak_voice::codec::Encoder;
@@ -59,7 +59,7 @@ pub struct Engine {
     pub phone: watch::Receiver<Option<State>>,
     /// See [`Client::call`].
     pub call: watch::Receiver<Option<State>>,
-    pub chat: mpsc::UnboundedReceiver<Chat>,
+    pub chat: mpsc::UnboundedReceiver<Talk>,
     /// People on the servers being visited.
     pub guests: watch::Receiver<Vec<Guest>>,
     /// See [`Client::access`].
@@ -239,7 +239,7 @@ struct Driver {
     voice: watch::Sender<State>,
     phone: watch::Sender<Option<State>>,
     call: watch::Sender<Option<State>>,
-    chat: mpsc::UnboundedSender<Chat>,
+    chat: mpsc::UnboundedSender<Talk>,
     guests: watch::Sender<Vec<Guest>>,
     access: watch::Sender<BTreeMap<String, Status>>,
     objects: mpsc::UnboundedSender<Object>,
@@ -344,7 +344,8 @@ impl Driver {
                 }
                 // The link shuts down once nobody can send it commands.
                 Output::Close { link } => drop(self.links.remove(&link)),
-                Output::Chat(chat) => drop(self.chat.send(chat)),
+                Output::Chat(chat) => drop(self.chat.send(Talk::Chat(chat))),
+                Output::Erase(erase) => drop(self.chat.send(Talk::Erase(erase))),
                 Output::Object(object) => drop(self.objects.send(object)),
                 Output::GetPass(accounts) => self.get_pass(accounts),
             }

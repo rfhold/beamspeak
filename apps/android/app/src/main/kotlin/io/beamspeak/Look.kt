@@ -125,6 +125,7 @@ enum class Glyph(vararg paths: String) {
         "M4 14h16a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2z", "M6 6h.01", "M6 18h.01",
     ),
     Menu("M4 6h16", "M4 12h16", "M4 18h16"),
+    More("M12 5h.01", "M12 12h.01", "M12 19h.01"),
     Voice("M2 10v3", "M6 6v11", "M10 3v18", "M14 8v7", "M18 5v13", "M22 10v3"),
     ;
 

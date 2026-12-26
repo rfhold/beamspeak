@@ -44,6 +44,20 @@ final class AppTests: XCTestCase {
         app.buttons["Leave voice"].tap()
         XCTAssert(app.buttons["Join voice"].waitForExistence(timeout: 10))
 
+        let greeting = text(containing: "good evening")
+        greeting.press(forDuration: 1.2)
+        XCTAssert(app.buttons["Copy text"].waitForExistence(timeout: 5))
+        keep("options")
+        app.buttons["Report"].tap()
+        XCTAssert(app.alerts.textFields.firstMatch.waitForExistence(timeout: 5))
+        keep("report")
+        app.alerts.buttons["Cancel"].tap()
+        greeting.press(forDuration: 1.2)
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Block '")).firstMatch.tap()
+        XCTAssert(app.alerts.buttons["Block"].waitForExistence(timeout: 5))
+        app.alerts.buttons["Block"].tap()
+        XCTAssert(greeting.waitForNonExistence(timeout: 10))
+
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'People:'")).firstMatch.tap()
         sleep(1)
         XCTAssert(app.staticTexts["Ada"].exists)
@@ -54,6 +68,8 @@ final class AppTests: XCTestCase {
         if app.navigationBars.buttons.firstMatch.exists { app.navigationBars.buttons.firstMatch.tap() }
         sleep(1)
         keep("places")
+        app.buttons["Unblock"].firstMatch.tap()
+        XCTAssert(app.buttons["Unblock"].firstMatch.waitForNonExistence(timeout: 10))
     }
 
     @MainActor private func fill(_ label: String, _ text: String) {

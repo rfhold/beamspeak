@@ -109,6 +109,11 @@ struct Args {
     #[arg(long = "owner", value_name = "KEY", value_parser = Trust::parse_user)]
     owners: Vec<[u8; 32]>,
 
+    /// Refuse messages and names with any of the words in this file, one per
+    /// line, whatever the case of their letters.
+    #[arg(long, value_name = "FILE")]
+    refuse_words: Option<PathBuf>,
+
     /// Let clients reach this server through this one, so that it never sees
     /// their IP address. May be repeated.
     #[arg(long = "gateway-to", value_name = "URL")]
@@ -183,6 +188,10 @@ async fn serve(args: Args, store: Option<Store>) -> Result<()> {
         let issuers = args.issuers;
         Trust::Only { keys, issuers }
     };
+    let refused_words = args.refuse_words.as_ref().map(|path| read(path));
+    let refused_words = refused_words.transpose()?.unwrap_or_default();
+    let refused_words = refused_words.lines().map(|it| it.trim().to_lowercase());
+    let refused_words = refused_words.filter(|it| !it.is_empty()).collect();
     let members = match (&args.members, &store) {
         (Some(file), Some(store)) => {
             let first = file.as_ref().map(|path| read(path)).transpose()?;
@@ -265,6 +274,7 @@ async fn serve(args: Args, store: Option<Store>) -> Result<()> {
         trusted_gateways: (!trusted_gateways.is_empty()).then_some(trusted_gateways),
         objects: layout.as_ref().map(tower_objects).unwrap_or_default(),
         owners: args.owners.iter().copied().collect(),
+        refused_words,
         on_change,
         store,
     };

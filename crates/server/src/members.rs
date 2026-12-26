@@ -182,6 +182,19 @@ impl Members {
         .await
     }
 
+    /// Forgets someone whose account is gone, even an owner.
+    pub(crate) async fn forget(&self, user: &[u8; 32], now: SystemTime) -> Result<()> {
+        self.change(now, |list| {
+            list.members.remove(user);
+            list.owners.remove(user);
+            for invite in list.invites.values_mut() {
+                invite.barred.remove(user);
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub(crate) async fn cancel(&self, code: &str, now: SystemTime) -> Result<()> {
         self.change(now, |list| {
             let invite = list.invites.remove(code);

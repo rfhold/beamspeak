@@ -8,6 +8,7 @@ mod assets;
 mod chat;
 mod dots;
 mod log;
+mod matter;
 mod members;
 mod mention;
 mod people;
@@ -16,7 +17,7 @@ mod sidebar;
 mod theme;
 mod welcome;
 
-use beamspeak_core::{Chat, Limit, State};
+use beamspeak_core::{Limit, State, Talk};
 use beamspeak_tower::Layout;
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use gpui_kit::prelude::*;
@@ -80,6 +81,26 @@ pub enum Command {
     Invite(u32),
     /// Stop showing that link.
     DismissInvite,
+    /// Have nothing to do with someone and their agents any more, or again.
+    Block {
+        user: [u8; 32],
+        name: String,
+        blocked: bool,
+    },
+    /// Tell the server's owners about someone in the channel in view, or about
+    /// a message there.
+    Report {
+        channel: String,
+        user: [u8; 32],
+        number: u64,
+        text: String,
+        reason: String,
+    },
+    /// Delete a message in the channel in view for everyone.
+    Erase {
+        channel: String,
+        number: u64,
+    },
     /// Make the invite with this code worthless.
     CancelInvite(String),
 }
@@ -93,7 +114,7 @@ pub enum Update {
     Phone(Option<Box<State>>),
     /// The servers to choose from, and whether the user may change them.
     Servers(Layout, bool),
-    Chat(Chat),
+    Talk(Talk),
     /// The last [`Command::Connect`] cannot work, for this reason.
     Problem(String),
 }

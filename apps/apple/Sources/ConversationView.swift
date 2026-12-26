@@ -79,6 +79,7 @@ private struct TroubleView: View {
 
 private struct MessagesView: View {
     @Environment(Model.self) private var model
+    @State private var matter: Matter?
 
     var body: some View {
         let screen = model.screen
@@ -88,11 +89,12 @@ private struct MessagesView: View {
                     if screen.hasEarlier {
                         ProgressView().frame(maxWidth: .infinity).padding(8).onAppear { loadEarlier(reader) }
                     }
-                    ForEach(model.log, id: \.id) { MessageView(line: $0).id($0.id) }
+                    ForEach(model.log, id: \.id) { MessageView(line: $0) { matter = $0 }.id($0.id) }
                 }
                 .padding(.vertical, 8)
             }
             .defaultScrollAnchor(.bottom)
+            .asks(about: $matter)
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: model.log.last?.id) { _, latest in
                 if let latest { reader.scrollTo(latest, anchor: .bottom) }
@@ -115,7 +117,9 @@ private struct MessagesView: View {
 }
 
 private struct MessageView: View {
+    @Environment(Model.self) private var model
     let line: Line
+    let ask: (Matter) -> Void
 
     var body: some View {
         if line.name.isEmpty {
@@ -131,15 +135,28 @@ private struct MessageView: View {
                                 .font(.small).foregroundStyle(Color.muted)
                         }
                     }
-                    Text(line.text).textSelection(.enabled)
+                    Text(line.text)
                 }
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 16).padding(.vertical, 2)
             .background(line.mentionsMe ? Color.you.opacity(0.07) : .clear)
+            .contentShape(.rect)
+            .contextMenu {
+                Button("Copy text") { UIPasteboard.general.string = line.text }
+                if !line.author.isEmpty {
+                    Button("Report", role: .destructive) { ask(matter(.report)) }
+                    Button("Block \(line.name)", role: .destructive) { ask(matter(.block)) }
+                }
+                if line.mayErase { Button("Delete", role: .destructive) { ask(matter(.delete)) } }
+            }
             .padding(.top, line.heading ? 10 : 0)
             .accessibilityElement(children: .combine)
         }
+    }
+
+    private func matter(_ act: Matter.Act) -> Matter {
+        Matter(act: act, place: model.screen.place, name: line.name, user: line.author, number: line.number, text: line.text)
     }
 }
 

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use beamspeak_core::{
-    Call, Chat, Client, Guest, Identity, Object, Output, State, Status, TICK, hex, parse_server,
+    Call, Client, Guest, Identity, Object, Output, State, Status, TICK, Talk, hex, parse_server,
 };
 use beamspeak_voice::proximity::Hearing;
 use gloo_timers::callback::Interval;
@@ -49,7 +49,7 @@ pub struct Engine {
     pub phone: watch::Receiver<Option<State>>,
     /// See [`Client::call`].
     pub call: watch::Receiver<Option<State>>,
-    pub chat: mpsc::UnboundedReceiver<Chat>,
+    pub chat: mpsc::UnboundedReceiver<Talk>,
     /// People on the servers being visited.
     pub guests: watch::Receiver<Vec<Guest>>,
     /// See [`Client::access`].
@@ -178,7 +178,7 @@ struct Driver {
     voice: watch::Sender<State>,
     phone: watch::Sender<Option<State>>,
     call: watch::Sender<Option<State>>,
-    chat: mpsc::UnboundedSender<Chat>,
+    chat: mpsc::UnboundedSender<Talk>,
     guests: watch::Sender<Vec<Guest>>,
     access: watch::Sender<BTreeMap<String, Status>>,
     objects: mpsc::UnboundedSender<Object>,
@@ -223,7 +223,8 @@ impl Handle {
                     }
                 }
                 Output::Close { link } => drop(driver.links.remove(&link)),
-                Output::Chat(chat) => drop(driver.chat.send(chat)),
+                Output::Chat(chat) => drop(driver.chat.send(Talk::Chat(chat))),
+                Output::Erase(erase) => drop(driver.chat.send(Talk::Erase(erase))),
                 Output::Object(object) => drop(driver.objects.send(object)),
                 Output::GetPass(accounts) => self.get_pass(&mut driver, accounts),
             }

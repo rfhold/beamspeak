@@ -10,7 +10,7 @@ use beamspeak_voice::proximity::{Gains, Hearing, Pose};
 use crate::accounts::{Grant, PassProblem};
 use crate::identity::Identity;
 use crate::invite::parse_server;
-use crate::session::{Call, Output, Past, Session, TICK};
+use crate::session::{Call, Erase, Output, Past, Session, TICK};
 use crate::state::{Limit, Member, State, Status};
 
 /// A channel on some server.
@@ -71,6 +71,8 @@ pub struct Client {
     /// Whether the user is in a place that belongs to a server they visit.
     /// Then only people there learn what they say, not the main channel.
     secluded: bool,
+    /// Whom the user has blocked where no server can remember that.
+    blocked: BTreeMap<[u8; 32], String>,
     /// By the URL of the service they are from.
     passes: BTreeMap<String, Pass>,
 }
@@ -125,6 +127,7 @@ impl Client {
             captioned: None,
             alias: String::new(),
             secluded: false,
+            blocked: BTreeMap::new(),
             passes: BTreeMap::new(),
         }
     }
@@ -262,7 +265,10 @@ impl Client {
             for (id, member) in &visit.session.state().members {
                 let who = who(member);
                 let place = secluded.get(&who).or(visit.places.get(id));
-                let gains = self.gains_at(place) * member.volume.unwrap_or(1.0);
+                let gains = match member.blocked {
+                    true => Gains::SILENT,
+                    false => self.gains_at(place) * member.volume.unwrap_or(1.0),
+                };
                 let known = here.contains(&who);
                 let mut chosen = !known || secluded.contains_key(&who);
                 if chosen && let Some(&rival) = loudest.get(&who) {
@@ -526,6 +532,65 @@ impl Client {
             self.hang_up_channels();
         }
         self.settle();
+    }
+
+    /// Hides a user and their agents everywhere, or no longer. Servers that can
+    /// remember it do so, for the user's other devices.
+    pub fn block(&mut self, user: [u8; 32], handle: &str, blocked: bool) {
+        let mut remembers = false;
+        for session in self.open() {
+            remembers |= session.state().is_online() && session.listed_blocks().is_some();
+            session.block(user, blocked);
+        }
+        self.blocked.remove(&user);
+        if blocked && !remembers {
+            self.blocked.insert(user, handle.into());
+        }
+        self.settle();
+    }
+
+    /// The channel or private conversation in view, if that is this one.
+    fn viewing(&mut self, channel: &str) -> Option<&mut Session> {
+        let session = match self.phone {
+            Some(_) => self.phone_mut()?,
+            None => self.main_mut(),
+        };
+        (session.state().channel == channel).then_some(session)
+    }
+
+    /// Erases a message for everyone, by its number. See [`State::may_erase`].
+    pub fn erase(&mut self, channel: &str, number: u64) {
+        if let Some(session) = self.viewing(channel) {
+            session.erase(number);
+        }
+        self.settle();
+    }
+
+    /// Tells the server's owners about someone in the channel in view. What they
+    /// said matters if there is no number.
+    pub fn report(&mut self, channel: &str, user: [u8; 32], number: u64, text: &str, reason: &str) {
+        if let Some(session) = self.viewing(channel) {
+            session.report(user, number, text, reason);
+        }
+        self.settle();
+    }
+
+    /// Hides whomever the user has blocked according to any of the servers.
+    fn follow_blocks(&mut self) {
+        let mut blocked = self.blocked.clone();
+        for session in self.sessions() {
+            blocked.extend(session.listed_blocks().cloned().unwrap_or_default());
+        }
+        let known = &self.host.state().blocked;
+        let new: Vec<_> = blocked
+            .keys()
+            .filter(|it| !known.contains_key(*it))
+            .collect();
+        let new = new.into_iter().map(|it| Output::Erase(Erase::Author(*it)));
+        self.outputs.extend(new);
+        for session in self.sessions() {
+            session.set_blocked(&blocked);
+        }
     }
 
     fn hang_up_channels(&mut self) {
@@ -943,6 +1008,7 @@ impl Client {
 
     /// Deals with the consequences of any change.
     fn settle(&mut self) {
+        self.follow_blocks();
         self.settle_phones();
         let in_voice = self.at(self.talking()).state().in_voice;
         for visit in &mut self.visits {
@@ -1098,10 +1164,10 @@ impl Visit {
                     link: number(tunnel, link),
                 },
                 // What people say on visits is in their `Member::remark`.
-                Output::Chat(_) if !is_main => continue,
+                Output::Chat(_) | Output::Erase(_) if !is_main => continue,
                 // Only the host's concern the user.
                 Output::Object(_) => continue,
-                Output::Chat(_) | Output::GetPass(_) => output,
+                Output::Chat(_) | Output::Erase(_) | Output::GetPass(_) => output,
             };
             outputs.push_back(output);
         }
@@ -1861,5 +1927,88 @@ mod tests {
             assert!(world.client.call().is_none() && world.tunnels.is_empty());
             assert_eq!(world.client.state().in_voice, hearing.is_some());
         }
+    }
+
+    #[test]
+    fn blocked_people_are_neither_seen_nor_heard() {
+        let mut world = with_directs(None);
+        world.host_sends(Body::BlockList(pb::BlockList::default()));
+        let ann = identity(1).public_key();
+        for body in arrival("tower", "a", 1) {
+            world.host_sends(body);
+        }
+        world.host_sends(Body::Direct(direct(1, 0)));
+        let said = |scope: &str, origin: &str, number| {
+            Body::TextEvent(pb::TextEvent {
+                scope: scope.into(),
+                origin: origin.into(),
+                participant_id: "a".into(),
+                user: ann.to_vec().into(),
+                handle: "Bob".into(),
+                text: "hey".into(),
+                number,
+                ..Default::default()
+            })
+        };
+        world.host_sends(said("tower", "", 0));
+        assert!(world.client.state().members["a"].remark.is_some());
+        assert_eq!(world.client.state().directs.len(), 1);
+
+        world.host.clear();
+        world.outputs.clear();
+        world.client.block(ann, "Bob", true);
+        world.collect();
+        assert!(matches!(&world.host[..], [Body::Block(it)] if it.blocked));
+        // It counts once the server says so, as on the user's other devices.
+        let list = |people: &[(&str, [u8; 32])]| {
+            let people = people.iter().map(|(handle, user)| pb::Person {
+                user: user.to_vec().into(),
+                handle: (*handle).into(),
+            });
+            let people = people.collect();
+            Body::BlockList(pb::BlockList { people })
+        };
+        world.host_sends(list(&[("Bob", ann)]));
+        assert_eq!(world.outputs, [Output::Erase(Erase::Author(ann))]);
+        let state = world.client.state();
+        assert!(state.members["a"].blocked && state.members["a"].remark.is_none());
+        assert!(state.directs.is_empty());
+        let mut gains = world.client.gains().into_iter();
+        assert!(gains.all(|(_, gains)| gains == Gains::SILENT));
+
+        world.outputs.clear();
+        world.host_sends(said("tower", "", 0));
+        world.host_sends(said("inbox/x", "music", 0));
+        world.host_sends(Body::UtteranceEvent(pb::UtteranceEvent {
+            scope: "tower".into(),
+            participant_id: "a".into(),
+            utterance_id: 9,
+            text: "hey".into(),
+            spoken: true,
+        }));
+        assert_eq!(world.outputs, []);
+        let state = world.client.state();
+        assert!(state.mentioned.is_empty() && state.members["a"].remark.is_none());
+
+        world.host_sends(list(&[]));
+        let state = world.client.state();
+        assert!(!state.members["a"].blocked && state.directs.len() == 1);
+        assert!(world.client.gains().iter().any(|it| it.1 == Gains::FULL));
+    }
+
+    #[test]
+    fn people_can_be_blocked_where_no_server_remembers_it() {
+        let mut world = World::online(None);
+        for body in arrival("tower", "a", 1) {
+            world.host_sends(body);
+        }
+        world.host.clear();
+        let ann = identity(1).public_key();
+        world.client.block(ann, "", true);
+        world.collect();
+        assert!(world.host.is_empty());
+        assert!(world.client.state().members["a"].blocked);
+        world.client.block(ann, "", false);
+        assert!(!world.client.state().members["a"].blocked);
     }
 }

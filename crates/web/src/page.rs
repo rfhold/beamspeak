@@ -1,12 +1,12 @@
 //! What is on the page. Everything from other people is inserted as text,
 //! never as markup.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use beamspeak_browser::{Standing, default_server, window};
 use beamspeak_core::{
-    Chat, Earlier, Entry, Keep, Limit, LinkPhase, MAX_TEXT_BYTES, Member, NAME_DOTS, Roster, State,
-    Status, clean_alias, hex, is_direct, name_dots, name_hue, parse_server,
+    Chat, Earlier, Entry, Erase, Keep, Limit, LinkPhase, MAX_TEXT_BYTES, Member, NAME_DOTS, Roster,
+    State, Status, clean_alias, hex, is_direct, name_dots, name_hue, parse_hex, parse_server,
 };
 use beamspeak_tower::{Layout, Site};
 use wasm_bindgen::prelude::*;
@@ -14,6 +14,7 @@ use web_sys::{
     Element, HtmlButtonElement, HtmlElement, HtmlInputElement, HtmlTextAreaElement, UrlSearchParams,
 };
 
+use crate::actions::{self, Action};
 use crate::dom::{create, document, get, listen, set, set_text};
 use crate::{markdown, mention, menu};
 
@@ -37,6 +38,8 @@ pub struct Page {
     strip: Vec<Tile>,
     /// Who is listed.
     people: Vec<(&'static str, Vec<Member>)>,
+    /// Whom or what the user looks at the options of.
+    matter: Option<Matter>,
     view: View,
     roster: Option<Roster>,
     /// What is shown now. Absent until the user connects.
@@ -65,14 +68,24 @@ struct Tile {
     voiced: bool,
 }
 
+/// Someone, or a message of theirs.
+#[derive(Debug, Clone)]
+pub struct Matter {
+    pub channel: String,
+    pub name: String,
+    pub user: [u8; 32],
+    pub number: u64,
+    pub text: String,
+}
+
 /// What was said in one channel.
 struct Log {
     scroller: Element,
     rows: Element,
     /// Loads older messages.
     earlier: HtmlButtonElement,
-    first: Option<Entry>,
-    last: Option<Entry>,
+    /// What the rows show.
+    entries: VecDeque<Entry>,
 }
 
 impl Page {
@@ -102,6 +115,7 @@ impl Page {
             unread: HashSet::new(),
             strip: Vec::new(),
             people: Vec::new(),
+            matter: None,
             view: View::Chat,
             roster: None,
             state: None,
@@ -505,7 +519,11 @@ impl Page {
         let servers = self.writable && state.server == self.home && state.is_admitted();
         get::<HtmlElement>("members").set_hidden(!members);
         get::<HtmlElement>("manage-servers").set_hidden(!servers);
-        get::<HtmlElement>("managing").set_hidden(!members && !servers);
+        let account = !state.accounts.is_empty() && !state.handle.is_empty();
+        let link = get::<HtmlElement>("account");
+        link.set_hidden(!account);
+        set(&link, "href", &format!("{}/", state.accounts));
+        get::<HtmlElement>("managing").set_hidden(!members && !servers && !account);
     }
 
     fn show_people(&mut self, state: &State) {
@@ -513,6 +531,25 @@ impl Page {
         for member in groups.iter_mut().flat_map(|(_, members)| members) {
             // Shown elsewhere, and changes often.
             member.remark = None;
+        }
+        // Those who are here have their place already.
+        let here = |user: &[u8; 32]| {
+            let mut members = groups.iter().flat_map(|(_, members)| members);
+            members.any(|it| it.user == *user)
+        };
+        let away = state.blocked.iter().filter(|(user, _)| !here(user));
+        let away = away.map(|(user, handle)| Member {
+            name: match handle.is_empty() {
+                true => hex(&user[..4]),
+                false => handle.clone(),
+            },
+            user: *user,
+            blocked: true,
+            ..Default::default()
+        });
+        let away: Vec<_> = away.collect();
+        if !away.is_empty() {
+            groups.push(("Blocked", away));
         }
         if self.people == groups {
             return;
@@ -527,13 +564,20 @@ impl Page {
             for member in members {
                 let item = person(member);
                 let is_other = !member.handle.is_empty() && member.handle != state.handle;
-                if is_other && state.has_directs && !is_direct(&state.channel) {
+                let reachable = is_other && state.has_directs && !member.blocked;
+                if reachable && !is_direct(&state.channel) {
                     let button = create("button", "");
                     set(&button, "data-handle", &member.handle);
                     set(&button, "title", "Write in private");
                     let label = format!("Write to {} in private", member.name);
                     set(&button, "aria-label", &label);
                     append(&button, &create("i", "icon message"));
+                    append(&item, &button);
+                }
+                if state.is_other(&member.user) {
+                    let button = actions::button(&format!("Options for {}", member.name));
+                    set(&button, "data-user", &hex(&member.user));
+                    set(&button, "data-name", &member.name);
                     append(&item, &button);
                 }
                 append(&list, &item);
@@ -680,6 +724,68 @@ impl Page {
         }
     }
 
+    pub fn erase(&mut self, erase: &Erase) {
+        for ((server, channel), log) in &mut self.logs {
+            log.erase(|entry| erase.covers(server, channel, entry));
+        }
+    }
+
+    /// Opens the menu of what this button belongs to.
+    pub fn offer_actions(&mut self, button: &Element) {
+        let Some(chat) = self.chat().cloned() else {
+            return;
+        };
+        let mut matter = Matter {
+            channel: chat.channel.clone(),
+            name: button.get_attribute("data-name").unwrap_or_default(),
+            user: [0; 32],
+            number: 0,
+            text: String::new(),
+        };
+        let mut offered = Vec::new();
+        if let Some(user) = button.get_attribute("data-user") {
+            let user = parse_hex(&user).and_then(|it| it.try_into().ok());
+            matter.user = user.unwrap_or_default();
+        } else {
+            let log = self.logs.get(&(chat.server.clone(), chat.channel.clone()));
+            let Some(entry) = log.and_then(|log| log.entry_of(button)) else {
+                return;
+            };
+            if let Entry::Message {
+                name,
+                text,
+                number,
+                user,
+                ..
+            } = entry
+            {
+                matter.name.clone_from(name);
+                matter.text.clone_from(text);
+                matter.number = *number;
+                matter.user = *user;
+            }
+            offered.push(Action::Copy);
+            if chat.may_erase(entry) {
+                offered.push(Action::Delete);
+            }
+        }
+        if chat.is_other(&matter.user) {
+            let blocked = chat.blocked.contains_key(&matter.user);
+            offered.push(Action::Report);
+            offered.push(if blocked {
+                Action::Unblock
+            } else {
+                Action::Block
+            });
+        }
+        self.matter = Some(matter);
+        actions::open(button, &offered);
+    }
+
+    pub fn matter(&self) -> Option<Matter> {
+        self.matter.clone()
+    }
+
     /// The limit with this label, if the user stands by it. It is not shown
     /// until the server agrees.
     pub fn chosen_limit(&self, label: &str) -> Option<Limit> {
@@ -773,8 +879,7 @@ impl Log {
             scroller,
             rows,
             earlier,
-            first: None,
-            last: None,
+            entries: VecDeque::new(),
         }
     }
 
@@ -798,29 +903,55 @@ impl Log {
 
     fn add_earlier(&mut self, entry: Entry) {
         let above = row(&entry, true);
-        match (self.first.take(), self.rows.first_element_child()) {
-            (Some(first), Some(old)) => {
-                // Its author may be named above now.
-                let below = row(&first, !first.continues(&entry));
-                let _ = old.replace_with_with_node_2(&above, &below);
-            }
-            _ => {
-                append(&self.rows, &above);
-                self.last = Some(entry.clone());
+        let _ = self.rows.prepend_with_node_1(&above);
+        self.entries.push_front(entry);
+        // Its author may be named above now.
+        self.draw_again(1);
+    }
+
+    /// Draws a row whose neighbor above has changed, if there is one.
+    fn draw_again(&self, index: usize) {
+        let old = self.rows.children().item(index as u32);
+        if let (Some(entry), Some(old)) = (self.entries.get(index), old) {
+            let above = index.checked_sub(1).and_then(|it| self.entries.get(it));
+            let heading = !above.is_some_and(|above| entry.continues(above));
+            let _ = old.replace_with_with_node_1(&row(entry, heading));
+        }
+    }
+
+    fn erase(&mut self, is_erased: impl Fn(&Entry) -> bool) {
+        for index in (0..self.entries.len()).rev() {
+            if is_erased(&self.entries[index]) {
+                self.entries.remove(index);
+                if let Some(row) = self.rows.children().item(index as u32) {
+                    row.remove();
+                }
+                self.draw_again(index);
             }
         }
-        self.first = Some(entry);
+    }
+
+    /// What the row with this button shows.
+    fn entry_of(&self, button: &Element) -> Option<&Entry> {
+        let mut row = button.closest(".row").ok()??;
+        let mut index = 0;
+        while let Some(above) = row.previous_element_sibling() {
+            row = above;
+            index += 1;
+        }
+        self.entries.get(index)
     }
 
     fn add(&mut self, entry: Entry) {
-        let continues = self.last.as_ref().is_some_and(|last| entry.continues(last));
+        let last = self.entries.back();
+        let continues = last.is_some_and(|last| entry.continues(last));
         append(&self.rows, &row(&entry, !continues));
-        self.first.get_or_insert_with(|| entry.clone());
-        self.last = Some(entry);
+        self.entries.push_back(entry);
         if self.rows.child_element_count() > MAX_ROWS
             && let Some(oldest) = self.rows.first_element_child()
         {
             oldest.remove();
+            self.entries.pop_front();
         }
     }
 }
@@ -855,6 +986,7 @@ fn row(entry: &Entry, heading: bool) -> Element {
             text,
             timestamp_ms,
             mentions,
+            ..
         } => (name, text, *timestamp_ms, mentions.as_deref()),
         Entry::Notice(text) => {
             let row = create("div", "row");
@@ -876,6 +1008,10 @@ fn row(entry: &Entry, heading: bool) -> Element {
         let _ = row.class_list().add_1("called");
     }
     append(&row, &markdown::draw(text, mentions));
+    append(
+        &row,
+        &actions::button(&format!("Options for what {name} wrote")),
+    );
     row
 }
 
@@ -1000,6 +1136,9 @@ fn person(member: &Member) -> Element {
     }
     if !note.is_empty() {
         append(&item, &labelled("span", "unseen", &format!(", {note}")));
+    }
+    if member.blocked {
+        append(&item, &labelled("small", "", "Blocked"));
     }
     item
 }

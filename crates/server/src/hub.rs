@@ -416,6 +416,14 @@ impl Hub {
         }
     }
 
+    /// Tells a user on all of their connections.
+    pub fn tell_user(&self, user: &[u8; 32], body: Body) {
+        let frame = encode(0, body);
+        for client in self.clients.values().filter(|it| it.user == *user) {
+            client.outbox.push(frame.clone());
+        }
+    }
+
     /// Who is in voice in a conversation.
     pub fn call(&self, scope: &str) -> pb::DirectCall {
         let members = self.scopes.get(scope).into_iter();

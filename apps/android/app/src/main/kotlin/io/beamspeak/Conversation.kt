@@ -1,9 +1,12 @@
 package io.beamspeak
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -53,6 +56,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
@@ -64,6 +69,7 @@ import androidx.compose.ui.unit.dp
 import io.beamspeak.core.Face
 import io.beamspeak.core.Line
 import io.beamspeak.core.Phone
+import io.beamspeak.core.Place
 import io.beamspeak.core.Screen
 import io.beamspeak.core.faceOf
 import java.text.DateFormat
@@ -82,6 +88,7 @@ fun Conversation(screen: Screen, log: List<Line>, phone: Phone, activity: MainAc
     val scope = rememberCoroutineScope()
     val close: () -> Unit = { scope.launch { drawer.close() } }
     var people by remember { mutableStateOf(false) }
+    var matter by remember { mutableStateOf<Matter?>(null) }
     BackHandler(drawer.isOpen, close)
     ModalNavigationDrawer(
         drawerContent = {
@@ -96,7 +103,7 @@ fun Conversation(screen: Screen, log: List<Line>, phone: Phone, activity: MainAc
                 Heading(screen, phone, activity, { scope.launch { drawer.open() } }) { people = true }
                 HorizontalDivider(color = Edge)
                 Trouble(screen, phone, activity)
-                Messages(screen, log, phone, Modifier.weight(1f))
+                Messages(screen, log, phone, Modifier.weight(1f)) { matter = it }
                 Captions(screen)
                 VoiceBar(screen, phone, activity)
                 Composer(screen, phone)
@@ -104,11 +111,12 @@ fun Conversation(screen: Screen, log: List<Line>, phone: Phone, activity: MainAc
         }
     }
     if (people) ModalBottomSheet({ people = false }, containerColor = Side) {
-        People(screen) {
+        People(screen, phone, { matter = it }) {
             people = false
             phone.writeTo(it)
         }
     }
+    matter?.let { Ask(it, phone) { matter = null } }
 }
 
 @Composable
@@ -156,7 +164,7 @@ private fun Trouble(screen: Screen, phone: Phone, activity: MainActivity) {
 }
 
 @Composable
-private fun Messages(screen: Screen, log: List<Line>, phone: Phone, modifier: Modifier) {
+private fun Messages(screen: Screen, log: List<Line>, phone: Phone, modifier: Modifier, ask: (Matter) -> Unit) {
     // From the bottom, so that it stays there when something is added.
     val list = remember(screen.place) { LazyListState() }
     val atTop by remember(list) {
@@ -169,21 +177,34 @@ private fun Messages(screen: Screen, log: List<Line>, phone: Phone, modifier: Mo
     LaunchedEffect(latest) { if (list.firstVisibleItemIndex <= 1) list.scrollToItem(0) }
     LazyColumn(modifier.fillMaxWidth(), list, reverseLayout = true) {
         item("space") { Spacer(Modifier.height(8.dp)) }
-        items(log.asReversed(), { it.id }) { Message(it) }
+        items(log.asReversed(), { it.id }) { Message(it, screen.place, ask) }
         if (screen.loadingEarlier) item("loading") { Text("Loading", Modifier.padding(16.dp), Muted) }
     }
 }
 
 @Composable
-private fun Message(line: Line) {
+private fun Message(line: Line, place: Place, ask: (Matter) -> Unit) {
     val small = MaterialTheme.typography.bodySmall
     if (line.name.isEmpty()) {
         Text(line.text, Modifier.padding(16.dp, 4.dp), Muted, style = small)
         return
     }
+    var open by remember { mutableStateOf(false) }
+    val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
+    val matter = { act: Act -> ask(Matter(act, place, line.name, line.author, line.number, line.text)) }
+    val options = buildList {
+        add("Copy text" to { clipboard.setPrimaryClip(ClipData.newPlainText(null, line.text)) })
+        if (line.author.isNotEmpty()) {
+            add("Report" to { matter(Act.Report) })
+            add("Block ${line.name}" to { matter(Act.Block) })
+        }
+        if (line.mayErase) add("Delete" to { matter(Act.Delete) })
+    }
     val mark = if (line.mentionsMe) Modifier.background(You.copy(alpha = 0.07f)) else Modifier
     Row(
-        Modifier.fillMaxWidth().padding(top = if (line.heading) 10.dp else 0.dp).then(mark).padding(16.dp, 2.dp),
+        Modifier.fillMaxWidth().padding(top = if (line.heading) 10.dp else 0.dp).then(mark)
+            .combinedClickable(null, null, onLongClickLabel = "Options", onLongClick = { open = true }) {}
+            .padding(16.dp, 2.dp),
         Arrangement.spacedBy(12.dp),
     ) {
         if (line.heading) Dots(remember(line.name) { faceOf(line.name) }, modifier = Modifier.padding(top = 3.dp))
@@ -196,7 +217,8 @@ private fun Message(line: Line) {
                 )
                 Text(DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(line.timeMs)), color = Muted, style = small)
             }
-            SelectionContainer { Text(line.text) }
+            Text(line.text)
+            Options(open, { open = false }, options)
         }
     }
 }
@@ -351,7 +373,23 @@ private fun Places(screen: Screen, phone: Phone, activity: MainActivity, close: 
         }
     }
     if (screen.canInvite) item { Invite(screen, phone, activity) }
-    item { Spacer(Modifier.height(24.dp)) }
+    if (screen.blocked.isNotEmpty()) {
+        item { Section("Blocked", false) }
+        items(screen.blocked, { it.user }) {
+            Row(Modifier.fillMaxWidth().padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(it.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                TextButton({ phone.block(it.user, it.handle, false) }) { Text("Unblock") }
+            }
+        }
+    }
+    item {
+        val pages = LocalUriHandler.current
+        Spacer(Modifier.height(20.dp))
+        HorizontalDivider(color = Edge)
+        screen.deleteAccountLink?.let { TextButton({ pages.openUri(it) }) { Text("Delete my account", color = Failed) } }
+        Rules()
+        Spacer(Modifier.height(24.dp))
+    }
 }
 
 @Composable
@@ -398,24 +436,39 @@ private fun Entry(glyph: Glyph, name: String, shown: Boolean, news: Boolean, not
 }
 
 @Composable
-private fun People(screen: Screen, write: (String) -> Unit) = LazyColumn(Modifier.padding(horizontal = 16.dp)) {
+private fun People(screen: Screen, phone: Phone, ask: (Matter) -> Unit, write: (String) -> Unit) = LazyColumn(Modifier.padding(horizontal = 16.dp)) {
     item { Text(screen.headCount, color = Muted) }
     for (group in screen.groups) {
         item { Section(group.title, false) }
-        items(group.people) { Person(it, screen.hasDirects && !it.isMe && it.handle.isNotEmpty()) { write(it.handle) } }
+        items(group.people) { face ->
+            val matter = { act: Act -> ask(Matter(act, screen.place, face.name, face.user)) }
+            val options = if (face.user.isEmpty()) emptyList() else listOf(
+                "Report" to { matter(Act.Report) },
+                if (face.blocked) "Unblock" to { phone.block(face.user, face.handle, false) }
+                else "Block" to { matter(Act.Block) },
+            )
+            val reachable = screen.hasDirects && !face.isMe && !face.blocked && face.handle.isNotEmpty()
+            Person(face, options, if (reachable) ({ write(face.handle) }) else null)
+        }
     }
     item { Spacer(Modifier.height(24.dp)) }
 }
 
 @Composable
-private fun Person(face: Face, reachable: Boolean, write: () -> Unit) = Row(
+private fun Person(face: Face, options: List<Pair<String, () -> Unit>>, write: (() -> Unit)?) = Row(
     Modifier.fillMaxWidth().heightIn(min = 48.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically,
 ) {
     Dots(face)
     Text(face.name, Modifier.weight(1f), if (face.speaking) Bright else Body, maxLines = 1, overflow = TextOverflow.Ellipsis)
     when {
+        face.blocked -> Text("Blocked", color = Failed, style = MaterialTheme.typography.bodySmall)
         face.muted -> Sign(Glyph.MicOff, "Muted", Failed)
         face.inVoice -> Sign(Glyph.Voice, if (face.speaking) "Talking" else "In voice", if (face.speaking) You else Muted)
     }
-    if (reachable) IconButton(write) { Sign(Glyph.Message, "Write to ${face.name} in private") }
+    if (write != null) IconButton(write) { Sign(Glyph.Message, "Write to ${face.name} in private") }
+    if (options.isNotEmpty()) Box {
+        var open by remember { mutableStateOf(false) }
+        IconButton({ open = true }) { Sign(Glyph.More, "Options for ${face.name}") }
+        Options(open, { open = false }, options)
+    }
 }

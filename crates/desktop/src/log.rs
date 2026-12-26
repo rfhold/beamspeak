@@ -76,6 +76,29 @@ impl Log {
             .update(cx, |scroller, cx| scroller.prepend(1, cx));
     }
 
+    pub fn erase(&mut self, is_erased: impl Fn(&Entry) -> bool, cx: &mut App) {
+        for index in (0..self.rows.len()).rev() {
+            if !is_erased(&self.rows[index].entry) {
+                continue;
+            }
+            self.rows.remove(index);
+            // Whoever wrote the next one may have been named above.
+            let above = index.checked_sub(1).map(|it| &self.rows[it].entry);
+            let next = self.rows.get(index).map(|it| &it.entry);
+            let heading = next.is_some_and(|it| !above.is_some_and(|above| it.continues(above)));
+            let next = self.rows.get_mut(index);
+            let changed = next.is_some_and(|it| {
+                let changed = it.heading != heading;
+                it.heading = heading;
+                changed
+            });
+            self.scroller.update(cx, |scroller, cx| {
+                let count = usize::from(changed);
+                scroller.splice(index..index + 1 + count, count, cx);
+            });
+        }
+    }
+
     fn row(&mut self, entry: Entry, heading: bool) -> Row {
         self.added += 1;
         Row {

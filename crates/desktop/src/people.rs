@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use beamspeak_core::{LinkPhase, Member, State};
+use beamspeak_core::{LinkPhase, Member, State, hex};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
@@ -12,13 +12,14 @@ use gpui_kit::{App, Context, Div, Pixels, SharedString, div, px, uniform_list};
 use crate::app::BeamSpeak;
 use crate::assets::Glyph;
 use crate::dots::{activity, face, levels};
+use crate::matter::{Matter, about, dots, options};
 use crate::theme::name_color;
 
 const ROW: Pixels = px(40.);
 
 pub enum Row {
     Heading(&'static str, usize),
-    Person(Member),
+    Person(Box<Member>),
 }
 
 impl BeamSpeak {
@@ -31,29 +32,37 @@ impl BeamSpeak {
         let this = cx.entity();
         // Only the rows in view are drawn, so a crowd costs nothing extra.
         let list = uniform_list("people", rows.len(), move |range, _, cx| {
-            rows[range]
-                .iter()
-                .map(|row| {
-                    let line = draw(row, seconds, cx);
-                    let (Row::Person(member), Some(own)) = (row, &own) else {
+            range
+                .map(|index| {
+                    let line = draw(&rows[index], seconds, cx);
+                    let Row::Person(member) = &rows[index] else {
                         return line;
                     };
                     let handle = member.handle.clone();
-                    if handle.is_empty() || handle == *own {
-                        return line;
-                    }
-                    let this = this.clone();
-                    let write = Button::new(SharedString::from(format!("write-{handle}")))
-                        .ghost()
-                        .xsmall()
-                        .icon(Glyph::Message)
-                        .tooltip("Write in private")
-                        .accessibility_label(format!("Write to {} in private", member.name))
-                        .on_click(move |_, window, cx| {
-                            let people = vec![handle.clone()];
-                            this.update(cx, |this, cx| this.write_to(people, window, cx));
-                        });
-                    line.child(write)
+                    let reachable = !handle.is_empty() && !member.blocked;
+                    let write = own.as_ref().filter(|own| reachable && **own != handle);
+                    let write = write.map(|_| {
+                        let this = this.clone();
+                        Button::new(SharedString::from(format!("write-{handle}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(Glyph::Message)
+                            .tooltip("Write in private")
+                            .accessibility_label(format!("Write to {} in private", member.name))
+                            .on_click(move |_, window, cx| {
+                                let people = vec![handle.clone()];
+                                this.update(cx, |this, cx| this.write_to(people, window, cx));
+                            })
+                    });
+                    let options = this.read(cx).in_view().and_then(|state| {
+                        let acts = about(state, &member.user);
+                        let matter = Matter::person(state, &member.name, member.user);
+                        let id = format!("person-{index}").into();
+                        let label = format!("Options for {}", member.name);
+                        (!acts.is_empty())
+                            .then(|| options(id, label, dots(), (matter, acts), this.clone()))
+                    });
+                    line.children(write).children(options)
                 })
                 .collect()
         });
@@ -76,11 +85,31 @@ impl BeamSpeak {
 }
 
 pub fn rows(state: &State) -> Vec<Row> {
-    let groups = state.groups().into_iter();
+    let mut groups = state.groups();
+    // Those who are here have their place already.
+    let here = |user: &[u8; 32]| {
+        let mut members = groups.iter().flat_map(|(_, members)| members);
+        members.any(|it| it.user == *user)
+    };
+    let away = state.blocked.iter().filter(|(user, _)| !here(user));
+    let away = away.map(|(user, handle)| Member {
+        name: match handle.is_empty() {
+            true => hex(&user[..4]),
+            false => handle.clone(),
+        },
+        user: *user,
+        blocked: true,
+        ..Default::default()
+    });
+    let away: Vec<_> = away.collect();
+    if !away.is_empty() {
+        groups.push(("Blocked", away));
+    }
     groups
+        .into_iter()
         .flat_map(|(name, members)| {
             let heading = Row::Heading(name, members.len());
-            std::iter::once(heading).chain(members.into_iter().map(Row::Person))
+            std::iter::once(heading).chain(members.into_iter().map(Box::new).map(Row::Person))
         })
         .collect()
 }
@@ -116,6 +145,10 @@ fn draw(row: &Row, seconds: f32, cx: &App) -> Div {
                 .child(member.name.clone()),
         )
         .children(sign)
+        .when(member.blocked, |line| {
+            let note = div().flex_none().text_xs().text_color(theme.danger);
+            line.child(note.child("Blocked"))
+        })
 }
 
 /// The dots that go with someone's name, ringed while they talk.

@@ -61,6 +61,8 @@ pub enum Output {
     },
     /// Add this to the chat history.
     Chat(Chat),
+    /// Remove this from the chat history.
+    Erase(Erase),
     /// Something shared was there already, or has changed.
     Object(Object),
     /// Get a pass from the service at this URL, for [`crate::Client::got_pass`].
@@ -90,6 +92,43 @@ pub struct Chat {
     pub earlier: bool,
 }
 
+/// What must not be shown any more.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Erase {
+    Message {
+        /// The URL of the server.
+        server: String,
+        channel: String,
+        number: u64,
+    },
+    /// Everything from this user, wherever it is.
+    Author([u8; 32]),
+}
+
+impl Erase {
+    /// Whether this is about an entry in the history of a channel.
+    pub fn covers(&self, server: &str, channel: &str, entry: &Entry) -> bool {
+        let Entry::Message { number, user, .. } = entry else {
+            return false;
+        };
+        match self {
+            Self::Message {
+                server: at,
+                channel: within,
+                number: erased,
+            } => (server, channel, number) == (at, within, erased),
+            Self::Author(author) => user == author,
+        }
+    }
+}
+
+/// A change of the chat history, for whoever shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Talk {
+    Chat(Chat),
+    Erase(Erase),
+}
+
 /// Something that everyone in a channel shares, or everyone on the server.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Object {
@@ -111,6 +150,10 @@ pub enum Entry {
         timestamp_ms: i64,
         /// The user's handle, if someone else mentions them here.
         mentions: Option<String>,
+        /// Its place in what the channel keeps. Zero if it does not keep this.
+        number: u64,
+        /// Who wrote it, as in [`Member::user`].
+        user: [u8; 32],
     },
     Notice(String),
 }
@@ -244,6 +287,12 @@ pub struct Session {
     wanted: Option<BTreeSet<String>>,
     /// Where that is.
     opened: Option<String>,
+    /// Whom the server says that the user has blocked, if it remembers that.
+    listed_blocks: Option<BTreeMap<[u8; 32], String>>,
+    /// The user's conversations with nobody but them.
+    hidden: BTreeMap<String, Direct>,
+    /// The number of the last report, until the server has taken it.
+    report: Option<u64>,
     /// How loud others should play the user, from 0 to 1.
     volume: f32,
     /// Present for proximity voice; otherwise everyone is at full volume.
@@ -278,6 +327,10 @@ impl Session {
             writers: BTreeSet::new(),
             directs: BTreeMap::new(),
             has_directs: false,
+            user: identity.public_key(),
+            is_owner: false,
+            accounts: String::new(),
+            blocked: BTreeMap::new(),
             can_invite: false,
             invite: None,
             roster: None,
@@ -311,6 +364,9 @@ impl Session {
             ask: None,
             wanted: None,
             opened: None,
+            listed_blocks: None,
+            hidden: BTreeMap::new(),
+            report: None,
             volume: 1.0,
             hearing,
             direct_allowed: false,
@@ -358,6 +414,7 @@ impl Session {
     pub fn gains(&self) -> impl Iterator<Item = (u64, Gains)> {
         self.state.members.values().filter_map(|member| {
             let gains = match (&self.hearing, &self.pose, &member.pose) {
+                _ if member.blocked => Gains::SILENT,
                 (None, ..) => Gains::FULL,
                 (Some(hearing), Some(own), Some(other)) => hearing.gains(own, other.position),
                 _ => Gains::SILENT,
@@ -509,10 +566,82 @@ impl Session {
             ..known
         };
         self.state.directs.insert(direct.scope, direct_now);
+        self.hide_directs();
+    }
+
+    /// Leaves out conversations with nobody but blocked people.
+    fn hide_directs(&mut self) {
+        let mut directs = std::mem::take(&mut self.state.directs);
+        directs.append(&mut self.hidden);
+        let names = self.state.blocked.values().map(|it| it.to_lowercase());
+        let names: BTreeSet<_> = names.collect();
+        let is_blocked = |handle: &String| {
+            let handle = handle.to_lowercase();
+            names.contains(handle.split('/').next().unwrap_or_default())
+        };
+        let channel = &self.state.channel;
+        (self.hidden, self.state.directs) = directs.into_iter().partition(|(scope, direct)| {
+            let alone = !direct.people.is_empty() && direct.people.iter().all(is_blocked);
+            alone && scope != channel
+        });
+    }
+
+    pub(crate) fn listed_blocks(&self) -> Option<&BTreeMap<[u8; 32], String>> {
+        self.listed_blocks.as_ref()
+    }
+
+    /// Has the server remember this, if it can.
+    pub(crate) fn block(&mut self, user: [u8; 32], blocked: bool) {
+        if self.state.is_online() && self.listed_blocks.is_some() {
+            let user = user.to_vec().into();
+            self.send(Body::Block(pb::Block { user, blocked }));
+        }
+    }
+
+    /// Hides these people, and nobody else.
+    pub(crate) fn set_blocked(&mut self, blocked: &BTreeMap<[u8; 32], String>) {
+        if self.state.blocked == *blocked {
+            return;
+        }
+        self.state.blocked.clone_from(blocked);
+        for member in self.state.members.values_mut() {
+            member.blocked = blocked.contains_key(&member.user);
+            if member.blocked {
+                member.remark = None;
+            }
+        }
+        self.hide_directs();
+    }
+
+    fn is_blocked(&self, user: &[u8]) -> bool {
+        let user = <[u8; 32]>::try_from(user);
+        user.is_ok_and(|user| self.state.blocked.contains_key(&user))
+    }
+
+    /// Erases a message that the channel keeps.
+    pub(crate) fn erase(&mut self, number: u64) {
+        let scope = self.state.channel.clone();
+        self.send(Body::TextErase(pb::TextErase { scope, number }));
+    }
+
+    /// Tells the server's owners about someone here, and what they said, if
+    /// that is the matter.
+    pub(crate) fn report(&mut self, user: [u8; 32], number: u64, text: &str, reason: &str) {
+        self.send(Body::Report(pb::Report {
+            scope: self.state.channel.clone(),
+            number,
+            user: user.to_vec().into(),
+            text: text.into(),
+            reason: reason.into(),
+        }));
+        self.report = Some(self.last_id);
     }
 
     /// Notes a message in a conversation, whether or not it is shown.
     fn note_direct(&mut self, event: &pb::TextEvent) {
+        if event.erased || self.is_blocked(&event.user) {
+            return;
+        }
         let own = event.handle == self.state.handle;
         if let Some(direct) = self.state.directs.get_mut(&event.scope) {
             direct.newest = direct.newest.max(event.number);
@@ -849,6 +978,7 @@ impl Session {
         let channel = &self.state.channel;
         match body {
             Body::ServerHello(hello) => {
+                self.state.accounts.clone_from(&hello.accounts);
                 if hello.accounts.is_empty() || !self.pass.is_empty() {
                     self.accounts.clear();
                     self.log_in(&hello.challenge, self.pass.clone());
@@ -867,7 +997,9 @@ impl Session {
                 self.state.can_invite = ready.can_invite;
                 if let Ok(user) = ready.user.as_ref().try_into() {
                     self.user = user;
+                    self.state.user = user;
                 }
+                self.state.is_owner = ready.is_owner;
                 self.name_everyone();
                 self.wanted = None;
                 self.state.has_directs = !ready.inbox.is_empty();
@@ -888,6 +1020,20 @@ impl Session {
                 self.enter_channel();
                 self.list_members();
             }
+            Body::BlockList(list) => {
+                let people = list.people.into_iter().filter_map(|it| {
+                    let user = it.user.as_ref().try_into().ok()?;
+                    Some((user, shown_alias(&it.handle, "")))
+                });
+                self.listed_blocks = Some(people.collect());
+            }
+            Body::Ack(_) if self.report == Some(request_id) => {
+                self.report = None;
+                self.notice(
+                    "Reported to the owners of this server. They see who reported it, \
+                     and can answer you in private.",
+                );
+            }
             Body::MemberList(list) if self.watching => self.listed(list),
             Body::Invite(invite) => {
                 self.state.invite = Some(self.open_invite(invite));
@@ -907,22 +1053,26 @@ impl Session {
             Body::PresenceEvent(event) if event.scope == *channel => self.presence(event),
             Body::VoiceEvent(event) if event.scope == *channel => self.voice(event),
             Body::SpatialEvent(event) if event.scope == *channel => self.moved(event),
+            Body::TextEvent(event) if event.erased => self.erased(event),
             Body::TextEvent(event) if event.scope == *channel => self.text(event),
             // Nobody could show it later.
             Body::TextEvent(event) if is_direct(&event.scope) => {
-                if event.number == 0 && self.remembers {
+                if event.number == 0 && self.remembers && !self.is_blocked(&event.user) {
                     self.show_elsewhere(&event);
                 }
             }
             // A copy of what mentions the user.
             Body::TextEvent(event) => {
+                let blocked = self.is_blocked(&event.user);
                 let origin = event.origin;
-                if !origin.is_empty() && origin != *channel && !is_direct(&origin) {
+                let channel = &self.state.channel;
+                if !blocked && !origin.is_empty() && origin != *channel && !is_direct(&origin) {
                     self.state.mentioned.insert(origin);
                 }
             }
             Body::Direct(direct) => self.add_direct(direct),
             Body::DirectList(list) => {
+                self.hidden.clear();
                 let known: BTreeSet<_> = list.directs.iter().map(|it| it.scope.clone()).collect();
                 self.state.directs.retain(|scope, direct| {
                     // Those in voice follow.
@@ -1004,6 +1154,7 @@ impl Session {
             member.alias = shown_alias(&event.alias, &event.handle);
             member.handle = event.handle;
             member.user = event.user.as_ref().try_into().unwrap_or_default();
+            member.blocked = self.state.blocked.contains_key(&member.user);
         } else {
             self.close(&event.participant_id);
             self.state.members.remove(&event.participant_id);
@@ -1067,7 +1218,7 @@ impl Session {
         if event.participant_id == self.state.id {
             self.state.remark = remark;
         } else if let Some(member) = self.state.members.get_mut(&event.participant_id) {
-            member.remark = remark;
+            member.remark = remark.filter(|_| !member.blocked);
         } else if event.number == 0 && event.user.is_empty() {
             // Nobody could tell who that was.
             return;
@@ -1087,7 +1238,23 @@ impl Session {
         self.show_text(&event, false);
     }
 
+    fn erased(&mut self, event: pb::TextEvent) {
+        if event.scope == self.state.channel
+            && let Some(ask) = &mut self.ask
+        {
+            ask.held.retain(|it| it.number != event.number);
+        }
+        self.outputs.push_back(Output::Erase(Erase::Message {
+            server: self.state.server.clone(),
+            channel: event.scope,
+            number: event.number,
+        }));
+    }
+
     fn show_text(&mut self, event: &pb::TextEvent, earlier: bool) {
+        if event.erased || self.is_blocked(&event.user) {
+            return;
+        }
         let entry = self.entry(event);
         if !event.handle.is_empty() && self.state.writers.len() < MAX_WRITERS {
             self.state.writers.insert(event.handle.clone());
@@ -1115,6 +1282,8 @@ impl Session {
             text: printable(&event.text),
             timestamp_ms: event.timestamp_ms,
             mentions: mentions.then(|| own.clone()),
+            number: event.number,
+            user: event.user.as_ref().try_into().unwrap_or_default(),
         }
     }
 
@@ -1283,7 +1452,8 @@ impl Session {
 
     fn uttered(&mut self, event: pb::UtteranceEvent) {
         let remark = self.remark(event.utterance_id, &event.text, event.spoken, false);
-        if let Some(member) = self.state.members.get_mut(&event.participant_id) {
+        let member = self.state.members.get_mut(&event.participant_id);
+        if let Some(member) = member.filter(|it| !it.blocked) {
             // An update from before the latest utterance is late.
             let newest = member.remark.as_ref().map(|remark| remark.id);
             if newest.is_none_or(|newest| newest <= event.utterance_id) {
@@ -2223,6 +2393,8 @@ mod tests {
             text: String::new(),
             timestamp_ms: minutes * 60_000,
             mentions: None,
+            number: 0,
+            user: [0; 32],
         };
         let first = said("ann", 0);
         assert!(said("ann", 4).continues(&first));
@@ -2251,10 +2423,57 @@ mod tests {
                 text: "a [2J\nb".into(),
                 timestamp_ms: 0,
                 mentions: None,
+                number: 0,
+                user: [0; 32],
             },
             earlier: false,
         };
         assert_eq!(drain(&mut session), [Output::Chat(expected)]);
+    }
+
+    #[test]
+    fn erased_messages_go_away_and_reports_are_confirmed() {
+        let mut session = session(None);
+        drain(&mut session);
+        let event = pb::TextEvent {
+            scope: "lobby".into(),
+            number: 7,
+            erased: true,
+            ..Default::default()
+        };
+        receive(&mut session, Body::TextEvent(event));
+        let outputs = drain(&mut session);
+        let [Output::Erase(erase)] = &outputs[..] else {
+            panic!("{outputs:?}");
+        };
+        let server = session.state().server.clone();
+        let said = |number, user| Entry::Message {
+            name: "ann".into(),
+            text: "hi".into(),
+            timestamp_ms: 0,
+            mentions: None,
+            number,
+            user: [user; 32],
+        };
+        assert!(erase.covers(&server, "lobby", &said(7, 1)));
+        assert!(!erase.covers(&server, "lobby", &said(8, 1)));
+        assert!(!erase.covers(&server, "music", &said(7, 1)));
+        assert!(Erase::Author([1; 32]).covers("", "", &said(0, 1)));
+        assert!(!Erase::Author([1; 32]).covers("", "", &said(0, 2)));
+
+        session.report([2; 32], 7, "hi", "rude");
+        drain(&mut session);
+        let id = session.last_id;
+        let ack = Envelope::new(id, Body::Ack(pb::Ack::default()));
+        session.received(&ack.encode_to_vec());
+        let outputs = drain(&mut session);
+        assert!(
+            matches!(&outputs[..], [Output::Chat(Chat { entry: Entry::Notice(it), .. })]
+                if it.starts_with("Reported")),
+            "{outputs:?}"
+        );
+        session.received(&ack.encode_to_vec());
+        assert_eq!(drain(&mut session), []);
     }
 
     #[test]

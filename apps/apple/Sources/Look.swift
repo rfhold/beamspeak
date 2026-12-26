@@ -37,7 +37,7 @@ extension Font {
 /// Outlines from Lucide, as in the other clients.
 enum Glyph: String {
     case mic, micOff = "mic-off", call = "phone", hangUp = "phone-off", captions, people = "users", send
-    case hash, message = "message-circle", leave = "log-out", server, voice = "audio-lines"
+    case hash, message = "message-circle", leave = "log-out", server, more = "ellipsis", voice = "audio-lines"
 }
 
 struct Sign: View {

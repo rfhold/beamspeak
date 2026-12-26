@@ -65,8 +65,8 @@ quiet level and your speaking level.
 
 Everyone can choose a name when connecting. The client remembers it and uses it
 on every server. Whoever leaves it empty goes by the name of their account, if
-the server uses accounts; the browser client does not ask for another then. Where two people in a channel share a name, both are shown with
-the start of their key.
+the server uses accounts; the browser client does not ask for another then. Where
+two people in a channel share a name, both are shown with the start of their key.
 
 You connect to one server directly, your home, and to the others in its list
 through it. The desktop client lists the last few homes on its first page. "Make
@@ -81,6 +81,17 @@ person, or as many as you choose, up to 100, within 7 days. Whoever you remove
 cannot come back with a link made before. With a link for several people they
 could still make another account, so cancel it if you do not trust them. It opens the browser client, or can be entered as the server's address in
 any client.
+
+### Unwanted messages and people
+
+The options of a message or a person let anyone report or block them. Blocking
+hides people and their agents, and with `--store` the server remembers it for
+all devices of the user. Reports reach the owners as private messages, which
+needs accounts, a store and an owner who has signed in. Owners can delete any
+message that a channel keeps, and everyone can delete their own.
+
+`--refuse-words FILE` has a server refuse messages and names with any of the words
+in that file, one per line.
 
 ## Accounts
 
@@ -102,7 +113,8 @@ offers either to sign in or, if that is done, only to connect. The desktop and 3
 clients and the Android app open the browser for signing in. Each account has a name that no other has,
 whatever the case of its letters. On the service's page, users can change it, add passkeys,
 sign out devices, and get a link and QR code for using their account on another
-device, such as a phone.
+device, such as a phone. They can also delete their account there. Servers with a
+store ask the service every 10 minutes who did, and erase what they have of them.
 
 Whoever runs the service can `list` accounts, `block` them, and `recover` one
 whose passkeys are lost, which prints a link for making a new one. `--domain` is

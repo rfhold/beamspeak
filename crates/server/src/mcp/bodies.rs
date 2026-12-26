@@ -728,6 +728,7 @@ pub fn stop(shared: &Shared, principal: &Principal) -> Result<(), Refusal> {
 /// Says something to whoever is near, and returns who that is.
 pub fn say(shared: &Shared, principal: &Principal, text: &str) -> Result<Vec<String>, Refusal> {
     check_text(text)?;
+    shared.config.check_words(text)?;
     let (Some(body), Some(scene)) = (shared.bodies.get(principal), Scene::new(shared)) else {
         return not_there();
     };

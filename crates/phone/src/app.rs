@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use beamspeak_core::{
-    Chat, Client, Entry, Identity, Object, State, Status, hex, parse_server, put_first,
+    Client, Entry, Identity, Object, State, Status, Talk, hex, parse_hex, parse_server, put_first,
 };
 use beamspeak_native::{Config, Engine, Profile, Recognizer};
 use beamspeak_tower::{CHANNEL, LAYOUT, Layout};
@@ -42,6 +42,8 @@ struct Shared {
     screen: Screen,
     logs: HashMap<(String, String), Log>,
     state: Option<State>,
+    /// The state of the place in view, which may be a private conversation.
+    view: Option<State>,
     /// The user's public key, in hexadecimal.
     key: String,
     /// Whether the user came with an invite.
@@ -117,7 +119,10 @@ impl Phone {
         let shared = self.shared.lock().unwrap();
         let place = &shared.screen.place;
         let key = (place.server.clone(), place.channel.clone());
-        shared.logs.get(&key).map(Log::lines).unwrap_or_default()
+        match (shared.logs.get(&key), &shared.view) {
+            (Some(log), Some(view)) => log.lines(view),
+            _ => Vec::new(),
+        }
     }
 
     /// Goes to a server, or through an invite link, as `alias`.
@@ -207,6 +212,28 @@ impl Phone {
             }
         });
         true
+    }
+
+    /// Deletes a message in `place` for everyone. See [`Line::may_erase`].
+    pub fn erase(&self, place: Place, number: u64) {
+        self.update(move |client| client.erase(&place.channel, number));
+    }
+
+    /// Tells the server's owners about someone in `place`, and about a message
+    /// of theirs if there is a `number` or `text`. The answer is a notice.
+    pub fn report(&self, place: Place, user: String, number: u64, text: String, reason: String) {
+        if let Some(user) = parse_user(&user) {
+            self.update(move |client| {
+                client.report(&place.channel, user, number, &text, &reason);
+            });
+        }
+    }
+
+    /// Hides someone and their agents everywhere, or no longer.
+    pub fn block(&self, user: String, handle: String, blocked: bool) {
+        if let Some(user) = parse_user(&user) {
+            self.update(move |client| client.block(user, &handle, blocked));
+        }
     }
 
     pub fn load_earlier(&self) {
@@ -309,7 +336,7 @@ struct Worker {
 
 enum News {
     State,
-    Chat(Chat),
+    Talk(Talk),
     Object(Object),
 }
 
@@ -361,6 +388,7 @@ impl Worker {
         let mut shared = self.shared.lock().unwrap();
         shared.logs.clear();
         shared.state = None;
+        shared.view = None;
     }
 
     fn connect(&mut self, server: &str, alias: &str) {
@@ -407,7 +435,15 @@ impl Worker {
                     self.update(move |client| client.keep_open(&urls));
                 }
             }
-            News::Chat(chat) => {
+            News::Talk(Talk::Erase(erase)) => {
+                let mut shared = self.shared.lock().unwrap();
+                let mut changed = false;
+                for ((server, channel), log) in &mut shared.logs {
+                    changed |= log.erase(&erase, server, channel);
+                }
+                self.log_version += u64::from(changed);
+            }
+            News::Talk(Talk::Chat(chat)) => {
                 let mut shared = self.shared.lock().unwrap();
                 let shown = shared.state.as_ref().map(|it| &it.server);
                 if !chat.earlier
@@ -458,8 +494,10 @@ impl Worker {
         if let Some(engine) = &self.engine {
             let state = engine.state.borrow().clone();
             let voice = engine.voice.borrow();
-            screen.show(&state, engine.phone.borrow().as_ref(), &voice);
+            let phone = engine.phone.borrow().clone();
+            screen.show(&state, phone.as_ref(), &voice);
             screen.sites = self.sites(&state, &voice);
+            shared.view = phone.or_else(|| Some(state.clone()));
             shared.state = Some(state);
         }
         if screen != shared.screen {
@@ -491,13 +529,17 @@ impl Worker {
     }
 }
 
+fn parse_user(user: &str) -> Option<[u8; 32]> {
+    parse_hex(user)?.try_into().ok()
+}
+
 /// Waits for the engine to have something to say.
 async fn news(engine: &mut Option<Engine>) -> News {
     let Some(engine) = engine else {
         return std::future::pending().await;
     };
     tokio::select! {
-        Some(chat) = engine.chat.recv() => News::Chat(chat),
+        Some(chat) = engine.chat.recv() => News::Talk(chat),
         Some(object) = engine.objects.recv() => News::Object(object),
         Ok(()) = engine.state.changed() => News::State,
         Ok(()) = engine.voice.changed() => News::State,

@@ -7,7 +7,7 @@ out=Resources/Glyphs.xcassets
 rm -rf "$out"
 mkdir -p "$out"
 echo '{"info":{"author":"xcode","version":1}}' >"$out/Contents.json"
-for name in mic mic-off phone phone-off captions users send hash message-circle log-out server audio-lines wordmark; do
+for name in mic mic-off phone phone-off captions users send hash message-circle log-out server ellipsis audio-lines wordmark; do
     set="$out/$name.imageset"
     mkdir "$set"
     sed 's/currentColor/#000000/g' "$from/$name.svg" >"$set/$name.svg"

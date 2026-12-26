@@ -1,6 +1,8 @@
 //! Everything that an app draws, apart from the messages.
 
-use beamspeak_core::{Earlier, Member, State, Status, name_dots, name_hue};
+use beamspeak_core::{Earlier, Member, State, Status, hex, name_dots, name_hue};
+
+use crate::log::known;
 
 #[derive(Debug, Clone, PartialEq, Default, uniffi::Record)]
 pub struct Screen {
@@ -39,6 +41,10 @@ pub struct Screen {
     pub voice: Voice,
     /// What was just said aloud, the latest last.
     pub captions: Vec<Caption>,
+    /// Whom the user has blocked, here or on other servers.
+    pub blocked: Vec<Face>,
+    /// The page that deletes the user's account, if they have one.
+    pub delete_account_link: Option<String>,
     pub can_invite: bool,
     /// A new link to send to others, and what to say about it.
     pub invite: Option<String>,
@@ -97,6 +103,9 @@ pub struct Face {
     pub name: String,
     pub handle: String,
     pub is_me: bool,
+    /// For [`crate::Phone::block`]. Empty for those who cannot be blocked.
+    pub user: String,
+    pub blocked: bool,
     /// From 0 to 1.
     pub hue: f32,
     /// Their icon, row by row, as many of each.
@@ -210,6 +219,23 @@ impl Screen {
             text: remark.text.clone(),
         });
         self.captions = captions.collect();
+        let blocked = state.blocked.iter().map(|(user, handle)| {
+            let user = hex(user);
+            let face = face(if handle.is_empty() {
+                &user[..8]
+            } else {
+                handle
+            });
+            Face {
+                handle: handle.clone(),
+                user,
+                blocked: true,
+                ..face
+            }
+        });
+        self.blocked = blocked.collect();
+        let signed_in = !state.accounts.is_empty() && !state.handle.is_empty();
+        self.delete_account_link = signed_in.then(|| format!("{}/#delete", state.accounts));
         self.can_invite = state.can_invite;
         self.invite = state.invite.as_ref().map(|it| it.link.clone());
         let note = state.invite.as_ref().map(|it| it.instructions());
@@ -224,6 +250,8 @@ fn person(member: &Member, is_me: bool, state: &State) -> Face {
         name: member.name.clone(),
         handle: if is_me { &state.handle } else { &member.handle }.clone(),
         is_me,
+        user: known(state, &member.user),
+        blocked: member.blocked,
         in_voice: member.in_voice,
         muted: member.muted,
         speaking: member.speaking,

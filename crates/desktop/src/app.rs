@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use beamspeak_core::{
-    Earlier, Entry, Limit, LinkPhase, MAX_INVITED, MAX_TEXT_BYTES, Member, State, is_direct,
+    Earlier, Entry, Limit, LinkPhase, MAX_INVITED, MAX_TEXT_BYTES, Member, State, Talk, is_direct,
     parse_server, put_first,
 };
 use beamspeak_tower::{Layout, Site};
@@ -17,6 +17,7 @@ use gpui_kit::{
 };
 
 use crate::log::Log;
+use crate::matter::{Act, Matter};
 use crate::mention::Completion;
 use crate::people::{Row, rows};
 use crate::{Command, Start, Update};
@@ -94,12 +95,16 @@ pub struct BeamSpeak {
     pub(crate) completion: Completion,
     /// Whom or what to remove if the user confirms it.
     pub(crate) removing: Option<Removal>,
+    /// What to do about whom if the user confirms it.
+    pub(crate) asking: Option<(Act, Matter)>,
+    /// Why the user reports someone.
+    pub(crate) reason: Entity<InputState>,
     pub(crate) people_scroll: UniformListScrollHandle,
     pub(crate) view: View,
     /// For what moves by itself.
     started: Instant,
     ticking: Option<Task<()>>,
-    _subscriptions: [Subscription; 8],
+    _subscriptions: [Subscription; 9],
 }
 
 /// What the user looks at.
@@ -144,6 +149,7 @@ impl BeamSpeak {
         let (new_name, new_server) = (input("Name"), input("wss://host"));
         let other_name = input("Name");
         let new_person = input("Write to @name");
+        let reason = input("What is wrong? (optional)");
         let invited = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value("1")
@@ -167,7 +173,7 @@ impl BeamSpeak {
                 cx.notify();
             }
         };
-        let (connect, connect_as, enter, write, say, redeem, add, rename) = (
+        let (connect, connect_as, enter, write, say, redeem, add, rename, confirm) = (
             on_enter(Self::connect),
             on_enter(Self::connect),
             on_enter(Self::enter_channel),
@@ -176,6 +182,7 @@ impl BeamSpeak {
             on_enter(Self::use_invite),
             on_enter(Self::add_server),
             on_enter(Self::rename_server),
+            on_enter(Self::confirm),
         );
         let subscriptions = [
             cx.subscribe_in(&server, window, move |this, _, event, window, cx| {
@@ -189,6 +196,9 @@ impl BeamSpeak {
             }),
             cx.subscribe_in(&other_name, window, move |this, _, event, window, cx| {
                 rename(this, event, window, cx)
+            }),
+            cx.subscribe_in(&reason, window, move |this, _, event, window, cx| {
+                confirm(this, event, window, cx)
             }),
             cx.subscribe_in(&alias, window, move |this, _, event, window, cx| {
                 connect_as(this, event, window, cx)
@@ -241,6 +251,8 @@ impl BeamSpeak {
             options,
             has_3d: start.has_3d,
             removing: None,
+            asking: None,
+            reason,
             new_channel,
             new_person,
             invite_link,
@@ -295,7 +307,12 @@ impl BeamSpeak {
                 self.phone = phone.map(|phone| *phone);
                 self.arrive(before, window, cx);
             }
-            Update::Chat(chat) => {
+            Update::Talk(Talk::Erase(erase)) => {
+                for ((server, channel), log) in &mut self.logs {
+                    log.erase(|entry| erase.covers(server, channel, entry), cx);
+                }
+            }
+            Update::Talk(Talk::Chat(chat)) => {
                 let state = self.state.as_ref();
                 if !chat.earlier
                     && matches!(chat.entry, Entry::Message { .. })
@@ -349,6 +366,7 @@ impl BeamSpeak {
         if let Some(Removal::Messages(_)) = self.removing {
             self.removing = None;
         }
+        self.asking = None;
         self.completion = Completion::default();
         if let Some((server, channel, title)) = now {
             self.log((server, channel), cx);
@@ -426,7 +444,7 @@ impl BeamSpeak {
         added.push(name.into());
     }
 
-    fn send(&self, command: Command) {
+    pub(crate) fn send(&self, command: Command) {
         let _ = self.commands.unbounded_send(command);
     }
 }
@@ -638,6 +656,7 @@ impl BeamSpeak {
         }
         self.view = view;
         self.removing = None;
+        self.asking = None;
         self.renaming = None;
         self.servers_problem = None;
         cx.notify();

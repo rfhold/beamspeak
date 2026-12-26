@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
-use beamspeak_core::{Destination, Entry, Identity, State, Status};
+use beamspeak_core::{Destination, Entry, Identity, State, Status, Talk};
 use beamspeak_native::synthetic::{Heard, Recorder, ToneAudio};
 use beamspeak_native::{Config, Engine, Recognizer, Utterance};
 use beamspeak_pass::Issuer;
@@ -228,7 +228,9 @@ async fn two_users_talk_mute_leave_and_return_by(voice: Voice) {
     alice.engine.update(|session| session.say("hi"));
     let message = async {
         loop {
-            if let Entry::Message { text, .. } = bob.engine.chat.recv().await.unwrap().entry {
+            if let Talk::Chat(chat) = bob.engine.chat.recv().await.unwrap()
+                && let Entry::Message { text, .. } = chat.entry
+            {
                 return text;
             }
         }

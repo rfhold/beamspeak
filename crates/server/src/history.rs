@@ -38,6 +38,18 @@ pub struct Keep {
     pub seconds: u64,
 }
 
+/// What is left of an erased message. Its place stays, as numbers have no gaps.
+fn erased(event: pb::TextEvent) -> pb::TextEvent {
+    pb::TextEvent {
+        scope: event.scope,
+        number: event.number,
+        timestamp_ms: event.timestamp_ms,
+        expires_ms: event.expires_ms,
+        erased: true,
+        ..Default::default()
+    }
+}
+
 /// Holding one keeps everyone else from adding messages to the channel.
 pub struct Open(OwnedMutexGuard<Option<Channel>>);
 
@@ -70,6 +82,20 @@ impl Histories {
             *channel = Some(Channel::load(self.store.clone(), scope, now_ms).await?);
         }
         Ok(Open(channel))
+    }
+
+    /// Every scope with messages.
+    pub async fn scopes(&self) -> Result<Vec<String>> {
+        let mut scopes = Vec::new();
+        for key in self.store.keys("log").await? {
+            let name = key.split('.').nth(1).and_then(decode);
+            let name = name.with_context(|| format!("{key} is of no channel"))?;
+            // Those of one channel are next to each other.
+            if scopes.last() != Some(&name) {
+                scopes.push(name);
+            }
+        }
+        Ok(scopes)
     }
 }
 
@@ -154,6 +180,46 @@ impl Open {
         Ok((messages, more && !expired))
     }
 
+    /// The message with this number, unless it is gone.
+    pub async fn get(&mut self, number: u64, now_ms: i64) -> Result<Option<pb::TextEvent>> {
+        let event = self.channel().read(number, now_ms).await?;
+        Ok(event.filter(|it| !it.erased))
+    }
+
+    /// Erases those messages that `is_meant` picks, and returns what to send to
+    /// everyone who may have them.
+    pub async fn erase(
+        &mut self,
+        now_ms: i64,
+        is_meant: impl Fn(&pb::TextEvent) -> bool + Sync,
+    ) -> Result<Vec<pb::TextEvent>> {
+        let channel = &*self.channel();
+        let is_meant = &is_meant;
+        let work = stream::iter(channel.numbers.clone());
+        let work = work.map(|number| channel.erase_one(number, now_ms, is_meant));
+        let erased: Vec<_> = work.buffered(PARALLEL).try_collect().await?;
+        Ok(erased.into_iter().flatten().collect())
+    }
+
+    /// As [`Self::erase`], for one message.
+    pub async fn erase_one(&mut self, number: u64, now_ms: i64) -> Result<Option<pb::TextEvent>> {
+        self.channel().erase_one(number, now_ms, &|_| true).await
+    }
+
+    /// Deletes every message, and how long to keep them.
+    pub async fn clear(&mut self) -> Result<()> {
+        let channel = self.channel();
+        let messages = channel.numbers.clone();
+        let keys = messages.map(|number| channel.message(number));
+        for key in keys.chain([format!("keep.{}", channel.key)]) {
+            if let Some(entry) = channel.store.get(&key).await? {
+                channel.store.delete(&key, entry.revision).await?;
+            }
+        }
+        channel.numbers.start = channel.numbers.end;
+        Ok(())
+    }
+
     /// Has the channel keep messages like this from now on. Those it has never
     /// stay longer than that either.
     pub async fn set_keep(&mut self, keep: Keep, now_ms: i64) -> Result<()> {
@@ -206,6 +272,34 @@ impl Channel {
         let event = pb::TextEvent::decode(&entry.value[..]).context("a damaged message")?;
         let is_over = event.expires_ms > 0 && event.expires_ms <= now_ms;
         Ok((!is_over).then_some(event))
+    }
+
+    async fn erase_one(
+        &self,
+        number: u64,
+        now_ms: i64,
+        is_meant: &(impl Fn(&pb::TextEvent) -> bool + Sync),
+    ) -> Result<Option<pb::TextEvent>> {
+        let key = self.message(number);
+        for _ in 0..ATTEMPTS {
+            let Some(entry) = self.store.get(&key).await? else {
+                return Ok(None);
+            };
+            let event = pb::TextEvent::decode(&entry.value[..]).context("a damaged message")?;
+            let left = event.expires_ms - now_ms;
+            if event.erased || event.expires_ms > 0 && left <= 0 || !is_meant(&event) {
+                return Ok(None);
+            }
+            let lifetime = event.expires_ms > 0;
+            let lifetime = lifetime.then(|| Duration::from_millis(left as u64));
+            let event = erased(event);
+            let value = event.encode_to_vec();
+            let put = self.store.put(&key, &value, entry.revision, lifetime);
+            if put.await?.is_some() {
+                return Ok(Some(event));
+            }
+        }
+        bail!("{key} keeps changing")
     }
 
     /// Applies the limit to the messages that are there.
@@ -307,6 +401,17 @@ fn encode(name: &str) -> String {
     bytes.collect()
 }
 
+/// The opposite of [`encode`].
+fn decode(word: &str) -> Option<String> {
+    let mut parts = word.split('=');
+    let mut bytes = parts.next()?.as_bytes().to_vec();
+    for part in parts {
+        bytes.push(u8::from_str_radix(part.get(..2)?, 16).ok()?);
+        bytes.extend(part[2..].bytes());
+    }
+    String::from_utf8(bytes).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,6 +498,37 @@ mod tests {
         open.set_keep(keep(0), now_ms()).await.unwrap();
         let news = open.add(said("again", 0)).await.unwrap();
         assert!(news[0].number > newest);
+    }
+
+    #[tokio::test]
+    async fn erased_messages_leave_only_their_place() {
+        let store = Store::memory().unwrap();
+        let histories = Histories::new(store.clone());
+        let now = now_ms();
+        for scope in ["lobby", "direct/ab ü=", "a.b"] {
+            let mut open = histories.open(scope, now).await.unwrap();
+            open.set_keep(keep(DAY), now).await.unwrap();
+            for text in ["one", "two", "three"] {
+                open.add(said(text, 0)).await.unwrap();
+            }
+        }
+        let mut scopes = histories.scopes().await.unwrap();
+        scopes.sort();
+        assert_eq!(scopes, ["a.b", "direct/ab ü=", "lobby"]);
+
+        let mut open = histories.open("lobby", now).await.unwrap();
+        let erased = open.erase(now, |it| it.text == "two").await.unwrap();
+        let [gone] = &erased[..] else {
+            panic!("{erased:?}");
+        };
+        assert!(gone.erased && gone.text.is_empty() && gone.expires_ms > now);
+        assert_eq!(open.get(gone.number, now).await.unwrap(), None);
+        assert_eq!(open.erase_one(gone.number, now).await.unwrap(), None);
+        let (left, _) = texts(&mut open, 0, 0).await;
+        assert_eq!(left, ["one", "", "three"]);
+        open.clear().await.unwrap();
+        assert_eq!(texts(&mut open, 0, 0).await, (vec![], false));
+        assert_eq!(histories.scopes().await.unwrap().len(), 2);
     }
 
     #[tokio::test]

@@ -77,8 +77,15 @@ button:disabled { opacity: 0.5; pointer-events: none; transition: opacity 0.15s 
 .menu li[aria-selected="true"]::before { background: var(--you); mask: url(icons/check.svg) center / contain no-repeat; }
 .menu li:is(:hover, :focus) { background: var(--hover); color: var(--bright); }
 
+/* What can be done about a message or a person. */
+.popup { position: fixed; z-index: 15; min-width: 9rem; padding: 4px; background: var(--plate); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 8px 24px #000; font-size: 0.875rem; }
+.popup li { padding: 0.4rem 0.75rem; border-radius: 8px; white-space: nowrap; cursor: pointer; outline: 0; }
+.popup li:is(:hover, :focus) { background: var(--hover); color: var(--bright); }
+button.more { flex: none; width: 1.75rem; height: 1.5rem; padding: 0; color: var(--muted); background: none; border: 0; }
+button.more:hover { color: var(--bright); background: var(--hover); }
+
 /* Safari on phones zooms in on fields with smaller text. */
-@media (pointer: coarse) { input, textarea { font-size: 16px; } .menu li { padding-block: 0.6rem; } }
+@media (pointer: coarse) { input, textarea { font-size: 16px; } :is(.menu, .popup) li { padding-block: 0.6rem; } }
 
 /* Firefox can only make them thin; the others can draw the desktop client's. */
 ::-webkit-scrollbar { width: 14px; height: 14px; }
@@ -97,6 +104,8 @@ a:hover { color: var(--bright); }
 .icon.hash { --icon: url(icons/hash.svg); }
 .icon.server { --icon: url(icons/server.svg); }
 .icon.up { --icon: url(icons/arrow-up.svg); }
+.icon.user { --icon: url(icons/user.svg); }
+.icon.ellipsis { --icon: url(icons/ellipsis.svg); }
 .icon.users { --icon: url(icons/users.svg); }
 .icon.plus { --icon: url(icons/plus.svg); }
 .icon.send { --icon: url(icons/send.svg); }
@@ -222,10 +231,11 @@ i.busy::after { content: none; }
 #directs .unread { color: var(--bright); }
 #directs .pip { flex: none; width: 8px; height: 8px; margin-left: auto; border-radius: 50%; background: var(--system); }
 #managing { flex: none; padding: 0.5rem; border-top: 1px solid var(--border); }
-#managing button { width: 100%; height: 34px; gap: 0.6rem; justify-content: start; padding: 0 0.5rem 0 0.75rem; font-size: 1rem; color: var(--muted); background: none; border: 0; }
-#managing button:hover { color: var(--bright); background: var(--hover); }
+#managing :is(button, a) { width: 100%; height: 34px; gap: 0.6rem; justify-content: start; padding: 0 0.5rem 0 0.75rem; font-size: 1rem; color: var(--muted); background: none; border: 0; }
+#managing a { display: flex; align-items: center; border-radius: 10px; text-decoration: none; }
+#managing :is(button, a):hover { color: var(--bright); background: var(--hover); }
 #managing button[aria-current="page"] { background: none; }
-#managing button .icon { color: var(--faint); }
+#managing .icon { color: var(--faint); }
 
 /* What owners manage. */
 .managed { flex: 1; min-width: 0; display: flex; flex-direction: column; outline: 0; }
@@ -291,7 +301,8 @@ i.busy::after { content: none; }
 #redeem button { flex: none; }
 #people li button { flex: none; width: 1.75rem; height: 1.75rem; margin-left: auto; padding: 0; color: var(--muted); background: none; border: 0; }
 #people li button:hover { color: var(--bright); background: var(--hover); }
-#people li i + button, #people li i + .unseen + button { margin-left: 0; }
+#people li :is(i, button, small) + button, #people li i + .unseen + button { margin-left: 0; }
+#people li small { flex: none; margin-left: auto; font-size: 0.75rem; color: var(--failed); }
 @media (hover: hover) { #people li:not(:hover) button:not(:focus-visible) { opacity: 0; } }
 #people li.speaking { color: var(--system); }
 
@@ -315,7 +326,9 @@ i.busy::after { content: none; }
 .log { height: 100%; scrollbar-gutter: stable; overflow-y: auto; display: flex; flex-direction: column-reverse; overflow-wrap: anywhere; }
 .log > div { padding: 0.5rem 6px 0.5rem 1.25rem; }
 /* Browsers skip those out of view, yet still find text in them. */
-.row { content-visibility: auto; contain-intrinsic-size: auto 2rem; display: grid; grid-template-columns: 34px 1fr; column-gap: 0.6rem; padding: 0.1rem 0; }
+.row { position: relative; content-visibility: auto; contain-intrinsic-size: auto 2rem; display: grid; grid-template-columns: 34px 1fr; column-gap: 0.6rem; padding: 0.1rem 0; }
+.row > .more { position: absolute; top: 0; right: 0; background: var(--background); }
+@media (hover: hover) { .row:not(:hover) > .more:not(:focus-visible, :focus) { opacity: 0; } }
 .row > .avatar { grid-row: span 2; margin-top: 2px; }
 .row > .body, .row > .author { grid-column: 2; min-width: 0; }
 .row.heading { padding-top: 0.55rem; }

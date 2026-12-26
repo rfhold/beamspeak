@@ -3,6 +3,8 @@ use std::fmt;
 
 use beamspeak_voice::proximity::Pose;
 
+use crate::session::Entry;
+
 /// More would leave no room for the chat.
 const MAX_CAPTIONS: usize = 3;
 /// As many as fit above the keyboard of a phone.
@@ -35,6 +37,14 @@ pub struct State {
     pub directs: BTreeMap<String, Direct>,
     /// Whether the user can write to people in private here.
     pub has_directs: bool,
+    /// Who the server takes the user for.
+    pub user: [u8; 32],
+    /// Whether they own the server.
+    pub is_owner: bool,
+    /// The service with their account. Empty without one.
+    pub accounts: String,
+    /// Whom the user has blocked, here or elsewhere, with their handles.
+    pub blocked: BTreeMap<[u8; 32], String>,
     /// Whether the user may invite others to this server.
     pub can_invite: bool,
     /// The one that the user just made, to send its link to others.
@@ -189,6 +199,8 @@ pub struct Member {
     pub handle: String,
     /// Their account, or else their public key. Stays the same everywhere.
     pub user: [u8; 32],
+    /// Whether the user has blocked them.
+    pub blocked: bool,
     pub pose: Option<Pose>,
     /// Whether they are looking at their phone.
     pub on_phone: bool,
@@ -333,6 +345,20 @@ impl State {
             None if is_direct(&self.channel) => String::new(),
             None => self.channel.clone(),
         }
+    }
+
+    /// Whether this is someone whom the user can block or report.
+    pub fn is_other(&self, user: &[u8; 32]) -> bool {
+        *user != [0; 32] && *user != self.user
+    }
+
+    /// Whether the user may erase this message in the channel in view.
+    pub fn may_erase(&self, entry: &Entry) -> bool {
+        let Entry::Message { number, user, .. } = entry else {
+            return false;
+        };
+        let owns = self.is_owner && !is_direct(&self.channel);
+        *number > 0 && (*user == self.user || owns)
     }
 
     /// The conversations in the order to list them: whatever wants attention

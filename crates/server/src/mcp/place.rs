@@ -344,6 +344,7 @@ impl Agent {
             (messages, more) = or_unsaved(page)?;
         }
         let older = messages.first().filter(|_| more).map(|it| it.number);
+        messages.retain(|it| !it.erased);
         if before.is_none() {
             // What was said while nothing was kept.
             let agents = &self.0.shared.agents;
