@@ -83,6 +83,11 @@ fn device_name() -> String {
 struct Answer {
     pass: Option<String>,
     #[serde(default)]
+    proofs: Vec<String>,
+    issuer: Option<String>,
+    #[serde(default)]
+    prekeys: usize,
+    #[serde(default)]
     name: String,
     error: Option<String>,
 }
@@ -112,8 +117,54 @@ pub fn get_pass(accounts: &str, key: &str, code: Option<&str>) -> Result<Grant, 
         .map_err(|err| failed(&err))?;
     let pass = answer.pass.as_deref().and_then(parse_hex);
     let name = answer.name;
-    pass.map(|pass| Grant { pass, name })
+    let issuer = answer
+        .issuer
+        .as_deref()
+        .and_then(parse_hex)
+        .and_then(|it| it.try_into().ok());
+    let proofs = answer
+        .proofs
+        .iter()
+        .filter_map(|it| parse_hex(it))
+        .collect();
+    pass.zip(issuer)
+        .map(|(pass, issuer)| Grant {
+            pass,
+            proofs,
+            name,
+            issuer,
+            prekeys: answer.prekeys,
+        })
         .ok_or_else(|| PassProblem::Failed(answer.error.unwrap_or("no pass came back".into())))
+}
+
+pub(crate) fn keys(accounts: &str, request: &[u8]) -> Result<Vec<u8>, String> {
+    let agent: Agent = Agent::config_builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_global(Some(TIMEOUT))
+        .build()
+        .into();
+    let mut response = agent
+        .post(format!("{accounts}/api/keys"))
+        .content_type("text/plain")
+        .send(beamspeak_core::hex(request))
+        .map_err(|err| err.to_string())?;
+    let answer: serde_json::Value = response
+        .body_mut()
+        .with_config()
+        .limit(128 * 1024)
+        .read_json()
+        .map_err(|err| err.to_string())?;
+    answer["answer"]
+        .as_str()
+        .and_then(parse_hex)
+        .ok_or_else(|| {
+            answer["error"]
+                .as_str()
+                .unwrap_or("no keys came back")
+                .to_owned()
+        })
 }
 
 #[cfg(test)]

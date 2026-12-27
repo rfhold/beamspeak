@@ -6,16 +6,17 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ ${1:-} != inside ]]; then
     cargo build -q -p beamspeak-server -p beamspeak-accounts -p beamspeak-native --bins --examples
-    # Only to give the name its addresses.
-    exec unshare -rm "$0" inside
+    exec unshare -rmn "$0" inside
 fi
 
+ip link set lo up
 port=18870
+export BEAMSPEAK_URL="ws://localhost:$port"
 source scripts/nats-cluster.sh
 logs=$nats_folder
 servers=()
 trap 'kill -9 "${servers[@]}" $(jobs -p) 2>/dev/null || true; stop_nats' EXIT
-printf '127.0.0.1%s beamspeak.test\n' 1 2 3 >"$logs/hosts"
+printf '127.0.0.1%s localhost\n' 1 2 3 >"$logs/hosts"
 echo 'hosts: files' >"$logs/nsswitch"
 echo 'multi on' >"$logs/host.conf"
 mount --bind "$logs/hosts" /etc/hosts
@@ -24,7 +25,7 @@ mount --bind "$logs/nsswitch" /etc/nsswitch.conf
 
 owner=$(target/debug/examples/witness --key)
 serve() {
-    target/debug/beamspeak-server "127.0.0.1$1:$port" --public-url "ws://beamspeak.test:$port" \
+    target/debug/beamspeak-server "127.0.0.1$1:$port" --public-url "$BEAMSPEAK_URL" \
         --store "$NATS_URLS/standby" --owner "$owner" >"$logs/server$1" 2>&1 &
     servers[$1]=$!
 }
@@ -46,7 +47,7 @@ serve 2
 serve 3
 target/debug/examples/witness 50 >"$logs/witness" 2>&1 &
 witness=$!
-target/debug/examples/probe "ws://beamspeak.test:$port" --hz 1000 --seconds 50 >"$logs/probe" 2>&1 &
+target/debug/examples/probe "$BEAMSPEAK_URL" --hz 1000 --seconds 50 >"$logs/probe" 2>&1 &
 sleep 8
 grep -q 'standing by' "$logs/server2" && grep -q 'standing by' "$logs/server3" || fail "nobody stands by"
 
@@ -70,7 +71,7 @@ accounts() {
     mkdir -p "$logs/accounts$1"
     cp "$logs/issuer.key" "$logs/accounts$1/"
     target/debug/beamspeak-accounts --data "$logs/accounts$1" --store "$NATS_URLS/accounts" \
-        serve "127.0.0.1$1:18875" --url https://id.test --domain id.test --server wss://a.test \
+        serve "127.0.0.1$1:18875" --url http://localhost:18875 --domain localhost --server "$BEAMSPEAK_URL" \
         >"$logs/server-accounts$1" 2>&1 &
     servers[1$1]=$!
 }

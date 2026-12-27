@@ -329,7 +329,7 @@ impl Page {
         get::<HtmlElement>("sign-in").set_hidden(!sign_in);
         get::<HtmlElement>("redeem").set_hidden(!state.needs_invite);
         set_text(&get("trouble"), &trouble.unwrap_or_default());
-        let count = phone.map_or_else(|| state.head_count(), |_| "Private".into());
+        let count = phone.map_or_else(|| state.head_count(), |it| it.privacy().into());
         set_text(&get("count"), &count);
         self.show_people(chat);
         self.show_controls(state, voice);
@@ -1031,7 +1031,7 @@ fn show_title(name: &str, private: bool) {
 /// Lets the user talk in the private conversation in view.
 fn show_call(state: &State, voice: &State, phone: Option<&State>) {
     let button = get::<HtmlButtonElement>("call");
-    button.set_hidden(phone.is_none());
+    button.set_hidden(!phone.is_some_and(|it| it.can_call() || it.in_voice));
     let Some(phone) = phone else {
         return;
     };

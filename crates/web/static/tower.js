@@ -1,4 +1,5 @@
 import init from "./beamspeak-spatial.js";
+import { start } from "./identity.js";
 
 const problem = document.getElementById("problem");
 const view = document.getElementById("view");
@@ -51,7 +52,7 @@ if (gl) {
   addEventListener("resize", fit);
   addEventListener("error", ({ message }) => fail(`The tower stopped working: ${message}`));
   try {
-    await init();
+    await start(init);
     if (problem.textContent === "Loading the tower") problem.hidden = true;
   } catch (error) {
     fail(`The tower failed to load: ${error}`);

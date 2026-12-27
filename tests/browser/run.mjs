@@ -143,7 +143,8 @@ async function interfaceTests(page) {
     page.eval(`(() => { const log = document.querySelector(".log:not([hidden])"); return ${expression}; })()`);
   await scroll(`(() => {
     // Fills it up without the server, which limits how fast one may talk.
-    const row = log.querySelector(".row:has(strong)");
+    const row = log.querySelector(".row:has(strong)").cloneNode(true);
+    row.dataset.fixture = "";
     while (log.firstChild.childElementCount < 9999) log.firstChild.prepend(row.cloneNode(true));
   })()`);
   await said("newest", "true");
@@ -193,6 +194,8 @@ async function interfaceTests(page) {
   await until("channel", async () => (await page.text("title")) === "lobby");
   step("channels keep their own messages");
 
+  // The accessibility checks only need the real messages.
+  await scroll(`void log.querySelectorAll("[data-fixture]").forEach(row => row.remove())`);
   for (const [role, name] of [
     ["textbox", "Message"], ["textbox", "Join a channel"], ["button", "lobby"],
     ["button", "Join voice"], ["button", "Send"], ["button", "Leave this server"],
@@ -267,13 +270,45 @@ async function directTests(page) {
   step("direct voice works as both offerer and answerer");
 }
 
+async function deleteDevice(page) {
+  await page.eval(`new Promise((resolve, reject) => {
+    const request = indexedDB.deleteDatabase("beamspeak.identity");
+    request.onsuccess = () => resolve();
+    request.onerror = request.onblocked = (event) => reject(new Error(event.type));
+  })`);
+}
+
+async function newGuest(page) {
+  await deleteDevice(page);
+  await page.eval("localStorage.clear()");
+}
+
 // On a server that admits only its owner and whoever they invite.
 async function inviteTests(web) {
   const page = await firefox.page(web);
   await until("form", () => page.eval(`document.activeElement?.id === "server"`));
+  await deleteDevice(page);
+  await page.reload();
+  await until("missing identity refused", async () => (await page.text("problem")).includes("missing or damaged"));
   await page.eval(`void localStorage.setItem("beamspeak.identity", "${hex(owner.d)}")`);
   await page.reload();
   await join(page);
+  assert.equal(await page.eval(`localStorage.getItem("beamspeak.identity").startsWith("protected-v1:")`), true);
+  assert.equal(await page.eval(`new Promise((resolve, reject) => {
+    const request = indexedDB.open("beamspeak.identity");
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      const read = db.transaction("device").objectStore("device").get("identity");
+      db.close();
+      read.onerror = () => reject(read.error);
+      read.onsuccess = () => {
+        const { key, ciphertext } = read.result;
+        resolve(!key.extractable && key.algorithm.name === "AES-GCM" && ciphertext.byteLength === 80);
+      };
+    };
+  })`), true);
+  step("a missing device is refused and a legacy owner migrates to protected storage");
   await page.click("#members");
   await page.eval(`document.getElementById("invited").value = "2"`);
   await page.click("#invite");
@@ -282,7 +317,7 @@ async function inviteTests(web) {
   const code = link.slice(link.indexOf("#"));
   const instructions = (words) => until(words, async () => (await page.text("instructions")).includes(words));
   await instructions("up to 2 people");
-  await page.eval("localStorage.clear()");
+  await newGuest(page);
 
   const guest = await firefox.page(`${web}${code}`);
   await until("form", () => guest.eval(`document.activeElement?.id === "server"`));
@@ -304,14 +339,14 @@ async function inviteTests(web) {
 
   await join(guest);
   assert.equal(await nameOf(guest), "Ann", "the alias is remembered");
-  await guest.eval("localStorage.clear()");
+  await newGuest(guest);
   await guest.reload();
   await until("form", () => guest.eval(`document.activeElement?.id === "server"`));
   await guest.selectAll();
   await guest.keys(link, "Enter");
   await online(guest);
   await until("no invite left", async () => !(await page.text("roster-lists")).includes("Open invites"));
-  await guest.eval("localStorage.clear()");
+  await newGuest(guest);
   await guest.reload();
   await until("form", () => guest.eval(`document.activeElement?.id === "server"`));
   await guest.selectAll();

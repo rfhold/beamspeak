@@ -10,6 +10,8 @@ StartLimitIntervalSec=0
 EnvironmentFile=/etc/beamspeak/%i.env
 # NATS_USER and NATS_PASSWORD, if the store is there.
 EnvironmentFile=-/etc/beamspeak/%i.nats
+LoadCredential=store.key:/etc/beamspeak/store.key
+Environment=BEAMSPEAK_STORE_KEY=%d/store.key
 # What a new store begins with: `--members=` and `--tower=` these files.
 ExecStartPre=/bin/touch /var/lib/beamspeak/%i/members
 ExecStartPre=/bin/sh -c 'test -e /var/lib/beamspeak/%i/tower.json || test ! -e /etc/beamspeak/%i.tower.json || cp /etc/beamspeak/%i.tower.json /var/lib/beamspeak/%i/tower.json'

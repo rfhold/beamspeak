@@ -20,11 +20,14 @@ pulumi() { command pulumi --cwd infra/pulumi "$@"; }
 # Restores a backup into a folder of its own, to see that it works.
 try_out() {
     cargo build -q -p beamspeak-store --bins
+    : "${BEAMSPEAK_BACKUP_KEY:?Set BEAMSPEAK_BACKUP_KEY to the backup key file}"
+    openssl rand -hex 32 >"$work/restore.key"
     tar -tf "$1" | sed -n 's/\.sqlite$//p' | while read -r name; do
         echo "$name $work/tried/$name.sqlite"
     done >"$work/stores"
     [[ -s $work/stores ]]
-    PATH=$PWD/target/debug:$PATH BEAMSPEAK_STORES=$work/stores packaging/assets/beamspeak-backup restore <"$1"
+    PATH=$PWD/target/debug:$PATH BEAMSPEAK_STORES=$work/stores BEAMSPEAK_STORE_KEY=$work/restore.key \
+        packaging/assets/beamspeak-backup restore <"$1"
 }
 
 if [[ $1 == up ]]; then
@@ -37,6 +40,7 @@ if [[ $1 == up ]]; then
 fi
 
 [[ -d $place ]] || { echo "not a folder: $place" >&2; exit 1; }
+[[ -r ${BEAMSPEAK_BACKUP_KEY:-} ]] || { echo "missing backup key file" >&2; exit 1; }
 read -ra hosts < <(pulumi stack output --stack "$stack" --json ipv4s | tr -d '[]",\n'; echo)
 host=${hosts[0]}
 machines=()

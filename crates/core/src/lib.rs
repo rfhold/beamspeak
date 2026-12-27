@@ -10,20 +10,24 @@ mod accounts;
 mod client;
 mod identity;
 mod invite;
+mod keys;
+mod letters;
 mod markdown;
 mod session;
 mod state;
 
 pub use accounts::{Grant, PassProblem, accounts_in, greeting, sign_in_link};
+pub use beamspeak_media::Frames;
 pub use beamspeak_protocol::{
-    IceServer, MAX_ALIAS_CHARS, MAX_INVITED, MAX_TEXT_BYTES, clean_alias, find_mentions,
-    open_mention,
+    IceServer, MAX_ALIAS_CHARS, MAX_INVITED, MAX_TEXT_BYTES, clean_alias, connection_address,
+    find_mentions, open_mention,
 };
 pub use client::{Client, Destination, Guest, voice_number};
 pub use identity::{Identity, hex, parse_hex};
 pub use invite::{parse_server, put_first};
+pub use keys::{Archive, expired as key_expired};
 pub use markdown::{MENTION, is_web, link_mentions, markdown};
-pub use session::{Call, Chat, Entry, Erase, Object, Output, Session, TICK, Talk};
+pub use session::{Call, Chat, Entry, Erase, MediaKey, Object, Output, Session, TICK, Talk};
 pub use state::{
     Direct, Earlier, Keep, Limit, Link, LinkPhase, Member, NAME_DOTS, OpenInvite, Person, Remark,
     Roster, State, Status, Suggestion, glint, is_direct, name_dots, name_hue, voice_level,

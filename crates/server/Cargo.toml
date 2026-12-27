@@ -21,6 +21,7 @@ getrandom.workspace = true
 httpdate = "1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
+ice = { package = "is", version = "0.12", default-features = false }
 percent-encoding = "2"
 serde_json = "1"
 tokio.workspace = true

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use anyhow::{Context, Result, ensure};
 use beamspeak_core::{Destination, parse_server};
-use beamspeak_protocol::address;
+use beamspeak_protocol::{address, connection_address};
 use serde::{Deserialize, Serialize};
 
 use crate::plan::Side;
@@ -61,7 +61,8 @@ impl Layout {
         let mut seen = HashSet::new();
         for (_, site) in layout.sites() {
             let name = &site.name;
-            address(&site.url).with_context(|| format!("{name} has a bad url: {}", site.url))?;
+            connection_address(&site.url)
+                .with_context(|| format!("{name} needs wss:// or a local development server"))?;
             ensure!(site.rooms.len() <= MAX_ROOMS, "{name} has too many rooms");
             let names = [name].into_iter().chain(site.channels());
             for name in names {
@@ -274,20 +275,26 @@ pub(crate) mod tests {
 
     #[test]
     fn layouts_survive_being_written_and_mistakes_are_errors() {
-        let layout = tower(3, 2);
+        let mut layout = tower(3, 2);
+        for floor in &mut layout.floors {
+            for site in [&mut floor.left, &mut floor.right].into_iter().flatten() {
+                site.url = format!("wss://{}.example", site.name);
+            }
+        }
         assert_eq!(Layout::parse(&layout.to_json()).unwrap(), layout);
         let site = |url: &str, rooms: &str| {
             format!(
                 r#"{{"floors": [{{"left": {{"name": "a", "url": "{url}", "rooms": {rooms}}}}}]}}"#
             )
         };
-        assert!(Layout::parse(site("ws://a", r#"["b"]"#).as_bytes()).is_ok());
+        assert!(Layout::parse(site("ws://[::1]", r#"["b"]"#).as_bytes()).is_ok());
         for bad in [
             r#"{"floors": []}"#.into(),
             site("http://a", "[]"),
-            site("ws://a", r#"["b", "b"]"#),
-            site("ws://a", r#"["lobby"]"#),
-            site("ws://a", r#"[" "]"#),
+            site("ws://a", "[]"),
+            site("wss://a", r#"["b", "b"]"#),
+            site("wss://a", r#"["lobby"]"#),
+            site("wss://a", r#"[" "]"#),
         ] {
             assert!(Layout::parse(bad.as_bytes()).is_err(), "{bad}");
         }
@@ -304,7 +311,7 @@ pub(crate) mod tests {
         assert_eq!(names(&layout), ["home.example"]);
         layout.add("A", "a.example").unwrap();
         layout.add("Home", "wss://home.example:443/").unwrap();
-        layout.add("", "ws://b.example:81").unwrap();
+        layout.add("", "wss://b.example:81").unwrap();
         assert_eq!(names(&layout), ["Home", "A", "b.example:81"]);
         assert_eq!(layout.list(HOME)[0].url, HOME);
         assert_eq!(layout.floors.len(), 2);

@@ -89,6 +89,8 @@ pub struct Place {
     pub server: String,
     pub channel: String,
     pub is_private: bool,
+    pub privacy: String,
+    pub can_call: bool,
     pub title: String,
 }
 
@@ -161,6 +163,8 @@ impl Place {
             server: state.server.clone(),
             channel: state.channel.clone(),
             is_private,
+            privacy: state.privacy().into(),
+            can_call: state.can_call(),
             title: state.title(),
         }
     }

@@ -2,7 +2,7 @@
 //!
 //! Everything under `src/gen` is generated from `proto/` by `buf generate`.
 
-use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::ops::Range;
 
 mod generated {
@@ -15,7 +15,17 @@ pub use prost::Message;
 pub use envelope::Body;
 pub use rtc_signal::Signal;
 
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
+pub const MAX_PREKEYS: usize = 100;
+pub const SHARE_BATCH: usize = 16;
+/// Private history and unused public prekeys each last thirty days.
+pub const PRIVATE_SECONDS: u64 = 30 * 24 * 60 * 60;
+
+pub fn key_request_payload(request: &KeyRequest) -> Vec<u8> {
+    let mut unsigned = request.clone();
+    unsigned.signature = Default::default();
+    [b"beamspeak-keys-v1\0".as_slice(), &unsigned.encode_to_vec()].concat()
+}
 /// The longest message a server accepts.
 pub const MAX_TEXT_BYTES: usize = 4096;
 pub const MAX_ALIAS_CHARS: usize = 32;
@@ -179,9 +189,109 @@ pub fn address(url: &str) -> Option<String> {
     valid.then(|| format!("{host}:{port}"))
 }
 
+/// The login address of a server we can connect to. Plain WebSockets are
+/// reserved for local development. Check before looking up any hostname.
+pub fn connection_address(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !matches!(scheme, "ws" | "wss")
+        || url.contains(['#', '\\'])
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let authority = rest.split(['/', '?']).next()?;
+    if authority.contains('+') {
+        return None;
+    }
+    let server = address(url)?;
+    let (host, port) = server.rsplit_once(':')?;
+    if port == "0" {
+        return None;
+    }
+    // Browsers also interpret shortened, octal and hexadecimal IPv4 hosts.
+    let last = host.trim_end_matches('.').rsplit('.').next()?;
+    if (last.bytes().all(|b| b.is_ascii_digit()) || last.starts_with("0x"))
+        && host.parse::<Ipv4Addr>().is_err()
+    {
+        return None;
+    }
+    (scheme == "wss" || local_address(&server)).then_some(server)
+}
+
+/// Whether a normalized `host:port` is an explicit loopback address.
+pub fn local_address(server: &str) -> bool {
+    let Some((host, _)) = server.rsplit_once(':') else {
+        return false;
+    };
+    host == "localhost"
+        || host == "[::1]"
+        || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// An account service must be an origin, with no path or credentials.
+pub fn account_address(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("http")?;
+    let (_, host) = rest.split_once("://")?;
+    if host.contains(['/', '?']) {
+        return None;
+    }
+    connection_address(&format!("ws{rest}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connections_require_tls_off_loopback() {
+        for url in [
+            "wss://voice.example:8443/path?key=value",
+            "wss://[2001:db8::1]",
+            "ws://LOCALHOST:8080/",
+            "ws://127.0.0.2",
+            "ws://[::1]:8080",
+        ] {
+            assert_eq!(connection_address(url).unwrap(), address(url).unwrap());
+        }
+        for url in [
+            "ws://voice.example",
+            "ws://10.0.0.2",
+            "ws://0.0.0.0",
+            "ws://[::]",
+            "ws://localhost.example",
+            "ws://localhost.",
+            "ws://localhost@remote",
+            "ws://127.1",
+            "ws://0177.0.0.1",
+            "ws://2130706433",
+            "ws://0x7f000001",
+            "ws://[0:0:0:0:0:0:0:1]",
+            "ws://[::ffff:127.0.0.1]",
+            "ws://localhost:+80",
+            "ws://localhost:0",
+            "ws://localhost\\@remote",
+            "wss://user@remote",
+            "wss://remote/#invite=x",
+            "https://remote",
+            "file://localhost",
+        ] {
+            assert_eq!(connection_address(url), None, "{url}");
+        }
+        assert_eq!(account_address("http://[::1]").as_deref(), Some("[::1]:80"));
+        assert_eq!(
+            account_address("https://id.example").as_deref(),
+            Some("id.example:443")
+        );
+        for url in [
+            "http://remote",
+            "https://user@remote",
+            "https://remote/path",
+            "https://remote?x",
+            "wss://remote",
+        ] {
+            assert_eq!(account_address(url), None, "{url}");
+        }
+    }
 
     #[test]
     fn addresses_are_what_urls_connect_to() {

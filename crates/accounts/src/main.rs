@@ -48,7 +48,7 @@ enum Command {
         /// Name, or the start of the id.
         account: String,
         /// Where browsers find this service.
-        #[arg(long)]
+        #[arg(long, value_parser = parse_origin)]
         url: String,
     },
     /// Keep an account out of all servers, within 15 minutes.
@@ -63,11 +63,11 @@ enum Command {
 /// Run the service. It needs a TLS proxy in front, except on localhost.
 #[derive(Args)]
 struct Serve {
-    #[arg(default_value = "127.0.0.1:8082")]
+    #[arg(default_value = "127.0.0.1:8082", value_parser = parse_listener)]
     addr: SocketAddr,
 
     /// Where browsers find this service, such as `https://id.example.com`.
-    #[arg(long)]
+    #[arg(long, value_parser = parse_origin)]
     url: String,
 
     /// The domain that passkeys belong to, such as `example.com`. Changing it
@@ -77,8 +77,30 @@ struct Serve {
 
     /// A server to make passes for, such as `wss://voice.example.com`. May be
     /// repeated.
-    #[arg(long = "server", value_name = "URL", required = true)]
+    #[arg(long = "server", value_name = "URL", required = true, value_parser = parse_server)]
     servers: Vec<String>,
+}
+
+fn parse_origin(url: &str) -> Result<String, &'static str> {
+    let url = url.trim_end_matches('/');
+    beamspeak_protocol::account_address(url)
+        .ok_or("expected an HTTPS origin or local HTTP origin")?;
+    Ok(url.into())
+}
+
+fn parse_server(url: &str) -> Result<String, &'static str> {
+    let url = url.trim_end_matches('/');
+    beamspeak_protocol::connection_address(url)
+        .ok_or("expected wss://HOST or ws:// on loopback")?;
+    Ok(url.into())
+}
+
+fn parse_listener(input: &str) -> Result<SocketAddr, &'static str> {
+    input
+        .parse::<SocketAddr>()
+        .ok()
+        .filter(|addr| addr.ip().is_loopback())
+        .ok_or("bind to loopback and use a local TLS reverse proxy for remote clients")
 }
 
 #[tokio::main]
@@ -101,8 +123,13 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::PublicKey => println!("{}", hex(issuer()?.public_key().as_bytes())),
         Command::Serve(args) => {
+            if args.url.starts_with("https://")
+                || args.servers.iter().any(|url| url.starts_with("wss://"))
+            {
+                beamspeak_store::Store::require_encryption(&place)?;
+            }
             let config = Config {
-                url: args.url.trim_end_matches('/').into(),
+                url: args.url,
                 domain: args.domain,
                 servers: args.servers,
                 issuer: issuer()?,
@@ -143,7 +170,7 @@ async fn main() -> Result<()> {
                 .add_recovery(&account.id, SystemTime::now() + DAY)
                 .await?;
             println!("For {}, once, within a day:", account.name);
-            println!("{}/#recover={code}", url.trim_end_matches('/'));
+            println!("{url}/#recover={code}");
         }
         Command::Block { account } => block(&store().await?, &account, true).await?,
         Command::Unblock { account } => block(&store().await?, &account, false).await?,
@@ -163,5 +190,28 @@ async fn find(store: &Store, text: &str) -> Result<Account> {
         Ok([account]) => Ok(account),
         Err(found) if found.is_empty() => bail!("nobody goes by {text}; see `list`"),
         Err(_) => bail!("several people go by {text}, so use the id; see `list`"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_service_accepts_only_secure_public_urls() {
+        assert!(parse_listener("127.0.0.1:8082").is_ok());
+        assert!(parse_listener("[::]:8082").is_err());
+        assert!(parse_server("ws://remote").is_err());
+        assert!(parse_server("wss://remote").is_ok());
+        assert!(parse_origin("http://remote").is_err());
+        assert!(parse_origin("http://[::1]:8082").is_ok());
+        assert_eq!(
+            parse_origin("https://id.example/").unwrap(),
+            "https://id.example"
+        );
+        assert!(
+            Cli::try_parse_from(["accounts", "recover", "someone", "--url", "http://remote"])
+                .is_err()
+        );
     }
 }

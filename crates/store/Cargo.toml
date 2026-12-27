@@ -9,5 +9,6 @@ anyhow.workspace = true
 clap.workspace = true
 async-nats = { version = "0.53", default-features = false, features = ["aws-lc-rs", "kv", "nkeys", "nuid", "server_2_10", "server_2_11", "server_2_12"] }
 futures-util.workspace = true
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled-sqlcipher-vendored-openssl"] }
+zeroize = "1"
 tokio.workspace = true

@@ -482,6 +482,9 @@ impl Body {
     }
 
     fn hear(&mut self, shared: &Shared, event: &pb::UtteranceEvent) {
+        if event.spoken {
+            return;
+        }
         let people = shared.hub.lock().unwrap().people(&event.scope);
         let speaker = people.into_iter().find(|it| it.0 == event.participant_id);
         let Some((_, from, at)) = speaker else {
@@ -744,6 +747,7 @@ pub fn say(shared: &Shared, principal: &Principal, text: &str) -> Result<Vec<Str
             utterance_id,
             text: text.into(),
             spoken: false,
+            caption: None,
         };
         hub.utter(utterance, &body.tower.member().id, range)?;
     }

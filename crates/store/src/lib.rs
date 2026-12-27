@@ -5,18 +5,22 @@
 //! they have not seen.
 
 mod copy;
+#[cfg(test)]
+mod encryption;
 mod lease;
 mod nats;
 mod sqlite;
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, TryStreamExt, stream};
 
-pub use copy::copy;
+pub use copy::{PREKEY_GENERATION, copy};
 pub use lease::{Lease, Turn};
+pub use sqlite::import_plaintext;
 
 /// The revision of what does not exist.
 pub const ABSENT: u64 = 0;
@@ -45,6 +49,19 @@ enum Backend {
 }
 
 impl Store {
+    /// Check before opening (and possibly creating) a file for a public service.
+    pub fn require_encryption(place: &str) -> Result<()> {
+        ensure!(
+            !place.starts_with("nats://") && !place.starts_with("tls://"),
+            "public services require encrypted SQLite storage"
+        );
+        ensure!(
+            place == ":memory:" || std::env::var_os("BEAMSPEAK_STORE_KEY").is_some(),
+            "set BEAMSPEAK_STORE_KEY to the path of a file containing 64 random hex digits"
+        );
+        Ok(())
+    }
+
     /// The path of a SQLite file, or a bucket on NATS, as
     /// `nats://HOST:PORT,HOST:PORT/BUCKET`. Either is created if missing, with
     /// three copies if there are as many hosts. For NATS, the environment may
@@ -67,9 +84,26 @@ impl Store {
         Self::file(":memory:".as_ref())
     }
 
-    /// A SQLite file, created if missing.
-    pub fn file(path: &std::path::Path) -> Result<Self> {
-        Ok(Self(Backend::Sqlite(sqlite::Sqlite::open(path)?)))
+    /// A SQLite file, encrypted when BEAMSPEAK_STORE_KEY names a key file.
+    pub fn file(path: &Path) -> Result<Self> {
+        Self::sqlite(path, std::env::var_os("BEAMSPEAK_STORE_KEY"))
+    }
+
+    /// An encrypted store always needs an independent backup key.
+    pub fn backup(path: &Path) -> Result<Self> {
+        let key = std::env::var_os("BEAMSPEAK_BACKUP_KEY");
+        if let Some(live) = std::env::var_os("BEAMSPEAK_STORE_KEY") {
+            let backup = key.as_deref().context("BEAMSPEAK_BACKUP_KEY required")?;
+            sqlite::separate_keys(Path::new(&live), Path::new(backup))?;
+        }
+        Self::sqlite(path, key)
+    }
+
+    fn sqlite(path: &Path, key: Option<std::ffi::OsString>) -> Result<Self> {
+        Ok(Self(Backend::Sqlite(sqlite::Sqlite::open(
+            path,
+            key.as_deref().map(Path::new),
+        )?)))
     }
 
     /// A bucket on NATS, created if missing with this many copies. `servers`
@@ -118,8 +152,11 @@ impl Store {
         }
     }
 
-    /// Adds many values at once. Fails if any of them is already there.
-    pub(crate) async fn add(&self, entries: &[(String, Entry)]) -> Result<()> {
+    /// Inserts absent values. Atomic on SQLite; NATS can partially succeed.
+    pub async fn add(&self, entries: &[(String, Entry)]) -> Result<()> {
+        for (key, _) in entries {
+            check(key)?;
+        }
         match &self.0 {
             Backend::Sqlite(it) => it.add(entries),
             Backend::Nats(_) => {

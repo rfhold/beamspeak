@@ -7,11 +7,18 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use beamspeak_core::{Identity, clean_alias, put_first};
 
-/// Files beside each other, named after the one with the key.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod secure;
+
+/// Settings named after the profile's original key path.
 #[derive(Debug, Clone)]
 pub struct Profile(PathBuf);
 
 impl Profile {
+    pub fn remember_keys(&self, identity: Identity) -> Identity {
+        identity.with_archive(Records(self.0.with_extension("keys")))
+    }
+
     /// Whoever has the file at `key` is this user.
     pub fn new(key: PathBuf) -> Self {
         Self(key)
@@ -52,6 +59,50 @@ impl Profile {
 
     fn read(&self, extension: &str) -> String {
         fs::read_to_string(self.0.with_extension(extension)).unwrap_or_default()
+    }
+}
+
+struct Records(PathBuf);
+
+impl beamspeak_core::Archive for Records {
+    fn read(&self, name: &str) -> Option<Vec<u8>> {
+        fs::read(self.0.join(name)).ok()
+    }
+
+    fn write(&self, name: &str, data: &[u8]) -> bool {
+        let save = || -> std::io::Result<()> {
+            fs::create_dir_all(&self.0)?;
+            let mut file = tempfile::NamedTempFile::new_in(&self.0)?;
+            file.write_all(data)?;
+            file.as_file().sync_all()?;
+            file.persist_noclobber(self.0.join(name))?;
+            #[cfg(unix)]
+            fs::File::open(&self.0)?.sync_all()?;
+            Ok(())
+        };
+        save().is_ok()
+    }
+
+    fn remove(&self, name: &str) {
+        let _ = fs::remove_file(self.0.join(name));
+    }
+
+    fn prune(&self, now_ms: u64) {
+        let Ok(files) = fs::read_dir(&self.0) else {
+            return;
+        };
+        for file in files.flatten() {
+            let name = file.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.len() == 64
+                && name.bytes().all(|b| b.is_ascii_hexdigit())
+                && file.file_type().is_ok_and(|ty| ty.is_file())
+                && let Some(record) = self.read(name)
+                && beamspeak_core::key_expired(&record, now_ms)
+            {
+                self.remove(name);
+            }
+        }
     }
 }
 

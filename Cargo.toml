@@ -11,6 +11,7 @@ license = "Apache-2.0"
 beamspeak-protocol = { path = "crates/protocol" }
 beamspeak-pass = { path = "crates/pass" }
 beamspeak-core = { path = "crates/core" }
+beamspeak-media = { path = "crates/media" }
 beamspeak-voice = { path = "crates/voice" }
 beamspeak-relay = { path = "crates/relay" }
 beamspeak-server = { path = "crates/server" }

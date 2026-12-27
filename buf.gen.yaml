@@ -4,6 +4,7 @@ plugins:
     out: crates/protocol/src/gen
     opt:
       - bytes=.
+      - boxed=.beamspeak.v1.TextEvent.sealed
       - file_descriptor_set
   - local: protoc-gen-prost-crate
     out: crates/protocol/src/gen

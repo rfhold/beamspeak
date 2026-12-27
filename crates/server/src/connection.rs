@@ -237,10 +237,14 @@ async fn login(
         .admit(&key, &proof.address, &proof.pass, &proof.invite)
         .await?;
     let mut handle = String::new();
+    let mut renamed = false;
     if let (Some(name), Some(directory)) = (name, &shared.directory) {
         // Without it, they can still talk to whoever is there.
         match directory.meet(&user, &name).await {
-            Ok(()) => handle = name,
+            Ok(changed) => {
+                handle = name;
+                renamed = changed;
+            }
             Err(err) => eprintln!("cannot remember {name}: {err:#}"),
         }
     }
@@ -250,8 +254,10 @@ async fn login(
     };
 
     let id = Uuid::new_v4().to_string();
+    let voice_id = shared.last_voice_id.fetch_add(1, Ordering::Relaxed) + 1;
     let ready = pb::SessionReady {
         participant_id: id.clone(),
+        voice_id,
         session_id: Uuid::new_v4().to_string(),
         ice_servers: shared.config.ice_servers.clone(),
         relayed_voices: shared.voices,
@@ -262,12 +268,19 @@ async fn login(
         is_owner: shared.config.is_owner(&user),
     };
     outbox.send(request_id, Body::SessionReady(ready));
-    let voice_id = shared.last_voice_id.fetch_add(1, Ordering::Relaxed) + 1;
     let mut member = Member::new(id, user, voice_id, outbox.clone());
     member.handle = handle;
     let is_owner = shared.config.is_owner(&user);
-    shared.hub.lock().unwrap().connect(&member, is_owner);
     let talker = Talker { member, shared };
+    if renamed {
+        talker.refresh_handles().await?;
+    }
+    talker
+        .shared
+        .hub
+        .lock()
+        .unwrap()
+        .connect(&talker.member, is_owner);
     match talker.block_list().await {
         Ok(Some(list)) => outbox.send(0, Body::BlockList(list)),
         Ok(None) => {}
@@ -378,6 +391,22 @@ impl Client {
                 if admitted.user != self.talker.member.user {
                     return refuse("other_user", "that pass belongs to another account");
                 }
+                if let Some(name) = admitted.name
+                    && !self.talker.member.handle.is_empty()
+                    && self.talker.member.handle != name
+                {
+                    let directory = self.talker.directory()?;
+                    or_unsaved(directory.meet(&admitted.user, &name).await)?;
+                    self.talker.member.handle = name;
+                    self.talker.refresh_handles().await?;
+                    let mut hub = self.talker.shared.hub.lock().unwrap();
+                    for scope in &self.scopes {
+                        hub.rename(scope, &self.talker.member);
+                        if self.voice_scope.as_ref() == Some(scope) {
+                            self.tell_call(&hub, scope);
+                        }
+                    }
+                }
                 self.expires = admitted.expires;
             }
             Body::InviteCreate(pb::InviteCreate { people }) => self.invite(people).await?,
@@ -407,6 +436,10 @@ impl Client {
                     return refuse("not_in_scope", "subscribe to that scope first");
                 }
                 self.talker.say(&scope, text).await?;
+            }
+            Body::SealedText(sealed) => {
+                self.check_there(&sealed.scope)?;
+                self.talker.say_sealed(sealed).await?;
             }
             Body::DirectOpen(pb::DirectOpen { people }) => {
                 let direct = self.talker.open_direct(&people).await?;
@@ -477,7 +510,7 @@ impl Client {
                 shared.config.check_words(&alias)?;
                 self.talker.member.alias = alias;
                 for scope in &self.scopes {
-                    hub.rename(scope, id, &self.talker.member.alias);
+                    hub.rename(scope, &self.talker.member);
                 }
                 Ok(())
             }
@@ -520,12 +553,35 @@ impl Client {
                 }
                 Ok(())
             }
+            Body::VoiceKey(key) => hub.voice_key(id, key),
+            Body::VoiceShare(share) => hub.voice_share(id, share),
+            Body::VoiceShares(batch) => {
+                if batch.shares.len() > pb::SHARE_BATCH {
+                    return refuse("invalid_voice_share", "too many recipients");
+                }
+                for share in batch.shares {
+                    // A listener can leave while the rest are still joining.
+                    if let Err(problem) = hub.voice_share(id, share)
+                        && problem.code != "not_in_scope"
+                    {
+                        return Err(problem);
+                    }
+                }
+                Ok(())
+            }
             Body::UtterancePublish(update) => {
-                check_text(&update.text)?;
-                match shared.config.check_words(&update.text) {
-                    // Nobody types captions, so there is nothing to correct.
-                    Err(_) if update.spoken => return Ok(()),
-                    result => result?,
+                match (&update.caption, update.spoken) {
+                    (Some(caption), true)
+                        if update.text.is_empty()
+                            && caption.sequence > 0
+                            && caption.signature.len() == 64
+                            && (41..=pb::MAX_TEXT_BYTES + 40)
+                                .contains(&caption.ciphertext.len()) => {}
+                    (None, false) => {
+                        check_text(&update.text)?;
+                        shared.config.check_words(&update.text)?;
+                    }
+                    _ => return refuse("invalid_caption", "captions must be encrypted"),
                 }
                 hub.utter(update, id, shared.config.range())
             }

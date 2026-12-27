@@ -14,7 +14,7 @@ use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AnyWindowHandle, HeadlessAppContext, px, size};
 
 const HOME: &str = "ws://127.0.0.1:8080";
-const THERE: &str = "ws://b";
+const THERE: &str = "wss://b";
 
 const CHAT: [(&str, &str); 8] = [
     (
@@ -211,7 +211,7 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
         for (name, url) in [
             ("Private", HOME),
             ("Think Tank", THERE),
-            ("Public", "ws://c"),
+            ("Public", "wss://c"),
         ] {
             layout.add(name, url)?;
         }

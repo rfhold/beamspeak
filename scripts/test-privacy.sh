@@ -34,17 +34,33 @@ contacts() {
         sort | xargs
 }
 
-far=ws://10.9.0.2:8080
-(on $FAR_SERVER target/debug/beamspeak-server 10.9.0.2:8080 >"$logs/far" 2>&1) &
-(on $HOME_SERVER target/debug/beamspeak-server 10.9.0.1:8080 --gateway-to $far >"$logs/home" 2>&1) &
+export SSL_CERT_FILE="$logs/ca.pem"
+openssl req -new -x509 -days 1 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -subj '/CN=BeamSpeak test CA' -addext 'basicConstraints=critical,CA:TRUE' \
+    -keyout "$logs/ca.key" -out "$SSL_CERT_FILE"
+for n in $HOME_SERVER $FAR_SERVER; do
+    ip=10.9.0.$n
+    openssl req -new -x509 -days 1 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+        -CA "$SSL_CERT_FILE" -CAkey "$logs/ca.key" -subj "/CN=$ip" \
+        -addext "subjectAltName=IP:$ip" -addext 'basicConstraints=critical,CA:FALSE' \
+        -keyout "$logs/$n.key" -out "$logs/$n.pem"
+    (on "$n" python3 scripts/test-proxy.py "$ip" "$logs/$n.pem" "$logs/$n.key" >"$logs/proxy$n" 2>&1) &
+done
+
+home=wss://10.9.0.1:8443
+far=wss://10.9.0.2:8443
+(on $FAR_SERVER target/debug/beamspeak-server 127.0.0.1:8080 --public-url "$far" \
+    --voice-address 10.9.0.2 >"$logs/far" 2>&1) &
+(on $HOME_SERVER target/debug/beamspeak-server 127.0.0.1:8080 --public-url "$home" \
+    --voice-address 10.9.0.1 --gateway-to "$far" >"$logs/home" 2>&1) &
 sleep 1
-(on $GUEST target/debug/examples/probe ws://10.9.0.1:8080 --open $far --hz 440 --seconds 10 >"$logs/guest" 2>&1) &
+(on $GUEST target/debug/examples/probe "$home" --open "$far" --hz 440 --seconds 10 >"$logs/guest" 2>&1) &
 (on $LOCAL target/debug/examples/probe $far --hz 1000 --seconds 10 >"$logs/local" 2>&1) &
 sleep 9
 
 expect() {
     echo "$1: $2"
-    [[ $2 == "$3" ]] || { echo "expected $3" >&2; tail -n 5 "$logs"/* >&2; exit 1; }
+    [[ $2 == "$3" ]] || { echo "expected $3" >&2; tail -n 5 "$logs"/{home,far,guest,local,proxy*} >&2; exit 1; }
 }
 expect "the guest contacted" "$(contacts $GUEST)" "10.9.0.1"
 expect "the far server contacted" "$(contacts $FAR_SERVER)" "10.9.0.1 10.9.0.4"

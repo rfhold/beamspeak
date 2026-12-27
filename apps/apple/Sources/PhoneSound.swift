@@ -1,4 +1,5 @@
 import AVFAudio
+import Darwin
 
 private let rate = 48_000.0
 
@@ -40,11 +41,20 @@ final class PhoneSound: Sound, @unchecked Sendable {
         }
         try lock.withLock {
             microphone = line
-            if running?.listens != true { try start() }
+            if running?.listens != true {
+                try start()
+            } else {
+                running?.input?.use(line)
+            }
         }
     }
 
-    func closeMicrophone() { close { microphone = nil } }
+    func closeMicrophone() {
+        close {
+            microphone = nil
+            running?.input?.use(nil)
+        }
+    }
 
     func openSpeaker(line: SoundLine) throws {
         try lock.withLock {
@@ -75,10 +85,8 @@ final class PhoneSound: Sound, @unchecked Sendable {
     private func start() throws {
         stop()
         do {
-            running = try Running { [weak self] samples in
-                guard let self else { return }
-                lock.withLock { self.microphone }?.recorded(samples: samples)
-            }
+            running = try Running()
+            running?.input?.use(microphone)
         } catch {
             throw Problem.Failed(reason: "sound does not work: \(error.localizedDescription)")
         }
@@ -111,11 +119,12 @@ final class PhoneSound: Sound, @unchecked Sendable {
 /// An engine that is on.
 private final class Running {
     let listens: Bool
+    private(set) var input: MicrophoneQueue?
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
     private let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2)!
 
-    init(heard: @escaping @Sendable ([Float]) -> Void) throws {
+    init() throws {
         listens = AVAudioApplication.shared.recordPermission == .granted
         let session = AVAudioSession.sharedInstance()
         if listens {
@@ -127,14 +136,14 @@ private final class Running {
         try session.setPreferredIOBufferDuration(0.01)
         try session.setActive(true)
         engine.attach(player)
-        if listens { try listen(heard) }
+        if listens { try listen() }
         engine.connect(player, to: engine.mainMixerNode, format: format)
         engine.prepare()
         try engine.start()
         player.play()
     }
 
-    private func listen(_ heard: @escaping @Sendable ([Float]) -> Void) throws {
+    private func listen() throws {
         let input = engine.inputNode
         // This also removes echo and noise.
         try input.setVoiceProcessingEnabled(true)
@@ -142,15 +151,17 @@ private final class Running {
         guard given.sampleRate > 0, given.channelCount > 0 else {
             throw Problem.Failed(reason: "the microphone does not open")
         }
-        let resampler = Resampler(from: given.sampleRate)
-        let queue = DispatchQueue(label: "microphone", qos: .userInteractive)
+        let queue = MicrophoneQueue(rate: given.sampleRate)
+        self.input = queue
         // A tap would hand over a tenth of a second at a time.
-        let sink = AVAudioSinkNode { _, count, buffers in
+        let sink = AVAudioSinkNode { timestamp, count, buffers in
+            let began = timestamp.pointee.mHostTime
+            let captured = began == 0 ? mach_absolute_time() : began
             let first = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: buffers)).first
             guard let first, let data = first.mData?.assumingMemoryBound(to: Float.self) else { return noErr }
             let step = max(Int(first.mNumberChannels), 1)
             let samples = (0..<Int(count)).map { data[$0 * step] }
-            queue.async { heard(resampler.convert(samples)) }
+            queue.heard(samples, at: captured)
             return noErr
         }
         engine.attach(sink)
@@ -174,6 +185,29 @@ private final class Running {
     func stop() {
         player.stop()
         engine.stop()
+    }
+}
+
+/// Change destinations in sample order. Each line gets its own resampler.
+private final class MicrophoneQueue: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "microphone", qos: .userInteractive)
+    private let rate: Double
+    private var receiver: (SoundLine, Resampler, UInt64)?
+
+    init(rate: Double) { self.rate = rate }
+
+    func use(_ line: SoundLine?) {
+        let start = mach_absolute_time()
+        queue.async { [self] in
+            receiver = line.map { ($0, Resampler(from: rate), start) }
+        }
+    }
+
+    func heard(_ samples: [Float], at captured: UInt64) {
+        queue.async { [self] in
+            guard let (line, resampler, start) = receiver, captured >= start else { return }
+            line.recorded(samples: resampler.convert(samples))
+        }
     }
 }
 

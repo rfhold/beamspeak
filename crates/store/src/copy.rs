@@ -9,6 +9,13 @@ use crate::{Entry, PARALLEL, Store};
 /// How much to hold in memory and to save at once.
 const BATCH: usize = 500;
 
+/// Restoring a snapshot must never reissue one-use device keys.
+pub const PREKEY_GENERATION: &str = "prekey_generation";
+
+fn portable(key: &str) -> bool {
+    !matches!(key, LEASE | PREKEY_GENERATION)
+}
+
 /// Copies everything to a store that is empty, or has only some of the same
 /// because an earlier try was interrupted. Returns how many values that was.
 /// The first store can be in use: each value is copied as it is at some moment
@@ -18,7 +25,7 @@ pub async fn copy(from: &Store, to: &Store) -> Result<usize> {
     let mut done = HashSet::new();
     for key in to.keys("").await? {
         if let Some(there) = to.get(&key).await? {
-            let entry = from.get(&key).await?.filter(|_| key != LEASE);
+            let entry = from.get(&key).await?.filter(|_| portable(&key));
             let same = entry.is_some_and(|entry| entry.value == there.value);
             ensure!(same, "there is something else already");
             done.insert(key);
@@ -32,7 +39,7 @@ pub async fn copy(from: &Store, to: &Store) -> Result<usize> {
         });
         let found: Vec<Option<(String, Entry)>> = found.buffered(PARALLEL).try_collect().await?;
         // Whoever is active there is not so here.
-        let found = found.into_iter().flatten().filter(|(key, _)| key != LEASE);
+        let found = found.into_iter().flatten().filter(|(key, _)| portable(key));
         let found: Vec<_> = found.collect();
         let missing = found.iter().filter(|(key, _)| !done.contains(key));
         let missing: Vec<_> = missing.cloned().collect();

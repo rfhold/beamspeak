@@ -27,6 +27,26 @@ const GATHER_POLL_MS: u32 = 20;
 /// In seconds. Avoids clicks when volumes change.
 const SMOOTHING: f64 = 0.03;
 
+#[wasm_bindgen(raw_module = "/frames.js")]
+extern "C" {
+    #[derive(Clone)]
+    type FrameWorker;
+
+    #[wasm_bindgen(constructor, catch)]
+    fn new(failed: &js_sys::Function) -> Result<FrameWorker, JsValue>;
+    #[wasm_bindgen(method, catch)]
+    fn attach(
+        this: &FrameWorker,
+        endpoint: &JsValue,
+        sender: bool,
+        relayed: bool,
+    ) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, catch)]
+    fn install(this: &FrameWorker, sender: bool, id: u32, key: &[u8]) -> Result<(), JsValue>;
+    #[wasm_bindgen(method)]
+    fn close(this: &FrameWorker);
+}
+
 pub enum LinkEvent {
     /// The local offer or answer is ready to send.
     Described(String),
@@ -40,6 +60,8 @@ pub struct Link {
     /// Whether packets name the speaker.
     relayed: bool,
     pc: RtcPeerConnection,
+    frames: FrameWorker,
+    _on_failure: Closure<dyn Fn()>,
     voices: Rc<RefCell<Vec<Voice>>>,
     outgoing: Rc<RefCell<Outgoing>>,
     _on_track: Closure<dyn Fn(RtcTrackEvent)>,
@@ -87,10 +109,24 @@ impl Link {
         let voices = Rc::new(RefCell::new(Vec::new()));
         let outgoing = Rc::new(RefCell::new(Outgoing::default()));
         let report = Rc::new(report);
+        let on_failure = Closure::<dyn Fn()>::new({
+            let report = Rc::clone(&report);
+            move || {
+                let report = Rc::clone(&report);
+                spawn_local(async move { report(LinkEvent::Failed) });
+            }
+        });
+        let frames = FrameWorker::new(on_failure.as_ref().unchecked_ref())?;
 
         let on_track = Closure::<dyn Fn(RtcTrackEvent)>::new({
             let (voices, context) = (Rc::clone(&voices), context.cloned());
+            let (frames, report) = (frames.clone(), Rc::clone(&report));
             move |event: RtcTrackEvent| {
+                if frames.attach(&event.receiver(), false, relayed).is_err() {
+                    let report = Rc::clone(&report);
+                    spawn_local(async move { report(LinkEvent::Failed) });
+                    return;
+                }
                 if let Ok(voice) = Voice::new(&event, context.as_ref(), spatial) {
                     voices.borrow_mut().push(voice);
                 }
@@ -113,7 +149,7 @@ impl Link {
         });
         pc.set_onconnectionstatechange(Some(on_state.as_ref().unchecked_ref()));
 
-        let negotiating = negotiate(pc.clone(), call, Rc::clone(&outgoing));
+        let negotiating = negotiate(pc.clone(), call, Rc::clone(&outgoing), frames.clone());
         spawn_local(async move {
             report(match negotiating.await {
                 Ok(sdp) => LinkEvent::Described(sdp),
@@ -124,6 +160,8 @@ impl Link {
             id,
             relayed,
             pc,
+            frames,
+            _on_failure: on_failure,
             voices,
             outgoing,
             _on_track: on_track,
@@ -135,6 +173,10 @@ impl Link {
     pub fn answer(&self, sdp: String) {
         let pc = self.pc.clone();
         spawn_local(async move { drop(set_remote(&pc, RtcSdpType::Answer, &sdp).await) });
+    }
+
+    pub fn install(&self, sender: bool, id: u32, key: &[u8]) -> Result<(), JsValue> {
+        self.frames.install(sender, id, key)
     }
 
     pub fn send_track(&self, track: Option<&MediaStreamTrack>) {
@@ -255,6 +297,7 @@ impl Drop for Link {
         self.pc.set_ontrack(None);
         self.pc.set_onconnectionstatechange(None);
         self.pc.close();
+        self.frames.close();
     }
 }
 
@@ -279,6 +322,7 @@ async fn negotiate(
     pc: RtcPeerConnection,
     call: Call,
     outgoing: Rc<RefCell<Outgoing>>,
+    frames: FrameWorker,
 ) -> Result<String, JsValue> {
     let both_ways = RtcRtpTransceiverDirection::Sendrecv;
     let add = |direction| {
@@ -302,7 +346,9 @@ async fn negotiate(
         }
         Call::Offer => (add(both_ways), pc.create_offer()),
     };
-    outgoing.borrow_mut().sender = Some(transceiver.sender());
+    let sender = transceiver.sender();
+    frames.attach(&sender, true, false)?;
+    outgoing.borrow_mut().sender = Some(sender);
     outgoing.borrow().apply();
 
     let description = JsFuture::from(description).await?.unchecked_into();

@@ -8,16 +8,16 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use beamspeak_protocol as pb;
 use beamspeak_protocol::Message;
-use beamspeak_store::{ABSENT, ATTEMPTS, Store};
+use beamspeak_store::{ABSENT, ATTEMPTS, Entry, Store};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use tokio::sync::OwnedMutexGuard;
 
-use crate::people::is_private;
+use crate::people::{is_inbox, is_private};
 
-/// The longest messages have to fit into one [`pb::History`].
 const PAGE: u64 = 40;
-/// 30 days, for what is written to people who may be away.
-const PRIVATE_SECONDS: u64 = 30 * 24 * 60 * 60;
+/// Reserve space for the scope, more flag and envelope.
+const PAGE_BYTES: usize = 220 * 1024 - 256;
+use pb::PRIVATE_SECONDS;
 /// How much to ask of the store at once.
 const PARALLEL: usize = 32;
 /// Forget about channels that nobody uses once there are this many.
@@ -57,6 +57,7 @@ struct Channel {
     store: Store,
     /// Its name, as a part of keys.
     key: String,
+    inbox: bool,
     keep: Keep,
     /// The numbers of the messages there are. Some may have expired.
     numbers: Range<u64>,
@@ -123,21 +124,24 @@ impl Open {
     /// it, such as when the connection to the store broke.
     pub async fn add(&mut self, mut event: pb::TextEvent) -> Result<Vec<pb::TextEvent>> {
         let channel = self.channel();
-        if channel.keep.seconds > 0 {
-            event.expires_ms = event.timestamp_ms + channel.keep.milliseconds();
+        let end = if channel.keep.seconds > 0 {
+            event.timestamp_ms + channel.keep.milliseconds()
+        } else {
+            0
+        };
+        let shorter = channel.inbox && event.expires_ms > 0 && (end == 0 || event.expires_ms < end);
+        if !shorter {
+            event.expires_ms = end;
         }
-        let lifetime = channel.keep.lifetime();
         let mut news = Vec::new();
         for _ in 0..ATTEMPTS {
             event.number = channel.numbers.end;
-            let key = channel.message(event.number);
-            let value = event.encode_to_vec();
-            let saved = channel.store.put(&key, &value, ABSENT, lifetime).await?;
-            if saved.is_none() {
+            let saved = channel.save(&event, end).await?;
+            if !saved {
                 news.extend(channel.read(event.number, event.timestamp_ms).await?);
             }
             channel.numbers.end += 1;
-            if saved.is_some() {
+            if saved {
                 news.push(event);
                 return Ok(news);
             }
@@ -155,7 +159,7 @@ impl Open {
     ) -> Result<(Vec<pb::TextEvent>, bool)> {
         let channel = self.channel();
         let Range { start, end } = channel.numbers;
-        let wanted = if after > 0 {
+        let mut wanted = if after > 0 {
             let from = after.saturating_add(1).clamp(start, end);
             from..(from + PAGE).min(end)
         } else {
@@ -166,18 +170,48 @@ impl Open {
             };
             to.saturating_sub(PAGE).max(start)..to
         };
-        let more = match after {
+        let mut more = match after {
             0 => wanted.start > start,
             _ => wanted.end < end,
         };
-        let count = wanted.end - wanted.start;
         let channel = &*channel;
-        let found = stream::iter(wanted).map(|number| channel.read(number, now_ms));
-        let found: Vec<_> = found.buffered(PARALLEL).try_collect().await?;
-        let messages: Vec<_> = found.into_iter().flatten().collect();
-        // Messages expire in order, so nothing is left before a gap.
-        let expired = after == 0 && (messages.len() as u64) < count;
-        Ok((messages, more && !expired))
+        let numbers = std::iter::from_fn(move || {
+            if after == 0 {
+                wanted.next_back()
+            } else {
+                wanted.next()
+            }
+        });
+        let mut found = stream::iter(numbers)
+            .map(|number| channel.read(number, now_ms))
+            .buffered(PARALLEL);
+        let mut messages = Vec::new();
+        let mut left = PAGE_BYTES;
+        while let Some(event) = found.try_next().await? {
+            let Some(event) = event else {
+                // Messages expire in order, so nothing is left before a gap.
+                if after == 0 {
+                    more = false;
+                    break;
+                }
+                continue;
+            };
+            // One tag and at most three bytes of length per message.
+            let size = event.encoded_len() + 4;
+            if size > left {
+                if messages.is_empty() {
+                    bail!("a stored message exceeds the history page limit");
+                }
+                more = true;
+                break;
+            }
+            left -= size;
+            messages.push(event);
+        }
+        if after == 0 {
+            messages.reverse();
+        }
+        Ok((messages, more))
     }
 
     /// The message with this number, unless it is gone.
@@ -209,8 +243,11 @@ impl Open {
     /// Deletes every message, and how long to keep them.
     pub async fn clear(&mut self) -> Result<()> {
         let channel = self.channel();
-        let messages = channel.numbers.clone();
-        let keys = messages.map(|number| channel.message(number));
+        let keys = channel
+            .store
+            .keys(&format!("log.{}", channel.key))
+            .await?
+            .into_iter();
         for key in keys.chain([format!("keep.{}", channel.key)]) {
             if let Some(entry) = channel.store.get(&key).await? {
                 channel.store.delete(&key, entry.revision).await?;
@@ -241,7 +278,7 @@ impl Channel {
         let keep = keep.map(|it| Keep::read(&it.value)).transpose()?;
         let (keep, unfinished) = keep.unwrap_or_else(|| (Keep::usual(scope), false));
         let names = store.keys(&format!("log.{key}")).await?;
-        let number = |name: Option<&String>| name?.rsplit('.').next()?.parse::<u64>().ok();
+        let number = |name: Option<&String>| name?.split('.').nth(2)?.parse::<u64>().ok();
         let numbers = match (number(names.first()), number(names.last())) {
             (Some(first), Some(last)) => first..last + 1,
             // More than any number before, as those grow more slowly.
@@ -250,6 +287,7 @@ impl Channel {
         let mut channel = Self {
             store,
             key,
+            inbox: is_inbox(scope),
             keep,
             numbers,
         };
@@ -265,8 +303,60 @@ impl Channel {
         format!("log.{}.{number:020}", self.key)
     }
 
+    async fn save(&self, event: &pb::TextEvent, end: i64) -> Result<bool> {
+        let key = self.message(event.number);
+        let value = event.encode_to_vec();
+        let lifetime = self.keep.lifetime();
+        if event.expires_ms == end {
+            return Ok(self
+                .store
+                .put(&key, &value, ABSENT, lifetime)
+                .await?
+                .is_some());
+        }
+        // Keep the number for the full inbox lifetime. A shorter conversation
+        // would otherwise leave a gap that hides earlier mentions.
+        let left = event.expires_ms - crate::connection::now_ms();
+        if left <= 0 {
+            bail!("mention has expired");
+        }
+        let place = pb::TextEvent {
+            scope: event.scope.clone(),
+            number: event.number,
+            timestamp_ms: event.timestamp_ms,
+            expires_ms: end,
+            erased: true,
+            ..Default::default()
+        };
+        let place = Entry {
+            value: place.encode_to_vec(),
+            revision: ABSENT,
+            lifetime,
+        };
+        let copy = Entry {
+            value,
+            revision: ABSENT,
+            lifetime: Some(Duration::from_millis(left as u64)),
+        };
+        let entries = [(format!("{key}.place"), place), (key, copy)];
+        match self.store.add(&entries).await {
+            Ok(()) => Ok(true),
+            Err(_) if self.read(event.number, event.timestamp_ms).await?.is_some() => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     async fn read(&self, number: u64, now_ms: i64) -> Result<Option<pb::TextEvent>> {
-        let Some(entry) = self.store.get(&self.message(number)).await? else {
+        let key = self.message(number);
+        let message = self.read_key(&key, now_ms).await?;
+        if self.inbox && message.is_none() {
+            return self.read_key(&format!("{key}.place"), now_ms).await;
+        }
+        Ok(message)
+    }
+
+    async fn read_key(&self, key: &str, now_ms: i64) -> Result<Option<pb::TextEvent>> {
+        let Some(entry) = self.store.get(key).await? else {
             return Ok(None);
         };
         let event = pb::TextEvent::decode(&entry.value[..]).context("a damaged message")?;
@@ -326,21 +416,28 @@ impl Channel {
 
     async fn shorten_one(&self, number: u64, now_ms: i64) -> Result<()> {
         let key = self.message(number);
+        if self.inbox {
+            self.shorten_key(&format!("{key}.place"), now_ms).await?;
+        }
+        self.shorten_key(&key, now_ms).await
+    }
+
+    async fn shorten_key(&self, key: &str, now_ms: i64) -> Result<()> {
         for _ in 0..ATTEMPTS {
-            let Some(entry) = self.store.get(&key).await? else {
+            let Some(entry) = self.store.get(key).await? else {
                 return Ok(());
             };
             let mut event = pb::TextEvent::decode(&entry.value[..]).context("a damaged message")?;
             let end = event.timestamp_ms + self.keep.milliseconds();
             let done = if !self.keep.on || end <= now_ms {
-                self.store.delete(&key, entry.revision).await?
+                self.store.delete(key, entry.revision).await?
             } else if event.expires_ms > 0 && event.expires_ms <= end {
                 true
             } else {
                 event.expires_ms = end;
                 let left = Duration::from_millis((end - now_ms) as u64);
                 let value = event.encode_to_vec();
-                let put = self.store.put(&key, &value, entry.revision, Some(left));
+                let put = self.store.put(key, &value, entry.revision, Some(left));
                 put.await?.is_some()
             };
             if done {
@@ -471,6 +568,100 @@ mod tests {
         for odd in [1, numbers[99], u64::MAX] {
             let (_, more) = texts(&mut open, odd, 0).await;
             assert_eq!(more, odd == 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn large_messages_page_from_the_requested_end() {
+        let histories = Histories::new(Store::memory().unwrap());
+        let mut open = histories.open("direct/test", now_ms()).await.unwrap();
+        let mut numbers = Vec::new();
+        for _ in 0..5 {
+            let mut event = said("", 0);
+            event.sealed = Some(Box::new(pb::SealedText {
+                keys: vec![
+                    pb::WrappedKey {
+                        sealed: vec![1; 512].into(),
+                        ..Default::default()
+                    };
+                    200
+                ],
+                ..Default::default()
+            }));
+            numbers.push(open.add(event).await.unwrap()[0].number);
+        }
+        for (after, before, indices, more) in [
+            (0, 0, 3..5, true),
+            (0, numbers[3], 1..3, true),
+            (0, numbers[1], 0..1, false),
+            (numbers[0], 0, 1..3, true),
+            (numbers[2], 0, 3..5, false),
+        ] {
+            let (messages, has_more) = open.page(after, before, now_ms()).await.unwrap();
+            assert_eq!(has_more, more);
+            assert_eq!(
+                messages.iter().map(|it| it.number).collect::<Vec<_>>(),
+                numbers[indices]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_short_private_mention_expires_without_hiding_older_inbox_messages() {
+        for seconds in [0, 30 * DAY, DAY / 2] {
+            let store = Store::memory().unwrap();
+            let histories = Histories::new(store.clone());
+            let now = now_ms();
+            let scope = "inbox/bob";
+            let mut open = histories.open(scope, now).await.unwrap();
+            open.set_keep(keep(seconds), now).await.unwrap();
+            let first = open.add(said("earlier", 0)).await.unwrap();
+            let end = now + DAY as i64 * 1000;
+            let event = pb::TextEvent {
+                scope: scope.into(),
+                origin: "direct/ann-and-bob".into(),
+                timestamp_ms: now,
+                expires_ms: end,
+                sealed: Some(Box::new(pb::SealedText {
+                    archive_until_ms: end as u64 + 900_000,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let copy = open.add(event).await.unwrap().pop().unwrap();
+            let lifetime = if seconds == 0 { DAY } else { seconds.min(DAY) };
+            assert_eq!(copy.expires_ms, now + lifetime as i64 * 1000);
+            let key = open.channel().message(copy.number);
+            let record = store.get(&key).await.unwrap().unwrap();
+            assert!(record.lifetime.unwrap() <= Duration::from_secs(lifetime));
+            if seconds == DAY / 2 {
+                assert!(store.get(&format!("{key}.place")).await.unwrap().is_none());
+                continue;
+            }
+            assert_eq!(
+                open.get(copy.number, end - 1).await.unwrap(),
+                Some(copy.clone())
+            );
+            assert!(open.get(copy.number, end).await.unwrap().is_none());
+            // After storage also expires the copy, reload with its place last.
+            assert!(store.delete(&key, record.revision).await.unwrap());
+            drop(open);
+            let histories = Histories::new(store.clone());
+            let mut open = histories.open(scope, end).await.unwrap();
+            assert_eq!(open.newest(), copy.number);
+            let (left, more) = open.page(0, 0, end).await.unwrap();
+            assert!(!more);
+            assert_eq!(left.len(), 2);
+            assert_eq!(left[0], first[0]);
+            assert!(left[1].erased && left[1].sealed.is_none() && left[1].origin.is_empty());
+            assert_eq!(
+                open.add(said("later", 0)).await.unwrap()[0].number,
+                copy.number + 1
+            );
+            open.set_keep(keep(DAY), end).await.unwrap();
+            assert!(store.get(&format!("{key}.place")).await.unwrap().is_none());
+            open.clear().await.unwrap();
+            assert!(store.keys("log").await.unwrap().is_empty());
         }
     }
 

@@ -20,16 +20,26 @@
     <h2>I have no server to connect to</h2>
     <p>BeamSpeak has no central server. Ask a friend for an invite link, or <a href="https://github.com/rfhold/beamspeak#run-it">run a server yourself</a>.</p>
     <h2>Others cannot hear me</h2>
-    <p>Check that you have joined voice, that you are not muted, and that the right microphone is chosen. In a browser, also allow this site to use the microphone.</p>
+    <p>Check that you have joined voice, that you are not muted, and that the right microphone is chosen. In a browser, allow this site to use the microphone. If it cannot encrypt voice, update the browser or try the desktop app.</p>
+    <h2>I can’t read an older private message</h2>
+    <p>Try the device you used when the message arrived. Each device has its own keys. Signing in again or recovering a passkey cannot bring back lost message keys. Before clearing site data or reinstalling the app, check whether you still need those messages.</p>
+    <h2>I can’t send a private message</h2>
+    <p>Check that everyone uses the latest BeamSpeak. Ask the other people to reconnect so their devices can supply fresh public keys. If someone just reinstalled the app, reconnect to the server yourself before you resend the message.</p>
     <h2>I hear an echo</h2>
     <p>The desktop apps do not remove echo. Use headphones there.</p>
+    <h2>I want a private call in the tower</h2>
+    <p>Choose “Leave voice” in the tower. Your call will continue. If you keep both on, people nearby can hear you and see your captions.</p>
     <h2>I lost my passkey</h2>
     <p>If another device is still signed in, open your account’s page there and add a new passkey. Otherwise ask whoever runs the account service for a recovery link.</p>
     <h2>Someone bothers me</h2>
-    <p>Open the options of a message or a person, on a phone by holding the message. “Block” hides them and their agents from you on all your devices, without telling them. “Report” tells the owners of the server, who can delete messages and remove people. They see that it came from you.</p>
+    <p>Open the options of a message or a person, on a phone by holding the message. “Block” hides them and their agents from you on all your devices, without telling them. “Report” shares your explanation and any message you selected with the server and the owners handling the report. They see who sent it and can delete channel messages and remove people.</p>
     <p>If a server has no owner who can take reports, or its owners are the problem, block them or leave that server. You can also write to <a href="mailto:beamspeak@rholden.dev">beamspeak@rholden.dev</a>.</p>
-    <h2>I want to delete my account</h2>
-    <p>In the phone apps, choose “Delete my account” in the list of places. In the other apps, choose “Your account” and then “Delete this account” on the page that opens.</p>
+    <h2 id="delete">Delete your BeamSpeak account</h2>
+    <p>You can delete your account without the app. Open the account service where you first signed in. If you need its address, ask your server’s owner. Sign in with your passkey, then choose “Delete this account”.</p>
+    <p>On a phone, choose “Delete my account” in the list of places. In the desktop or browser app, choose “Your account”, then “Delete this account”.</p>
+    <p>Type your account name to confirm. The service deletes your account and its records of passkeys, devices and agents at once. Servers that use that account normally erase your messages, memberships and block lists within an hour.</p>
+    <p>The service keeps your random account number for about a year to notify servers. If a server stays offline longer, contact its operator. The service keeps separate fingerprints of public keys to prevent reuse. Backup retention depends on the operator. See <a href="/privacy.html">Privacy</a> for details.</p>
+    <p>For help, write to <a href="mailto:beamspeak@rholden.dev?subject=BeamSpeak%20account%20deletion">beamspeak@rholden.dev</a>. Never send a passkey, invite or recovery link.</p>
   </main>
   <footer><a href="/support.html">Support</a><a href="/privacy.html">Privacy</a><a href="/terms.html">Terms</a><a href="https://github.com/rfhold/beamspeak">Source code</a></footer>
 </body>

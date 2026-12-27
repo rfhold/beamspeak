@@ -27,6 +27,8 @@ struct Inner {
 
 impl Socket {
     pub fn open(url: &str, report: impl Fn(SocketEvent) + 'static) -> Result<Self, String> {
+        beamspeak_core::connection_address(url)
+            .ok_or("use wss:// or a local development server")?;
         let socket = WebSocket::new(url).map_err(describe)?;
         socket.set_binary_type(BinaryType::Arraybuffer);
         let report = Rc::new(report);

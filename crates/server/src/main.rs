@@ -18,8 +18,8 @@ use tower_http::services::ServeDir;
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    /// Address for clients to connect to.
-    #[arg(default_value = "127.0.0.1:8080")]
+    /// Local listener for clients or a TLS reverse proxy.
+    #[arg(default_value = "127.0.0.1:8080", value_parser = parse_listener)]
     addr: SocketAddr,
 
     /// Admit only the public keys in this file, one per line in hexadecimal.
@@ -47,7 +47,7 @@ struct Args {
 
     /// Where users sign in to get a pass from the trusted issuer: the URL of its
     /// `beamspeak-accounts`.
-    #[arg(long, value_name = "URL", requires = "issuers", default_value = "")]
+    #[arg(long, value_name = "URL", requires = "issuers", default_value = "", value_parser = parse_accounts)]
     accounts: String,
 
     /// Turn clients away while this many are connected.
@@ -61,8 +61,8 @@ struct Args {
 
     /// Where clients reach this server, such as `wss://voice.example.com`.
     /// Needed unless they connect straight to its IP address. May be repeated.
-    #[arg(long = "public-url", value_name = "URL", value_parser = parse_address)]
-    addresses: Vec<String>,
+    #[arg(long = "public-url", value_name = "URL", value_parser = parse_server_url)]
+    public_urls: Vec<String>,
 
     /// IP address where clients reach this machine for voice, if that is not
     /// its own, such as behind a router.
@@ -116,7 +116,7 @@ struct Args {
 
     /// Let clients reach this server through this one, so that it never sees
     /// their IP address. May be repeated.
-    #[arg(long = "gateway-to", value_name = "URL")]
+    #[arg(long = "gateway-to", value_name = "URL", value_parser = parse_server_url)]
     neighbors: Vec<String>,
 
     /// Port for voice to other servers, over UDP and TCP.
@@ -135,12 +135,34 @@ struct Args {
     web_dir: Option<PathBuf>,
 
     /// Address of the browser client.
-    #[arg(long, default_value = "127.0.0.1:8081")]
+    #[arg(long, default_value = "127.0.0.1:8081", value_parser = parse_listener)]
     web_addr: SocketAddr,
 }
 
 fn parse_address(url: &str) -> Result<String, &'static str> {
-    beamspeak_protocol::address(url).ok_or("expected ws://HOST:PORT or wss://HOST")
+    beamspeak_protocol::connection_address(url).ok_or("expected wss://HOST or ws:// on loopback")
+}
+
+fn parse_server_url(url: &str) -> Result<String, &'static str> {
+    parse_address(url)?;
+    Ok(url.into())
+}
+
+fn parse_listener(input: &str) -> Result<SocketAddr, &'static str> {
+    input
+        .parse::<SocketAddr>()
+        .ok()
+        .filter(|addr| addr.ip().is_loopback())
+        .ok_or("bind to loopback and use a local TLS reverse proxy for remote clients")
+}
+
+fn parse_accounts(url: &str) -> Result<String, &'static str> {
+    let url = url.trim_end_matches('/');
+    if !url.is_empty() {
+        beamspeak_protocol::account_address(url)
+            .ok_or("expected an HTTPS origin or local HTTP origin")?;
+    }
+    Ok(url.into())
 }
 
 fn parse_ice_server(text: &str) -> Result<IceServer, &'static str> {
@@ -160,6 +182,12 @@ fn parse_ice_server(text: &str) -> Result<IceServer, &'static str> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(place) = &args.store
+        && (args.public_urls.iter().any(|url| url.starts_with("wss://"))
+            || args.accounts.starts_with("https://"))
+    {
+        Store::require_encryption(place)?;
+    }
     let store = match &args.store {
         Some(place) => Some(Store::open(place).await?),
         None => None,
@@ -205,7 +233,7 @@ async fn serve(args: Args, store: Option<Store>) -> Result<()> {
         Some(members) if args.owners.is_empty() => members.invite_owner().await?,
         _ => None,
     };
-    let public_url = args.addresses.first().map(|address| url_of(address));
+    let public_url = args.public_urls.first().cloned();
     let layout = args.tower.as_ref().map(|file| match file {
         Some(path) => {
             let layout = Layout::parse(read(path)?.as_bytes());
@@ -266,9 +294,13 @@ async fn serve(args: Args, store: Option<Store>) -> Result<()> {
         relay: (!args.direct_voice).then_some(relay),
         trust,
         members: members.map(Arc::new),
-        accounts: args.accounts.trim_end_matches('/').into(),
+        accounts: args.accounts,
         max_clients: args.max_clients,
-        addresses: args.addresses,
+        addresses: args
+            .public_urls
+            .iter()
+            .map(|url| beamspeak_protocol::connection_address(url).context("invalid --public-url"))
+            .collect::<Result<_>>()?,
         ice_servers: args.ice_servers,
         gateway: (layout.is_some() || !gateway.neighbors.is_empty()).then_some(gateway),
         trusted_gateways: (!trusted_gateways.is_empty()).then_some(trusted_gateways),
@@ -286,9 +318,6 @@ async fn serve(args: Args, store: Option<Store>) -> Result<()> {
     }
     if let Some(entrance) = server.gateway_entrance() {
         println!("voice to other servers: {entrance}");
-    }
-    if !addr.ip().is_loopback() {
-        println!("warning: connections are not encrypted; use a TLS proxy on untrusted networks");
     }
     if let Some(code) = owner_code {
         let server = public_url.unwrap_or_else(|| format!("ws://{addr}"));
@@ -313,14 +342,6 @@ fn own_address() -> IpAddr {
         socket.local_addr()
     });
     route.map_or(Ipv4Addr::LOCALHOST.into(), |addr| addr.ip())
-}
-
-/// Where clients connect to, given what logins call that.
-fn url_of(address: &str) -> String {
-    match address.strip_suffix(":443") {
-        Some(host) => format!("wss://{host}"),
-        None => format!("ws://{address}"),
-    }
 }
 
 fn read(path: &Path) -> Result<String> {
@@ -367,4 +388,24 @@ async fn serve_web(dir: PathBuf, addr: SocketAddr) -> Result<()> {
     let app = axum::Router::new().fallback_service(ServeDir::new(dir).precompressed_gzip());
     tokio::spawn(async { axum::serve(listener, app).await });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tls_proxy_keeps_the_public_scheme_on_any_port() {
+        let args =
+            Args::try_parse_from(["server", "--public-url", "wss://voice.example:8443"]).unwrap();
+        assert_eq!(args.public_urls, ["wss://voice.example:8443"]);
+        assert!(args.addr.ip().is_loopback());
+        assert!(parse_listener("[::1]:8080").is_ok());
+        assert!(parse_listener("0.0.0.0:8080").is_err());
+        assert!(parse_accounts("https://id.example/").is_ok());
+        assert!(parse_accounts("http://id.example").is_err());
+        for flag in ["--public-url", "--trust-gateway", "--gateway-to"] {
+            assert!(Args::try_parse_from(["server", flag, "ws://remote"]).is_err());
+        }
+    }
 }

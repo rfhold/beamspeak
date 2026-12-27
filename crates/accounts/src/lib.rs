@@ -7,7 +7,10 @@
 mod clients;
 mod expiring;
 mod import;
+mod keys;
 mod oauth;
+#[cfg(feature = "review")]
+pub mod review;
 mod store;
 
 use std::sync::{Arc, Mutex};
@@ -21,7 +24,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use beamspeak_pass::Issuer;
-use beamspeak_protocol::{clean_alias, is_name};
+use beamspeak_protocol::{self as pb, clean_alias, is_name};
 use qrcode::{QrCode, render::svg};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -94,7 +97,11 @@ struct Link {
     device: String,
 }
 
-pub fn app(config: Config, store: Store) -> Result<Router> {
+fn service(config: Config, store: Store) -> Result<Service> {
+    pb::account_address(&config.url).context("invalid or insecure account URL")?;
+    for server in &config.servers {
+        pb::connection_address(server).context("invalid or insecure server URL")?;
+    }
     let url = Url::parse(&config.url).context("the service's URL")?;
     let webauthn = WebauthnBuilder::new(&config.domain, &url)
         .context("the domain must contain the service's URL")?
@@ -102,7 +109,7 @@ pub fn app(config: Config, store: Store) -> Result<Router> {
         .build()?;
     let origin = |server: &String| Some(format!("https://{}", server.strip_prefix("wss://")?));
     let resource = |server: &String| Some(format!("http{}/mcp", server.strip_prefix("ws")?));
-    let service = Service {
+    Ok(Service {
         resources: config.servers.iter().filter_map(resource).collect(),
         clients: Clients::new(config.fetch),
         requests: Mutex::new(Expiring::new(oauth::REQUEST_LIFETIME)),
@@ -117,7 +124,11 @@ pub fn app(config: Config, store: Store) -> Result<Router> {
         logins: Mutex::new(Expiring::new(CEREMONY_LIFETIME)),
         sessions: Mutex::new(Expiring::new(SESSION_LIFETIME)),
         codes: Mutex::new(Expiring::new(CODE_LIFETIME)),
-    };
+    })
+}
+
+pub fn app(config: Config, store: Store) -> Result<Router> {
+    let service = service(config, store)?;
     let file = |kind: &'static str, content: &'static str| {
         get(move || async move { ([(header::CONTENT_TYPE, kind)], content) })
     };
@@ -154,6 +165,7 @@ pub fn app(config: Config, store: Store) -> Result<Router> {
         .route("/api/devices/remove", post(remove_device))
         .route("/api/approve", post(approve))
         .route("/api/pass", post(pass))
+        .route("/api/keys", post(keys::request))
         .merge(oauth::routes())
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(axum::middleware::map_response(protect))
@@ -557,7 +569,10 @@ struct PassRequest {
 /// Anyone may ask, because a pass is useless without its device's key. The
 /// request is plain text so that browsers send it from any page at once.
 async fn pass(State(service): Shared, body: Bytes) -> Response {
-    let answer = issue(&service, &body).await;
+    cors(issue(&service, &body).await)
+}
+
+fn cors(answer: Answer) -> Response {
     let headers: [(HeaderName, _); 1] = [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")];
     (headers, answer).into_response()
 }
@@ -574,7 +589,7 @@ async fn issue(service: &Service, body: &[u8]) -> Answer {
             .link_device(&link.account, &key, &link.device)
             .await?;
     }
-    let Some(account) = service.store.device_account(&key).await? else {
+    let Some((account, prekeys)) = service.store.linked_device(&key).await? else {
         return Err(Failure(
             StatusCode::NOT_FOUND,
             "this device is signed out".into(),
@@ -591,9 +606,17 @@ async fn issue(service: &Service, body: &[u8]) -> Answer {
     let unique = if account.named { &*account.name } else { "" };
     let holder = Some((account.id, unique));
     let pass = service.issuer.issue(key, holder, &servers, expires);
+    // Peers only need to see the address of the server they are on.
+    let proofs: Vec<_> = servers
+        .iter()
+        .map(|server| hex(&service.issuer.issue(key, holder, &[*server], expires)))
+        .collect();
     let name = Some(account.name).filter(|name| name != NAMELESS);
     let name = name.unwrap_or_default();
-    Ok(Json(json!({ "pass": hex(&pass), "name": name })))
+    let issuer = hex(service.issuer.public_key().as_bytes());
+    Ok(Json(
+        json!({ "pass": hex(&pass), "name": name, "issuer": issuer, "prekeys": prekeys, "proofs": proofs }),
+    ))
 }
 
 /// Reads the issuer's secret, 64 hexadecimal digits, creating it if missing.

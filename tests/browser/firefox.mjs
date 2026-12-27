@@ -68,13 +68,25 @@ export async function launch(port, prefs, { passkeys = false } = {}) {
     const request = pending.get(message.id);
     if (!request) return;
     pending.delete(message.id);
+    clearTimeout(request.timeout);
     if (message.type === "error") request.reject(new Error(`${message.error}: ${message.message}`));
     else request.resolve(message.result);
+  };
+  socket.onclose = () => {
+    for (const request of pending.values()) {
+      clearTimeout(request.timeout);
+      request.reject(new Error("Firefox disconnected"));
+    }
+    pending.clear();
   };
   const send = (method, params = {}) =>
     new Promise((resolve, reject) => {
       const id = ++next;
-      pending.set(id, { resolve, reject });
+      const timeout = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`Firefox stopped responding to ${method}`));
+      }, 60000);
+      pending.set(id, { resolve, reject, timeout });
       socket.send(JSON.stringify({ id, method, params }));
     });
   if (!marionette) await send("session.new", { capabilities: {} });
@@ -237,6 +249,7 @@ class Page {
   async offers(role, name) {
     const { nodes } = await this.send("browsingContext.locateNodes", {
       context: this.context,
+      maxNodeCount: 1,
       locator: { type: "accessibility", value: { role, name } },
     });
     return nodes.length > 0;

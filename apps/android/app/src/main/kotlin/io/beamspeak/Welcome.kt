@@ -16,13 +16,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -39,6 +37,17 @@ import io.beamspeak.core.Phone
 import io.beamspeak.core.Screen
 
 fun host(url: String) = url.substringAfter("://").substringBefore('/')
+
+@Composable
+fun LockedProfile(retry: () -> Unit) = Surface(Modifier.fillMaxSize(), color = Color.Black) {
+    Box(Modifier.safeDrawingPadding(), Alignment.Center) {
+        Column(Modifier.widthIn(max = 420.dp).padding(24.dp), Arrangement.spacedBy(16.dp)) {
+            Text("Can’t open your BeamSpeak keys", color = Failed)
+            Text("Unlock your device and try again. Clearing app data could permanently remove access to older messages.")
+            Button(retry, Modifier.fillMaxWidth()) { Text("Try again") }
+        }
+    }
+}
 
 /** Asks which server to connect to. */
 @Composable
@@ -95,19 +104,4 @@ fun Field(
     label = { Text(label) }, singleLine = true, shape = RoundedCornerShape(10.dp),
     keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = type, imeAction = action),
     keyboardActions = if (action == ImeAction.Go) KeyboardActions(onGo = { done() }) else KeyboardActions.Default,
-)
-
-/** Before the user's words go to an app that could send them elsewhere. */
-@Composable
-fun Consent(chosen: Recognition.Chosen, cancel: () -> Unit, agree: () -> Unit) = AlertDialog(
-    cancel,
-    confirmButton = { TextButton(agree) { Text("Use ${chosen.name}") } },
-    dismissButton = { TextButton(cancel) { Text("Cancel") } },
-    title = { Text("Captions by ${chosen.name}") },
-    text = {
-        Text(
-            "Android's settings name ${chosen.name} as the speech recognition of this phone. It would hear what you " +
-                "say in voice. It can use the internet, so BeamSpeak cannot tell whether your words stay on the phone.",
-        )
-    },
 )

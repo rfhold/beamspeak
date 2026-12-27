@@ -23,6 +23,7 @@ features = [
     "Clipboard",
     "CssStyleDeclaration",
     "DomTokenList",
+    "DomRect",
     "Document",
     "Element",
     "Event",

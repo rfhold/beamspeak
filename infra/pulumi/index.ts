@@ -19,6 +19,14 @@ const running = config.getBoolean("running") ?? true;
 const count = config.getNumber("machines") ?? 1;
 if (![1, 3].includes(count)) throw new Error("machines must be 1 or 3");
 const clustered = count > 1;
+if (clustered) throw new Error("Encrypted deployments currently require one machine with SQLite");
+const storageKeys = pulumi.all([config.requireSecret("storeKey"), config.requireSecret("backupKey")])
+  .apply(([store, backup]) => {
+    if (![store, backup].every(it => /^[0-9a-f]{64}$/.test(it)) || store === backup) {
+      throw new Error("Use two separate 32-byte secrets, each written as 64 lowercase hex digits");
+    }
+    return { store, backup };
+  });
 // Public SSH keys that may fetch backups and nothing else.
 const backupKeys = config.getObject<string[]>("backupKeys") ?? [];
 // What a new machine begins with: a backup, or "none". See scripts/spin.sh.
@@ -281,6 +289,21 @@ const caddyfile = (machine: Machine) => (clustered ? issuers + askAround(machine
 
 const file = (path: string, content: pulumi.Input<string>) =>
   pulumi.interpolate`cat >${path} <<'END'\n${content}\nEND\n`;
+// Never replace a key in place: a rotation must also copy and verify the data.
+const credential = (name: "store" | "backup") => pulumi.interpolate`
+key=/etc/beamspeak/${name}.key
+if [ -e "$key" ]; then
+  cmp -s "$key" - <<'END' || { echo "Refusing to change $key" >&2; exit 1; }
+${storageKeys[name]}
+END
+else
+  (umask 077; set -C; cat >"$key" <<'END'
+${storageKeys[name]}
+END
+  )
+fi
+chmod 600 "$key"
+`;
 const files = (machine: Machine) => pulumi.all([
   ...servers.flatMap(it => [
     file(`/etc/beamspeak/${it.name}.env`,
@@ -410,7 +433,17 @@ const script = (machine: Machine) => pulumi.interpolate`set -eu
 umask 022
 cloud-init status --wait >/dev/null || true
 command -v caddy >/dev/null
+dpkg-deb --fsys-tarfile /root/beamspeak-server.deb | tar -xOf - ./usr/bin/beamspeak-backup | grep -q BEAMSPEAK_BACKUP_KEY ||
+  { echo "This package cannot encrypt backups" >&2; exit 1; }
+for db in /var/lib/beamspeak/*/store.sqlite /var/lib/beamspeak-accounts/accounts.sqlite; do
+  [ -f "$db" ] || continue
+  if [ ! -f /etc/beamspeak/store.key ] || [ "$(head -c 16 "$db" | base64)" = U1FMaXRlIGZvcm1hdCAzAA== ]; then
+    echo "Stop the services and import the old databases into encrypted copies first" >&2
+    exit 1
+  fi
+done
 install -d /etc/beamspeak
+${credential("store")}${credential("backup")}
 install -m 600 /dev/null /etc/beamspeak/issuer.key
 ${files(machine)}export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq

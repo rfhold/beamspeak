@@ -27,6 +27,14 @@ final class AppTests: XCTestCase {
         XCTAssert(text(containing: "hello from a phone").waitForExistence(timeout: 10))
         keep("message")
 
+        message.tap()
+        XCTAssert(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        message.typeText("one more with the keyboard up")
+        app.buttons["Send"].tap()
+        let last = text(containing: "one more with the keyboard up")
+        XCTAssert(last.waitForExistence(timeout: 6))
+        XCTAssert(last.isHittable)
+
         app.buttons["Join voice"].tap()
         let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Don’t Allow"].firstMatch
         if allow.waitForExistence(timeout: 3) { allow.tap() }
@@ -64,12 +72,14 @@ final class AppTests: XCTestCase {
         keep("people")
         app.swipeDown(velocity: .fast)
         app.swipeDown(velocity: .fast)
-        sleep(1)
-        if app.navigationBars.buttons.firstMatch.exists { app.navigationBars.buttons.firstMatch.tap() }
-        sleep(1)
+        let unblock = app.buttons["Unblock"].firstMatch
+        if !unblock.waitForExistence(timeout: 2) {
+            app.navigationBars.buttons.firstMatch.tap()
+        }
+        XCTAssert(unblock.waitForExistence(timeout: 5))
         keep("places")
-        app.buttons["Unblock"].firstMatch.tap()
-        XCTAssert(app.buttons["Unblock"].firstMatch.waitForNonExistence(timeout: 10))
+        unblock.tap()
+        XCTAssert(unblock.waitForNonExistence(timeout: 10))
     }
 
     @MainActor private func fill(_ label: String, _ text: String) {

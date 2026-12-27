@@ -7,10 +7,13 @@ use beamspeak_voice::proximity::{Gains, Hearing, Pose};
 
 use crate::accounts::{self, Grant, PassProblem};
 use crate::identity::{self, Identity};
+use crate::letters::{self, Audience};
 use crate::state::{
     Direct, Earlier, Keep, Limit, Link, LinkPhase, Member, OpenInvite, Person, Remark, Roster,
     State, Status, is_direct,
 };
+
+mod voice_keys;
 
 /// How often to call [`Session::tick`].
 pub const TICK: Duration = Duration::from_millis(50);
@@ -41,6 +44,22 @@ const MAX_REMARK: u64 = 300;
 /// Each client sends at most one voice stream.
 const STREAM_ID: &str = "voice";
 
+#[derive(Clone, PartialEq)]
+pub struct MediaKey(zeroize::Zeroizing<Vec<u8>>);
+
+impl MediaKey {
+    /// An empty slice revokes the key.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for MediaKey {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("MediaKey")
+    }
+}
+
 /// Work for whoever drives the session.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Output {
@@ -59,6 +78,12 @@ pub enum Output {
     Close {
         link: u64,
     },
+    Media {
+        link: u64,
+        sender: bool,
+        voice_id: u32,
+        key: MediaKey,
+    },
     /// Add this to the chat history.
     Chat(Chat),
     /// Remove this from the chat history.
@@ -67,6 +92,12 @@ pub enum Output {
     Object(Object),
     /// Get a pass from the service at this URL, for [`crate::Client::got_pass`].
     GetPass(String),
+    /// Ask the account service for the conversation's public device keys.
+    Keys {
+        accounts: String,
+        id: [u8; 32],
+        request: Vec<u8>,
+    },
 }
 
 /// What a voice link leads to, and who begins.
@@ -262,6 +293,13 @@ pub struct Session {
     /// The server that passes everything on, if one does.
     gateway: String,
     pass: Vec<u8>,
+    grant: Option<Grant>,
+    sender: Option<letters::Sender>,
+    waiting: Option<letters::Waiting>,
+    unconfirmed: BTreeMap<u64, u64>,
+    send_problem: Option<String>,
+    voice_id: u32,
+    room: voice_keys::Room,
     /// The service with the accounts of this server's users, if any.
     accounts: String,
     /// From a server that waits for a pass from there.
@@ -351,6 +389,13 @@ impl Session {
             address: String::new(),
             gateway: String::new(),
             pass: Vec::new(),
+            grant: None,
+            sender: None,
+            waiting: None,
+            unconfirmed: BTreeMap::new(),
+            send_problem: None,
+            voice_id: 0,
+            room: Default::default(),
             accounts: String::new(),
             challenge: None,
             user: identity.public_key(),
@@ -451,13 +496,131 @@ impl Session {
     }
 
     pub fn say(&mut self, text: &str) {
-        if self.state.is_online() {
-            self.send(Body::TextPublish(pb::TextPublish {
-                scope: self.state.channel.clone(),
-                text: text.into(),
-            }));
+        if !self.state.is_online() {
+            return self.notice("not sent: no connection");
+        }
+        let scope = self.state.channel.clone();
+        if is_direct(&scope) {
+            let direct = self.state.directs.get(&scope);
+            match direct.and_then(|it| it.audience(&scope, &self.user, &self.state.handle)) {
+                Some(Audience::People(people)) => return self.private(text, people),
+                Some(Audience::Agents(_)) => {}
+                None => return self.notice("not sent: cannot verify this conversation"),
+            }
+        }
+        let private = is_direct(&scope);
+        self.send(Body::TextPublish(pb::TextPublish {
+            scope,
+            text: text.into(),
+        }));
+        if private {
+            self.unconfirmed.insert(self.last_id, self.ticks);
+        }
+    }
+
+    fn private(&mut self, text: &str, people: letters::People) {
+        if text.trim().is_empty() || text.len() > pb::MAX_TEXT_BYTES {
+            return self.notice("not sent: check the length of the message");
+        }
+        let Some(grant) = &self.grant else {
+            return self.notice("not sent: sign in to encrypt private messages");
+        };
+        let scope = &self.state.channel;
+        if self.state.keep.is_some_and(|keep| keep.settled)
+            && let Some(sender) = &mut self.sender
+            && sender.current(scope, &self.address, grant, &people)
+        {
+            return self.send_letter(text);
+        }
+        if let Some(waiting) = &mut self.waiting {
+            if waiting.messages.len() < 32 && waiting.scope == *scope && waiting.people == people {
+                waiting.messages.push(text.into());
+            } else {
+                self.notice("not sent: still waiting for encryption keys");
+            }
+            return;
+        }
+        let claim = people.keys().copied().collect::<Vec<_>>();
+        let Some(request) = self.identity.request(grant, &self.user, &claim) else {
+            return self.notice("not sent: cannot request encryption keys");
+        };
+        let id = request.nonce.as_ref().try_into().expect("32 bytes");
+        self.waiting = Some(letters::Waiting {
+            scope: scope.clone(),
+            people,
+            messages: vec![text.into()],
+            id,
+            started: self.ticks,
+            request: Some(request.encode_to_vec()),
+            limit: None,
+        });
+        self.request_keys();
+    }
+
+    // Never use a temporary key for a message that the server will keep.
+    fn request_keys(&mut self) {
+        let Some(keep) = self.state.keep.filter(|keep| keep.settled) else {
+            return;
+        };
+        let Some(waiting) = &mut self.waiting else {
+            return;
+        };
+        waiting.limit = Some(keep.limit);
+        let Some(request) = waiting.request.take() else {
+            return;
+        };
+        self.outputs.push_back(Output::Keys {
+            accounts: self.accounts.clone(),
+            id: waiting.id,
+            request,
+        });
+    }
+
+    fn send_letter(&mut self, text: &str) {
+        if let Some(sender) = &mut self.sender
+            && let Some(letter) = sender.encrypt(&self.identity, &self.address, text)
+        {
+            self.send(Body::SealedText(letter));
+            self.unconfirmed.insert(self.last_id, self.ticks);
         } else {
-            self.notice("not sent: no connection");
+            self.delivery_failed("not sent: could not encrypt the message");
+        }
+    }
+
+    pub(crate) fn sending(&self) -> bool {
+        self.waiting.is_some() || !self.unconfirmed.is_empty()
+    }
+
+    fn delivery_failed(&mut self, why: &str) {
+        self.send_problem = Some(why.into());
+        self.notice(why);
+    }
+
+    pub(crate) fn take_send_problem(&mut self) -> Option<String> {
+        self.send_problem.take()
+    }
+
+    pub(crate) fn got_keys(&mut self, id: &[u8; 32], answer: Option<&[u8]>) {
+        let Some(waiting) = self.waiting.take_if(|it| &it.id == id) else {
+            return;
+        };
+        self.sender = answer.and_then(|answer| {
+            if waiting.scope != self.state.channel || !self.state.is_online() {
+                return None;
+            }
+            letters::Sender::start(
+                &self.identity,
+                &self.address,
+                self.grant.as_ref()?,
+                &waiting,
+                answer,
+            )
+        });
+        if self.sender.is_none() {
+            return self.delivery_failed("not sent: could not get keys for everyone. Ask them to sign in on an updated device.");
+        }
+        for message in waiting.messages {
+            self.send_letter(&message);
         }
     }
 
@@ -539,7 +702,16 @@ impl Session {
     }
 
     fn add_direct(&mut self, direct: pb::Direct) {
+        if !is_direct(&direct.scope) {
+            return;
+        }
         let own = self.state.handle.to_lowercase();
+        let participants = direct
+            .people
+            .iter()
+            .map(|it| Some((it.user.as_ref().try_into().ok()?, it.handle.clone())))
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
         let people = direct.people.into_iter().map(|it| it.handle);
         let clean = |it: String| {
             it.chars()
@@ -561,6 +733,7 @@ impl Session {
         }
         let direct_now = Direct {
             people,
+            participants,
             newest: direct.newest.max(known.newest),
             read: direct.read.max(known.read),
             ..known
@@ -655,6 +828,9 @@ impl Session {
     }
 
     pub(crate) fn set_captions(&mut self, on: bool) {
+        if self.state.captioning != on {
+            self.room.restart_distribution();
+        }
         self.state.captioning = on;
         self.state.caption_problem = None;
     }
@@ -667,10 +843,20 @@ impl Session {
     pub(crate) fn utter(&mut self, id: u64, text: &str, spoken: bool) {
         if self.state.is_online() && !text.is_empty() {
             self.note(id, text, spoken);
+            let caption = if spoken {
+                self.rotate_media();
+                let Some(caption) = self.encrypt_caption(id, text) else {
+                    return;
+                };
+                Some(caption)
+            } else {
+                None
+            };
             self.send(Body::UtterancePublish(pb::UtterancePublish {
                 scope: self.state.channel.clone(),
                 utterance_id: id,
-                text: text.into(),
+                text: if spoken { String::new() } else { text.into() },
+                caption,
                 spoken,
             }));
         }
@@ -731,11 +917,13 @@ impl Session {
         }
         self.state.in_voice = in_voice;
         if in_voice {
+            self.room.restart_distribution();
             self.publish_voice();
             for peer in self.peers() {
                 self.offer(&peer);
             }
         } else {
+            self.leave_audio();
             self.state.speaking = false;
             self.state.audio.clear();
             self.close_relay();
@@ -786,9 +974,25 @@ impl Session {
         if self.accounts != accounts {
             return;
         }
+        if let Ok(grant) = grant
+            && accounts::is_for(&grant.pass, &self.address)
+        {
+            self.grant = Some(grant.clone());
+        }
         if self.uses_accounts().is_some() {
-            if let Ok(grant) = grant {
+            if let Ok(grant) = grant
+                && accounts::is_for(&grant.pass, &self.address)
+            {
                 self.show_pass(grant.pass.clone());
+                if !self.state.handle.is_empty()
+                    && self.state.handle != grant.name
+                    && pb::is_name(&grant.name)
+                {
+                    self.state.handle.clone_from(&grant.name);
+                    self.sender = None;
+                    self.room.restart_distribution();
+                }
+                self.advertise_key();
                 self.account = clean_alias(&grant.name);
                 self.apply_alias();
             }
@@ -947,6 +1151,15 @@ impl Session {
 
     /// Returns how long to wait before connecting again, if that is worth it.
     pub fn closed(&mut self, reason: &str) -> Option<Duration> {
+        self.grant = None;
+        self.sender = None;
+        if self.waiting.take().is_some() {
+            self.delivery_failed("not sent: lost the connection while getting keys");
+        }
+        if !self.unconfirmed.is_empty() {
+            self.unconfirmed.clear();
+            self.delivery_failed("lost the connection before delivery was confirmed");
+        }
         self.clear_members();
         self.leave_past();
         self.state.roster = None;
@@ -991,6 +1204,7 @@ impl Session {
                 }
             }
             Body::SessionReady(ready) => {
+                self.voice_id = ready.voice_id;
                 self.state.status = Status::Online;
                 self.state.id = ready.participant_id;
                 self.state.handle = ready.handle;
@@ -1027,6 +1241,10 @@ impl Session {
                 });
                 self.listed_blocks = Some(people.collect());
             }
+            Body::Ack(_) if self.unconfirmed.remove(&request_id).is_some() => {}
+            Body::Error(error) if self.unconfirmed.remove(&request_id).is_some() => {
+                self.delivery_failed(&format!("not sent: {}", error.message));
+            }
             Body::Ack(_) if self.report == Some(request_id) => {
                 self.report = None;
                 self.notice(
@@ -1052,6 +1270,8 @@ impl Session {
             }
             Body::PresenceEvent(event) if event.scope == *channel => self.presence(event),
             Body::VoiceEvent(event) if event.scope == *channel => self.voice(event),
+            Body::VoiceKey(key) if key.scope == *channel => self.learn_key(key),
+            Body::VoiceShare(share) if share.scope == *channel => self.receive_share(share),
             Body::SpatialEvent(event) if event.scope == *channel => self.moved(event),
             Body::TextEvent(event) if event.erased => self.erased(event),
             Body::TextEvent(event) if event.scope == *channel => self.text(event),
@@ -1150,12 +1370,23 @@ impl Session {
     fn presence(&mut self, event: pb::PresenceEvent) {
         self.stale = true;
         if event.present {
+            if self
+                .state
+                .members
+                .get(&event.participant_id)
+                .is_some_and(|member| {
+                    member.user[..] != event.user || member.handle != event.handle
+                })
+            {
+                self.forget_key(&event.participant_id);
+            }
             let member = self.state.members.entry(event.participant_id).or_default();
             member.alias = shown_alias(&event.alias, &event.handle);
             member.handle = event.handle;
             member.user = event.user.as_ref().try_into().unwrap_or_default();
             member.blocked = self.state.blocked.contains_key(&member.user);
         } else {
+            self.forget_key(&event.participant_id);
             self.close(&event.participant_id);
             self.state.members.remove(&event.participant_id);
         }
@@ -1190,10 +1421,14 @@ impl Session {
             return;
         };
         let before = std::mem::replace(&mut member.in_voice, event.active);
+        let changed = before != event.active || member.voice_id != event.voice_id;
         member.voice_id = event.voice_id;
         member.muted = event.muted;
         // Nonsense, even NaN, counts as full volume.
         member.volume = event.volume.filter(|it| (0.0..=1.0).contains(it));
+        if changed {
+            self.voice_changed(&peer);
+        }
         if event.active {
             // Otherwise only the volume has changed, or whether they are muted.
             if !before {
@@ -1274,12 +1509,46 @@ impl Session {
     }
 
     fn entry(&self, event: &pb::TextEvent) -> Entry {
+        let origin = if event.scope.starts_with("inbox/") {
+            &event.origin
+        } else {
+            &event.scope
+        };
+        let text = if event.sealed.is_some() {
+            let opened = self.grant.as_ref().and_then(|grant| {
+                letters::open(&self.identity, &self.address, grant, &self.user, event)
+            });
+            let Some(text) = opened else {
+                return Entry::Notice(
+                    "This device cannot open or verify an encrypted message.".into(),
+                );
+            };
+            text
+        } else if is_direct(origin) {
+            let agents = self.state.directs.get(origin).is_some_and(|it| {
+                matches!(
+                    it.audience(origin, &self.user, &self.state.handle),
+                    Some(Audience::Agents(_))
+                )
+            });
+            if agents {
+                event.text.clone()
+            } else {
+                format!("[Unencrypted] {}", event.text)
+            }
+        } else {
+            event.text.clone()
+        };
         let own = &self.state.handle;
         let calls = |handle: &&str| handle.eq_ignore_ascii_case(own);
-        let mentions = event.handle != *own && pb::mentions(&event.text).iter().any(calls);
+        let mentions = event.handle != *own && pb::mentions(&text).iter().any(calls);
         Entry::Message {
-            name: self.author(event),
-            text: printable(&event.text),
+            name: if event.sealed.is_some() && event.user != self.user[..] {
+                event.handle.clone()
+            } else {
+                self.author(event)
+            },
+            text: printable(&text),
             timestamp_ms: event.timestamp_ms,
             mentions: mentions.then(|| own.clone()),
             number: event.number,
@@ -1334,6 +1603,10 @@ impl Session {
             settled: true,
         };
         let before = self.state.keep.replace(keep);
+        if before.is_none_or(|prior| prior.limit != limit) {
+            self.sender = None;
+        }
+        self.request_keys();
         if let Some(before) = before.filter(|before| before.settled) {
             if before.limit != limit {
                 self.notice(&limit.news());
@@ -1450,7 +1723,15 @@ impl Session {
         };
     }
 
-    fn uttered(&mut self, event: pb::UtteranceEvent) {
+    fn uttered(&mut self, mut event: pb::UtteranceEvent) {
+        if event.spoken {
+            let Some(text) = self.decrypt_caption(&event) else {
+                return;
+            };
+            event.text = text;
+        } else if event.caption.is_some() {
+            return;
+        }
         let remark = self.remark(event.utterance_id, &event.text, event.spoken, false);
         let member = self.state.members.get_mut(&event.participant_id);
         if let Some(member) = member.filter(|it| !it.blocked) {
@@ -1518,6 +1799,7 @@ impl Session {
             scope: self.state.channel.clone(),
             kinds: Vec::new(),
         }));
+        self.advertise_key();
         if self.state.in_voice {
             self.publish_voice();
         }
@@ -1563,6 +1845,7 @@ impl Session {
     }
 
     fn clear_members(&mut self) {
+        self.clear_media();
         for peer in self.peers() {
             self.close(&peer);
         }
@@ -1575,7 +1858,7 @@ impl Session {
         self.outputs.push_back(Output::Send(message));
     }
 
-    fn notice(&mut self, text: &str) {
+    pub(crate) fn notice(&mut self, text: &str) {
         self.add(Entry::Notice(printable(text)), false);
     }
 
@@ -1662,6 +1945,23 @@ impl Session {
     pub fn tick(&mut self) {
         self.ticks += 1;
         let ticks = self.ticks;
+        self.rotate_media();
+        if self
+            .waiting
+            .as_ref()
+            .is_some_and(|it| ticks - it.started > LINK_TIMEOUT)
+        {
+            self.waiting = None;
+            self.delivery_failed("not sent: timed out preparing the encrypted conversation");
+        }
+        let before = self.unconfirmed.len();
+        self.unconfirmed
+            .retain(|_, sent| ticks - *sent <= LINK_TIMEOUT);
+        if self.unconfirmed.len() < before {
+            self.delivery_failed(
+                "delivery not confirmed: check the conversation before trying again",
+            );
+        }
         // Not for each of many who come at once.
         if self.stale && ticks.is_multiple_of(ROSTER_TICKS) {
             self.list_members();
@@ -1736,6 +2036,7 @@ impl Session {
             member.link = Some(link);
             let link = link.id;
             self.outputs.push_back(Output::Open { link, call });
+            self.link_opened(Some(peer));
         }
     }
 
@@ -1748,6 +2049,7 @@ impl Session {
             link: link.id,
             call: Call::Relay { voices },
         });
+        self.link_opened(None);
     }
 
     fn close_relay(&mut self) {
@@ -2256,7 +2558,7 @@ mod tests {
                 .collect()
         };
         session.set_muted(true);
-        assert_eq!(told(&mut session), []);
+        assert!(told(&mut session).is_empty());
         session.set_voice(true);
         session.set_muted(true);
         session.set_muted(false);
@@ -2359,7 +2661,8 @@ mod tests {
                 participant_id: "z".into(),
                 utterance_id: id,
                 text: text.into(),
-                spoken: true,
+                spoken: false,
+                caption: None,
             };
             receive(session, Body::UtteranceEvent(event));
             let remark = session.state().members["z"].remark.clone();
@@ -2547,6 +2850,39 @@ mod tests {
             newest,
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn private_messages_wait_for_the_current_retention_policy() {
+        let mut session = session(None);
+        session.grant = Some(Grant::default());
+        let people = BTreeMap::from([([1; 32], "Ann".into()), ([2; 32], "Bob".into())]);
+        let keys = |session: &mut Session| {
+            std::iter::from_fn(|| session.poll())
+                .filter(|out| matches!(out, Output::Keys { .. }))
+                .count()
+        };
+        session.private("one", people.clone());
+        assert_eq!(keys(&mut session), 0);
+        receive(&mut session, keeps(0));
+        assert_eq!(keys(&mut session), 1);
+        assert_eq!(
+            session.waiting.as_ref().unwrap().limit,
+            Some(Limit::Forever)
+        );
+        session.keeps(&pb::KeepEvent::default());
+        assert_eq!(
+            session.waiting.as_ref().unwrap().limit,
+            Some(Limit::Nothing)
+        );
+        assert_eq!(keys(&mut session), 0);
+
+        session.waiting = None;
+        session.leave_past();
+        session.private("two", people);
+        assert_eq!(keys(&mut session), 0);
+        receive(&mut session, keeps(0));
+        assert_eq!(keys(&mut session), 1);
     }
 
     fn history(messages: std::ops::Range<u64>, more: bool) -> Body {

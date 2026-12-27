@@ -44,6 +44,7 @@ features = [
     "MessageEvent",
     "Navigator",
     "RequestInit",
+    "RequestRedirect",
     "Response",
     "RtcConfiguration",
     "RtcIceGatheringState",

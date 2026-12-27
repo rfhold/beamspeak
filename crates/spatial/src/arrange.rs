@@ -186,8 +186,8 @@ mod tests {
     #[test]
     fn dragging_moves_servers_and_rooms() {
         let layout = r#"{"floors": [
-            {"left": {"name": "a", "url": "ws://a", "rooms": ["x", "y"]}},
-            {"right": {"name": "b", "url": "ws://b"}}
+            {"left": {"name": "a", "url": "wss://a", "rooms": ["x", "y"]}},
+            {"right": {"name": "b", "url": "wss://b"}}
         ]}"#;
         let layout = Layout::parse(layout.as_bytes()).unwrap();
         let look = |from: Vec3, to: Vec3| {

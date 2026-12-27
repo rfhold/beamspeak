@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use beamspeak_protocol::is_name;
-use beamspeak_store::{ABSENT, ATTEMPTS, Store as Values};
+use beamspeak_store::{ABSENT, ATTEMPTS, PREKEY_GENERATION, Store as Values};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use webauthn_rs::prelude::{Passkey, Uuid};
@@ -25,7 +25,7 @@ const DELETED_LIFETIME: Duration = Duration::from_secs(366 * 24 * 60 * 60);
 /// Other values lead there from its name, passkeys, devices and recovery codes.
 /// They count only if the account agrees.
 #[derive(Clone)]
-pub struct Store(Values);
+pub struct Store(Values, [u8; 32]);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Account {
@@ -48,6 +48,8 @@ pub(crate) struct Record {
     pub recovery: Option<Recovery>,
     #[serde(default)]
     pub agents: Vec<Agent>,
+    #[serde(default)]
+    pub(crate) generation: [u8; 32],
 }
 
 /// Something that may act for the account on one server. Several can have the
@@ -83,6 +85,8 @@ pub struct Device {
     pub key: [u8; 32],
     pub name: String,
     pub added: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) prekeys: Vec<(u64, [u8; 32])>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,7 +193,20 @@ impl Store {
     /// At a place as in [`beamspeak_store::Store::open`]. Takes over the
     /// accounts in the database at `old`, if there is one, the first time.
     pub async fn open(place: &str, old: &Path) -> Result<Self> {
-        let store = Self(Values::open(place).await?);
+        Self::start(Values::open(place).await?, old).await
+    }
+
+    pub(crate) async fn start(values: Values, old: &Path) -> Result<Self> {
+        if values.get(PREKEY_GENERATION).await?.is_none() {
+            values
+                .put(PREKEY_GENERATION, &crate::random()?, ABSENT, None)
+                .await?;
+        }
+        let generation = values
+            .get(PREKEY_GENERATION)
+            .await?
+            .context("missing device key generation")?;
+        let store = Self(values, generation.value.as_slice().try_into()?);
         // Tells a store that nobody has used yet from one with a mistyped name,
         // which is no good to back up.
         if store.0.get("started").await?.is_none() {
@@ -234,10 +251,18 @@ impl Store {
         Ok(())
     }
 
-    async fn load(&self, id: &[u8; 32]) -> Result<Option<(Record, u64)>> {
+    pub(crate) async fn load(&self, id: &[u8; 32]) -> Result<Option<(Record, u64)>> {
         let entry = self.0.get(&account_key(id)).await?;
         let read = |entry: beamspeak_store::Entry| {
-            anyhow::Ok((serde_json::from_slice(&entry.value)?, entry.revision))
+            let mut record: Record = serde_json::from_slice(&entry.value)?;
+            // A restored queue may include keys already consumed since the backup.
+            if record.generation != self.1 {
+                for device in &mut record.devices {
+                    device.prekeys.clear();
+                }
+                record.generation = self.1;
+            }
+            anyhow::Ok((record, entry.revision))
         };
         entry.map(read).transpose()
     }
@@ -254,7 +279,7 @@ impl Store {
 
     /// Changes an account unless `change` returns `None`, and returns what that
     /// does.
-    async fn change<T>(
+    pub(crate) async fn change<T>(
         &self,
         id: &[u8; 32],
         change: impl Fn(&mut Record) -> Option<T>,
@@ -314,6 +339,16 @@ impl Store {
         let added = self.0.put(&account_key(id), &value, ABSENT, None).await?;
         ensure!(added.is_some(), "there is such an account");
         Ok(())
+    }
+
+    #[cfg(feature = "review")]
+    pub(crate) async fn sample(&self, name: &str) -> Result<[u8; 32]> {
+        let id = crate::random()?;
+        let value = serde_json::to_vec(&Record::default())?;
+        let added = self.0.put(&account_key(&id), &value, ABSENT, None).await?;
+        ensure!(added.is_some(), "duplicate sample account");
+        ensure!(self.rename(&id, name).await?, "sample name unavailable");
+        Ok(id)
     }
 
     pub async fn is_free(&self, name: &str) -> Result<bool> {
@@ -461,9 +496,24 @@ impl Store {
 
     /// The account that a device is linked to.
     pub async fn device_account(&self, key: &[u8; 32]) -> Result<Option<Account>> {
-        let found = self.follow(&device_key(key)).await?;
-        let found = found.filter(|(_, record)| record.devices.iter().any(|it| it.key == *key));
-        Ok(found.map(|(id, record)| record.account(id)))
+        Ok(self.linked_device(key).await?.map(|(account, _)| account))
+    }
+
+    pub(crate) async fn linked_device(&self, key: &[u8; 32]) -> Result<Option<(Account, usize)>> {
+        Ok(self
+            .follow(&device_key(key))
+            .await?
+            .and_then(|(id, record)| {
+                let device = record.devices.iter().find(|it| it.key == *key)?;
+                let now = seconds(SystemTime::now()) as u64;
+                let available = device.prekeys.iter().filter(|it| it.0 > now).count();
+                Some((record.account(id), available))
+            }))
+    }
+
+    pub(crate) async fn leads_to(&self, key: &[u8], account: &[u8; 32]) -> Result<bool> {
+        let entry = self.0.get(&device_key(key)).await?;
+        Ok(entry.is_some_and(|it| it.value == hex(account).as_bytes()))
     }
 
     /// Links a device, taking it from any other account.
@@ -472,11 +522,15 @@ impl Store {
             key: *key,
             name: name.into(),
             added: seconds(SystemTime::now()),
+            prekeys: Vec::new(),
         };
         let previous = self.device_account(key).await?;
         let dropped = self.change(account, |record| {
-            record.devices.retain(|it| it.key != *key);
-            record.devices.push(device.clone());
+            let mut linked = device.clone();
+            if let Some(index) = record.devices.iter().position(|it| it.key == *key) {
+                linked.prekeys = record.devices.remove(index).prekeys;
+            }
+            record.devices.push(linked);
             let extra = record.devices.len().saturating_sub(MAX_DEVICES);
             Some(record.devices.drain(..extra).collect::<Vec<_>>())
         });
@@ -648,7 +702,7 @@ mod tests {
     use super::*;
 
     async fn store() -> (Store, [u8; 32], [u8; 32]) {
-        let store = Store(Values::memory().unwrap());
+        let store = Store(Values::memory().unwrap(), [7; 32]);
         for (id, name) in [([1; 32], "Ann"), ([2; 32], "Bob")] {
             let record = Record {
                 name: name.into(),

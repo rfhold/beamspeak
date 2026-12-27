@@ -28,6 +28,7 @@ pub trait Utterance {
 
 /// A frame from the microphone, and whether the user is talking.
 pub struct Heard {
+    pub capture: u64,
     pub frame: MonoFrame,
     pub talking: bool,
 }
@@ -35,6 +36,7 @@ pub struct Heard {
 pub enum Caption {
     /// The whole text of the current utterance, and whether that is final.
     Text {
+        capture: u64,
         text: String,
         done: bool,
     },
@@ -67,7 +69,17 @@ impl CaptionThread {
     pub fn run(mut self) {
         let mut lead = VecDeque::with_capacity(LEAD + 1);
         let mut failed_at: Option<Instant> = None;
-        while let Ok(Heard { frame, talking }) = self.heard.recv() {
+        let mut next = None;
+        let mut previous = None;
+        while let Some(Heard {
+            capture,
+            frame,
+            talking,
+        }) = next.take().or_else(|| self.heard.recv().ok())
+        {
+            if previous.replace(capture) != Some(capture) {
+                lead.clear();
+            }
             lead.push_back(frame);
             if lead.len() > LEAD {
                 lead.pop_front();
@@ -75,7 +87,7 @@ impl CaptionThread {
             if !talking || failed_at.is_some_and(|at| at.elapsed() < RETRY_INTERVAL) {
                 continue;
             }
-            match self.transcribe(lead.drain(..)) {
+            match self.transcribe(capture, lead.drain(..), &mut next) {
                 Ok(ControlFlow::Continue(())) => failed_at = None,
                 Ok(ControlFlow::Break(())) => return,
                 Err(err) => {
@@ -87,7 +99,12 @@ impl CaptionThread {
     }
 
     /// Follows one utterance to its end, or breaks if nobody wants it anymore.
-    fn transcribe(&mut self, lead: impl Iterator<Item = MonoFrame>) -> Result<ControlFlow<()>> {
+    fn transcribe(
+        &mut self,
+        capture: u64,
+        lead: impl Iterator<Item = MonoFrame>,
+        next: &mut Option<Heard>,
+    ) -> Result<ControlFlow<()>> {
         let mut utterance = self.recognizer.begin()?;
         let mut downsampler = Downsampler::default();
         let mut pcm = Vec::with_capacity(2 * BATCH);
@@ -96,7 +113,12 @@ impl CaptionThread {
         let (mut length, mut silence) = (Duration::ZERO, Duration::ZERO);
         while silence < PAUSE && length < LONGEST && (length < LONG || silence.is_zero()) {
             match self.heard.recv_timeout(PAUSE) {
-                Ok(Heard { frame, talking }) => {
+                Ok(heard) if heard.capture != capture => {
+                    // Cancel the old utterance. The next frame starts a fresh one.
+                    *next = Some(heard);
+                    return Ok(ControlFlow::Continue(()));
+                }
+                Ok(Heard { frame, talking, .. }) => {
                     length += FRAME;
                     silence = if talking {
                         Duration::ZERO
@@ -111,7 +133,11 @@ impl CaptionThread {
             }
             if pcm.len() >= BATCH {
                 if let Some(text) = utterance.hear(&pcm)? {
-                    (self.report)(Caption::Text { text, done: false });
+                    (self.report)(Caption::Text {
+                        capture,
+                        text,
+                        done: false,
+                    });
                 }
                 pcm.clear();
             }
@@ -120,7 +146,11 @@ impl CaptionThread {
             utterance.hear(&pcm)?;
         }
         let text = utterance.finish()?;
-        (self.report)(Caption::Text { text, done: true });
+        (self.report)(Caption::Text {
+            capture,
+            text,
+            done: true,
+        });
         Ok(ControlFlow::Continue(()))
     }
 }
@@ -164,10 +194,20 @@ mod tests {
 
     /// Runs through frames that are `true` where the user is talking.
     fn captions(recognizer: Counter, talking: impl Iterator<Item = bool>) -> Vec<Caption> {
+        routed(recognizer, talking.map(|talking| (0, talking)))
+    }
+
+    fn routed(recognizer: Counter, frames: impl Iterator<Item = (u64, bool)>) -> Vec<Caption> {
         let (sender, heard) = sync_channel(10_000);
-        for talking in talking {
+        for (capture, talking) in frames {
             let frame = [0.0; FRAME_SAMPLES];
-            sender.send(Heard { frame, talking }).unwrap();
+            sender
+                .send(Heard {
+                    capture,
+                    frame,
+                    talking,
+                })
+                .unwrap();
         }
         drop(sender);
         let (report, reports) = channel();
@@ -186,10 +226,44 @@ mod tests {
 
     fn finals(captions: &[Caption]) -> Vec<f32> {
         let seconds = |caption: &Caption| match caption {
-            Caption::Text { text, done: true } => Some(text.parse::<f32>().unwrap() / 16_000.0),
+            Caption::Text {
+                text, done: true, ..
+            } => Some(text.parse::<f32>().unwrap() / 16_000.0),
             _ => None,
         };
         captions.iter().filter_map(seconds).collect()
+    }
+
+    #[test]
+    fn changes_of_recipient_separate_captions_and_lead_in() {
+        let speech = frames(1.0, true)
+            .map(|talking| (1, talking))
+            .chain(frames(0.1, false).map(|talking| (2, talking)))
+            .chain(
+                frames(1.0, true)
+                    .chain(frames(1.0, false))
+                    .map(|talking| (3, talking)),
+            );
+        let captions = routed(Counter::default(), speech);
+        assert!(matches!(
+            captions.first(),
+            Some(Caption::Text {
+                capture: 1,
+                done: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            captions.last(),
+            Some(Caption::Text {
+                capture: 3,
+                done: true,
+                ..
+            })
+        ));
+        let lengths = finals(&captions);
+        assert_eq!(lengths.len(), 1);
+        assert!((lengths[0] - 1.8).abs() < 0.03, "{lengths:?}");
     }
 
     #[test]

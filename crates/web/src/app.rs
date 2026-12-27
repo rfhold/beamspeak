@@ -457,9 +457,14 @@ impl Handle {
         match action {
             Action::Copy => drop(page::copy(&text)),
             Action::Report => {
+                let what = if text.is_empty() {
+                    "your report"
+                } else {
+                    "your report and this message"
+                };
                 let question = format!(
-                    "Report {name}? The owners of this server will see what this is about, and \
-                     who sent it. They can answer you in private.\n\nWhat is wrong? (optional)"
+                    "Report {name}? The server and its owners will see {what}, including your name. \
+                     They can answer you in private.\n\nWhat is wrong? (optional)"
                 );
                 if let Ok(Some(reason)) = window().prompt_with_message(&question) {
                     self.update(|client| client.report(&channel, user, number, &text, &reason));

@@ -67,7 +67,7 @@ impl Engine {
     pub fn start(config: Config) -> Result<Self, String> {
         let (url, invite) = parse_server(&config.url);
         let key = hex(&config.identity.public_key());
-        let mut client = Client::new(config.identity, &url, config.hearing);
+        let mut client = Client::new(config.identity.clone(), &url, config.hearing);
         client.allow_direct_voice(config.direct_voice);
         client.set_alias(&config.alias);
         let invited = invite.is_some();
@@ -84,6 +84,7 @@ impl Engine {
         let driver = Handle(Rc::new(RefCell::new(Driver {
             url,
             key,
+            identity: config.identity,
             sign_in: config.sign_in,
             invited,
             client,
@@ -169,6 +170,7 @@ struct Driver {
     url: String,
     /// The user's public key, in hexadecimal.
     key: String,
+    identity: Identity,
     sign_in: Option<SignIn>,
     invited: bool,
     client: Client,
@@ -206,8 +208,12 @@ struct Handle(Rc<RefCell<Driver>>);
 impl Handle {
     /// Changes something, then deals with the consequences.
     fn update(&self, change: impl FnOnce(&mut Driver)) {
+        change(&mut self.0.borrow_mut());
+        self.flush();
+    }
+
+    fn flush(&self) {
         let mut driver = self.0.borrow_mut();
-        change(&mut driver);
         self.follow_voice(&mut driver);
         while let Some(output) = driver.client.poll() {
             match output {
@@ -217,6 +223,18 @@ impl Handle {
                     }
                 }
                 Output::Open { link, call } => self.open_link(&mut driver, link, call),
+                Output::Media {
+                    link,
+                    sender,
+                    voice_id,
+                    key,
+                } => {
+                    if let Some(active) = driver.links.get(&link)
+                        && active.install(sender, voice_id, key.as_bytes()).is_err()
+                    {
+                        driver.client.link_failed(link);
+                    }
+                }
                 Output::Answer { link, sdp } => {
                     if let Some(link) = driver.links.get(&link) {
                         link.answer(sdp);
@@ -227,6 +245,17 @@ impl Handle {
                 Output::Erase(erase) => drop(driver.chat.send(Talk::Erase(erase))),
                 Output::Object(object) => drop(driver.objects.send(object)),
                 Output::GetPass(accounts) => self.get_pass(&mut driver, accounts),
+                Output::Keys {
+                    accounts,
+                    id,
+                    request,
+                } => {
+                    let handle = self.clone();
+                    spawn_local(async move {
+                        let keys = sign_in::keys(&accounts, &request).await.ok();
+                        handle.update(|driver| driver.client.got_keys(id, keys));
+                    });
+                }
             }
         }
         driver.publish();
@@ -235,9 +264,19 @@ impl Handle {
     fn get_pass(&self, driver: &mut Driver, accounts: String) {
         let sign_in = driver.sign_in.take_if(|it| it.accounts == accounts);
         let (key, handle) = (driver.key.clone(), self.clone());
+        let identity = driver.identity.clone();
         spawn_local(async move {
             let code = sign_in.as_ref().map(|it| it.code.as_str());
-            let pass = sign_in::get_pass(&accounts, &key, code).await;
+            let pass = async {
+                use beamspeak_core::PassProblem::Failed;
+                let grant = sign_in::get_pass(&accounts, &key, code).await?;
+                if let Some(request) = identity.refill(&grant).map_err(Failed)? {
+                    let answer = sign_in::keys(&accounts, &request).await.map_err(Failed)?;
+                    identity.refilled(&request, &answer).map_err(Failed)?;
+                }
+                Ok(grant)
+            }
+            .await;
             handle.update(|driver| driver.client.got_pass(&accounts, pass));
         });
     }

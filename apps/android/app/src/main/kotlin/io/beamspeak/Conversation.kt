@@ -132,11 +132,14 @@ private fun Heading(screen: Screen, phone: Phone, activity: MainActivity, menu: 
             }
         }
         Sign(if (place.isPrivate) Glyph.Message else Glyph.Hash, null)
-        Text(
-            place.title, Modifier.weight(1f).padding(start = 6.dp), Bright, maxLines = 1,
-            overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium,
-        )
-        if (place.isPrivate) {
+        Column(Modifier.weight(1f).padding(start = 6.dp)) {
+            Text(place.title, color = Bright, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.titleMedium)
+            if (place.privacy.isNotEmpty()) {
+                Text(place.privacy, color = Muted, maxLines = 2, style = MaterialTheme.typography.labelSmall)
+            }
+        }
+        if (place.isPrivate && (place.canCall || screen.voice.here)) {
             val ringing = screen.conversations.any { it.shown && it.calling }
             when {
                 screen.voice.here -> TextButton({ phone.leaveVoice() }) { Text("Hang up", color = Failed) }

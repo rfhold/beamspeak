@@ -72,6 +72,7 @@ pub(crate) async fn get_pass(
     let body = js_sys::JSON::stringify(&request).map_err(failed)?;
     let options = RequestInit::new();
     options.set_method("POST");
+    options.set_redirect(web_sys::RequestRedirect::Error);
     options.set_body(&body);
     let sent = window().fetch_with_str_and_init(&format!("{accounts}/api/pass"), &options);
     let response: Response = JsFuture::from(sent).await.map_err(failed)?.unchecked_into();
@@ -83,6 +84,48 @@ pub(crate) async fn get_pass(
     let text = |name: &str| Reflect::get(&answer, &name.into()).ok()?.as_string();
     let pass = text("pass").and_then(|pass| beamspeak_core::parse_hex(&pass));
     let name = text("name").unwrap_or_default();
-    pass.map(|pass| Grant { pass, name })
+    let issuer = text("issuer")
+        .and_then(|it| beamspeak_core::parse_hex(&it))
+        .and_then(|it| it.try_into().ok());
+    let prekeys = Reflect::get(&answer, &"prekeys".into())
+        .ok()
+        .and_then(|it| it.as_f64())
+        .unwrap_or_default() as usize;
+    let proofs = Reflect::get(&answer, &"proofs".into())
+        .ok()
+        .and_then(|it| it.dyn_into::<js_sys::Array>().ok())
+        .unwrap_or_default();
+    let proofs = proofs
+        .iter()
+        .filter_map(|it| beamspeak_core::parse_hex(&it.as_string()?))
+        .collect();
+    pass.zip(issuer)
+        .map(|(pass, issuer)| Grant {
+            pass,
+            proofs,
+            name,
+            issuer,
+            prekeys,
+        })
         .ok_or_else(|| PassProblem::Failed(text("error").unwrap_or("no pass came back".into())))
+}
+
+pub(crate) async fn keys(accounts: &str, request: &[u8]) -> Result<Vec<u8>, String> {
+    let options = RequestInit::new();
+    options.set_method("POST");
+    options.set_redirect(web_sys::RequestRedirect::Error);
+    options.set_body(&beamspeak_core::hex(request).into());
+    let sent = window().fetch_with_str_and_init(&format!("{accounts}/api/keys"), &options);
+    let response: Response = JsFuture::from(sent)
+        .await
+        .map_err(describe)?
+        .unchecked_into();
+    let answer = JsFuture::from(response.json().map_err(describe)?)
+        .await
+        .map_err(describe)?;
+    let text = |name: &str| Reflect::get(&answer, &name.into()).ok()?.as_string();
+    text("answer")
+        .filter(|it| it.len() <= 128 * 1024)
+        .and_then(|it| beamspeak_core::parse_hex(&it))
+        .ok_or_else(|| text("error").unwrap_or("no keys came back".into()))
 }

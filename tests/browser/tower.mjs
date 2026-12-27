@@ -50,6 +50,17 @@ writeFileSync(file, JSON.stringify({
 const user = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
 const hex = (part) => Buffer.from(part, "base64url").toString("hex");
 
+async function legacyOwner(page) {
+  await page.eval(`new Promise((resolve, reject) => {
+    const request = indexedDB.deleteDatabase("beamspeak.identity");
+    request.onerror = request.onblocked = (event) => reject(new Error(event.type));
+    request.onsuccess = () => {
+      localStorage.setItem("beamspeak.identity", "${hex(user.d)}");
+      resolve();
+    };
+  })`);
+}
+
 let firefox, page;
 try {
   const far = run("target/debug/beamspeak-server", [`127.0.0.1:${FAR}`]);
@@ -71,12 +82,13 @@ try {
   });
   page = await firefox.page(`http://127.0.0.1:${WEB}/`);
   await until("form", () => page.eval(`document.activeElement?.id === "server"`));
-  await page.eval(`void localStorage.setItem("beamspeak.identity", "${hex(user.d)}")`);
+  await legacyOwner(page);
   await page.selectAll();
   await page.keys(url(HOME));
   await page.click("#visit");
   await until("tower", () => page.eval(`document.getElementById("problem")?.hidden && !!document.getElementById("tower")`), 60);
   await until("arrival", () => /^joined/m.test(mate.log) && /^joined/m.test(guest.log), 60);
+  assert.equal(await page.eval(`localStorage.getItem("beamspeak.identity").startsWith("protected-v1:")`), true);
   step("the 3D client arrives, and visits a server on the next floor");
 
   await page.click("#tower");
@@ -134,7 +146,7 @@ try {
   // Wider than the textures it admits to.
   await page.resize(2400, 720);
   await until("form", () => page.eval(`document.activeElement?.id === "server"`));
-  await page.eval(`void localStorage.setItem("beamspeak.identity", "${hex(user.d)}")`);
+  await legacyOwner(page);
   await page.navigate(`http://127.0.0.1:${WEB}/tower.html?server=${encodeURIComponent(url(HOME))}`);
   await until("arrival", () => /^joined/m.test(mate.log.slice(before)), 60);
   await sleep(3000);

@@ -408,10 +408,12 @@ fn show_place(
         (text.into(), SYSTEM)
     } else if let Some(problem) = turned_away(&tower, &access, &player) {
         (problem, FAILED)
+    } else if state.in_voice && client.0.call.borrow().is_some() && !state.muted {
+        ("Your mic is live in the tower and the call.".into(), SYSTEM)
     } else if state.in_voice {
         (state.voice_summary(), MUTED)
     } else {
-        ("You are not in voice".into(), MUTED)
+        ("Tower voice is off".into(), MUTED)
     };
     status.0.set_if_neq(Text(text));
     status.1.set_if_neq(TextColor(color));

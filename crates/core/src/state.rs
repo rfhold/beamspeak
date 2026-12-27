@@ -79,6 +79,8 @@ pub struct State {
 pub struct Direct {
     /// The handles of everyone but the user.
     pub people: Vec<String>,
+    /// Account ids and handles, including the user, to verify the audience.
+    pub participants: Vec<([u8; 32], String)>,
     /// The number of the latest message, and of the latest that the user read.
     pub newest: u64,
     pub read: u64,
@@ -338,6 +340,26 @@ pub fn is_direct(channel: &str) -> bool {
 }
 
 impl State {
+    /// How the next message in a conversation will be sent.
+    pub fn privacy(&self) -> &'static str {
+        use crate::letters::Audience;
+        let Some(direct) = self.directs.get(&self.channel) else {
+            return "";
+        };
+        match direct.audience(&self.channel, &self.user, &self.handle) {
+            Some(Audience::Agents(_)) => "Server can read messages",
+            Some(Audience::People(_)) => "End-to-end encrypted",
+            None if self.is_online() => "Cannot verify recipients",
+            None => "",
+        }
+    }
+
+    pub fn can_call(&self) -> bool {
+        self.directs
+            .get(&self.channel)
+            .is_some_and(|it| it.people.iter().any(|name| !name.contains('/')))
+    }
+
     /// What to call the current channel or conversation.
     pub fn title(&self) -> String {
         match self.directs.get(&self.channel) {

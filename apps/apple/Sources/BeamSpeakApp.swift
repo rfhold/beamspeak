@@ -5,19 +5,31 @@ import SwiftUI
 
 @main
 struct BeamSpeakApp: App {
-    @State private var model = Model()
+    @State private var model = try? Model()
 
     var body: some Scene {
         WindowGroup {
-            FirstView()
-                .environment(model)
-                .font(.ours())
-                .foregroundStyle(Color.body)
-                .tint(.you)
-                .alert(
-                    "BeamSpeak", isPresented: .constant(model.notice != nil), presenting: model.notice,
-                    actions: { _ in Button("OK") { model.notice = nil } }, message: { Text($0) }
-                )
+            SwiftUI.Group {
+                if let model {
+                    FirstView()
+                        .environment(model)
+                        .alert(
+                            "BeamSpeak", isPresented: .constant(model.notice != nil), presenting: model.notice,
+                            actions: { _ in Button("OK") { model.notice = nil } }, message: { Text($0) }
+                        )
+                } else {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Text("Can’t open your BeamSpeak keys").foregroundStyle(Color.failed)
+                        Text("Unlock your device and try again. Deleting the app could permanently remove access to older messages.")
+                        Button("Try again") { model = try? Model() }.buttonStyle(MainButton(wide: true))
+                    }
+                    .frame(maxWidth: 420).padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.black.ignoresSafeArea())
+                }
+            }
+            .font(.ours())
+            .foregroundStyle(Color.body)
+            .tint(.you)
         }
     }
 }
@@ -41,20 +53,16 @@ final class Model {
     @ObservationIgnored private var signingIn: ASWebAuthenticationSession?
     @ObservationIgnored private let anchor = Anchor()
 
-    init() {
+    init() throws {
         let news = News()
-        do {
-            var folder = URL.applicationSupportDirectory.appending(path: "BeamSpeak")
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            // The device's key stays on the device.
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true
-            try folder.setResourceValues(values)
-            phone = try Phone(
-                directory: folder.path(percentEncoded: false), sound: PhoneSound(), speech: PhoneSpeech(), listener: news)
-        } catch {
-            fatalError("BeamSpeak cannot start: \(error.localizedDescription)")
-        }
+        var folder = URL.applicationSupportDirectory.appending(path: "BeamSpeak")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try folder.setResourceValues(values)
+        phone = try Phone(
+            directory: folder.path(percentEncoded: false), seed: DeviceKey.load(in: folder),
+            sound: PhoneSound(), speech: PhoneSpeech(), listener: news)
         screen = phone.screen()
         news.tell = { [weak self] in self?.look() }
         look()

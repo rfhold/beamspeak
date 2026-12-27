@@ -4,10 +4,10 @@
 # matches Cargo.lock.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cargo build --profile web -p beamspeak-web -p beamspeak-spatial --target wasm32-unknown-unknown
+cargo build --profile web -p beamspeak-web -p beamspeak-spatial -p beamspeak-media --target wasm32-unknown-unknown
 rm -rf target/web
 mkdir -p target/web
-for client in beamspeak_web beamspeak-spatial; do
+for client in beamspeak_web beamspeak-spatial beamspeak_media; do
     wasm-bindgen --target web --no-typescript --remove-name-section --out-dir target/web \
         "target/wasm32-unknown-unknown/web/$client.wasm"
 done

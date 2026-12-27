@@ -32,7 +32,21 @@ class App : Application(), Listener {
     override fun onCreate() {
         super.onCreate()
         speech = PhoneSpeech(this)
-        phone = Phone(filesDir.path, PhoneSound(this), speech, this)
+        openProfile()
+    }
+
+    fun openProfile() {
+        if (this::phone.isInitialized) return
+        try {
+            val seed = DeviceKey.load(filesDir.toPath())
+            try {
+                phone = Phone(filesDir.path, seed, PhoneSound(this), speech, this)
+            } finally {
+                seed.fill(0)
+            }
+        } catch (_: Exception) {
+            return
+        }
         look()
     }
 

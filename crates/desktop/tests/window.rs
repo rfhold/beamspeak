@@ -12,7 +12,7 @@ use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AnyWindowHandle, App, HeadlessAppContext, SharedString, Window, px, size};
 
-const HERE: &str = "ws://here";
+const HERE: &str = "wss://here";
 
 struct Tester {
     cx: HeadlessAppContext,
@@ -412,12 +412,12 @@ fn owners_manage_who_has_access() {
 
 #[test]
 fn servers_are_chosen_and_managed_at_home() {
-    const THERE: &str = "ws://there";
+    const THERE: &str = "wss://there";
     let mut tester = Tester::online();
     let mut layout = Layout::default();
     layout.add("Here", HERE).unwrap();
     layout.add("There", THERE).unwrap();
-    layout.add("Far", "ws://far").unwrap();
+    layout.add("Far", "wss://far").unwrap();
     tester.update(Update::Servers(layout.clone(), true));
     let talking = State {
         in_voice: true,
@@ -493,7 +493,7 @@ fn going_back_to_a_recent_server() {
 
 #[test]
 fn another_server_becomes_home_only_when_confirmed() {
-    const THERE: &str = "ws://there";
+    const THERE: &str = "wss://there";
     let mut tester = Tester::online();
     let mut layout = Layout::default();
     layout.add("Here", HERE).unwrap();

@@ -13,7 +13,7 @@ use beamspeak_voice::vad::VoiceGate;
 use tokio::time::{Instant, interval, sleep, timeout};
 
 /// Unless `BEAMSPEAK_URL` says otherwise.
-const URL: &str = "ws://beamspeak.test:18870";
+const URL: &str = "ws://localhost:18870";
 
 fn start(identity: Identity, hz: f64) -> Result<Engine> {
     let engine = Engine::start(Config {

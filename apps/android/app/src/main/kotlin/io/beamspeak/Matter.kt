@@ -38,7 +38,7 @@ class Matter(
 fun Ask(matter: Matter, phone: Phone, close: () -> Unit) {
     var reason by remember { mutableStateOf("") }
     val (title, meaning) = when (matter.act) {
-        Act.Report -> "Report ${matter.name}?" to "The owners of this server will see your report" +
+        Act.Report -> "Report ${matter.name}?" to "The server and its owners will see your report" +
             (if (matter.text.isEmpty()) "" else " with this message") + ", and who sent it. They can answer you in private."
         Act.Block -> "Block ${matter.name}?" to "You will not see or hear them or their agents any more. They are not " +
             "told, and can still follow what you say in channels."

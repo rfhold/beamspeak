@@ -11,6 +11,8 @@ EnvironmentFile=/etc/beamspeak/accounts.env
 # NATS_USER and NATS_PASSWORD, if the store is there.
 EnvironmentFile=-/etc/beamspeak/accounts.nats
 LoadCredential=issuer.key:/etc/beamspeak/issuer.key
+LoadCredential=store.key:/etc/beamspeak/store.key
+Environment=BEAMSPEAK_STORE_KEY=%d/store.key
 ExecStart=/usr/bin/beamspeak-accounts --data /var/lib/beamspeak-accounts --issuer-key %d/issuer.key serve $BEAMSPEAK_ACCOUNTS_ARGS
 Restart=always
 RestartSec=2

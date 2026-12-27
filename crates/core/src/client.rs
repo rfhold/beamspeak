@@ -67,6 +67,9 @@ pub struct Client {
     utterances: u64,
     /// The utterance that is being transcribed.
     captioned: Option<u64>,
+    /// Delayed microphone frames and transcripts must stay on their original routes.
+    capture: u64,
+    routes: Vec<(u32, String, String)>,
     alias: String,
     /// Whether the user is in a place that belongs to a server they visit.
     /// Then only people there learn what they say, not the main channel.
@@ -125,6 +128,8 @@ impl Client {
             last_tunnel: 0,
             utterances: 0,
             captioned: None,
+            capture: 0,
+            routes: Vec::new(),
             alias: String::new(),
             secluded: false,
             blocked: BTreeMap::new(),
@@ -195,22 +200,55 @@ impl Client {
         }
     }
 
+    fn voice_routes(&self) -> impl Iterator<Item = (u32, &Session)> {
+        let main = (!self.secluded).then(|| (self.voice_tunnel(), self.at(self.talking())));
+        let visits = self.visits.iter().filter(|visit| visit.volume > 0.0);
+        let others = visits
+            .chain(&self.phones)
+            .map(|it| (it.tunnel, &it.session));
+        main.into_iter().chain(others).filter(|(_, session)| {
+            let state = session.state();
+            state.in_voice && state.is_online()
+        })
+    }
+
     /// Links to send the user's voice over.
     pub fn listeners(&self) -> Vec<u64> {
-        let (main, tunnel) = (self.at(self.talking()), self.voice_tunnel());
-        let main = main.listeners().into_iter();
-        let main = main.filter(|_| !self.secluded);
-        let main = main.map(|link| number(tunnel, link));
-        let audible = self.visits.iter().filter(|visit| visit.volume > 0.0);
-        let visits = audible.flat_map(|visit| {
-            let links = visit.session.listeners().into_iter();
-            links.map(|link| number(visit.tunnel, link))
+        self.voice_routes()
+            .flat_map(|(tunnel, session)| {
+                session
+                    .listeners()
+                    .into_iter()
+                    .map(move |link| number(tunnel, link))
+            })
+            .collect()
+    }
+
+    /// Tag audio and captions with this value and discard them if it changes.
+    pub fn capture_id(&self) -> u64 {
+        self.capture
+    }
+
+    fn follow_routes(&mut self) {
+        let previous = self
+            .routes
+            .iter()
+            .map(|(tunnel, id, channel)| (*tunnel, id, channel));
+        let routes = self.voice_routes().map(|(tunnel, session)| {
+            let state = session.state();
+            (tunnel, &state.id, &state.channel)
         });
-        let phones = self.phones.iter().flat_map(|phone| {
-            let links = phone.session.listeners().into_iter();
-            links.map(|link| number(phone.tunnel, link))
-        });
-        main.chain(visits).chain(phones).collect()
+        if !routes.eq(previous) {
+            self.routes = self
+                .voice_routes()
+                .map(|(tunnel, session)| {
+                    let state = session.state();
+                    (tunnel, state.id.clone(), state.channel.clone())
+                })
+                .collect();
+            self.capture += 1;
+            self.captioned = None;
+        }
     }
 
     /// How loud everyone's voice should play, by their number: see
@@ -462,6 +500,9 @@ impl Client {
 
     /// Looks at the private conversation with this scope.
     pub fn show_direct(&mut self, scope: &str) {
+        if !crate::is_direct(scope) && !scope.starts_with("inbox/") {
+            return;
+        }
         let destination = Destination {
             url: self.shown.clone(),
             channel: scope.into(),
@@ -523,6 +564,9 @@ impl Client {
     /// up wherever they are in one. There is only one call at a time. In a world
     /// with proximity voice, people nearby go on hearing the user.
     pub fn set_call(&mut self, on: bool) {
+        if on && !self.phone().is_some_and(State::can_call) {
+            return;
+        }
         let shown = self.phone.clone().filter(|_| on);
         for phone in &mut self.phones {
             let wanted = Some(&phone.destination) == shown.as_ref();
@@ -623,6 +667,9 @@ impl Client {
     /// Turns transcribing what the user says on or off. This only records the
     /// wish; whoever has the microphone calls [`Self::caption`].
     pub fn set_captions(&mut self, on: bool) {
+        if self.host.state().captioning != on {
+            self.capture += 1;
+        }
         self.sessions().for_each(|session| session.set_captions(on));
         self.captioned = None;
     }
@@ -630,7 +677,7 @@ impl Client {
     /// Shows people what the user is saying. Until it is `done`, each call
     /// replaces the text before.
     pub fn caption(&mut self, text: &str, done: bool) {
-        if !self.state().captioning {
+        if !self.state().captioning || self.state().muted || !self.is_talking() {
             return;
         }
         self.open()
@@ -655,11 +702,13 @@ impl Client {
     }
 
     fn publish_utterance(&mut self, id: u64, text: &str, spoken: bool) {
-        let mut phones = self.phones.iter_mut().map(|it| &mut it.session);
-        if spoken && let Some(call) = phones.find(|it| it.state().in_voice) {
-            call.utter(id, text, true);
-            if self.hearing.is_none() {
-                // Nobody else hears that either.
+        if spoken {
+            for phone in &mut self.phones {
+                if phone.session.state().in_voice {
+                    phone.session.utter(id, text, true);
+                }
+            }
+            if !self.at(self.talking()).state().in_voice {
                 return self.settle();
             }
         }
@@ -698,7 +747,12 @@ impl Client {
     }
 
     pub fn set_muted(&mut self, muted: bool) {
+        if self.host.state().muted != muted {
+            self.capture += 1;
+            self.captioned = None;
+        }
         self.sessions().for_each(|session| session.set_muted(muted));
+        self.settle();
     }
 
     /// See [`Session::set_alias`]. It is the same everywhere.
@@ -795,6 +849,8 @@ impl Client {
             session.join(&destination.channel);
             session.set_volume(volume);
             session.set_alias(&self.alias);
+            session.set_muted(self.host.state().muted);
+            session.set_captions(self.host.state().captioning);
             let mut visit = Visit::new(destination.clone(), session);
             visit.volume = volume;
             self.visits.push(visit);
@@ -937,6 +993,14 @@ impl Client {
         self.settle();
     }
 
+    /// Completes an exchange with the account service, never the chat server.
+    pub fn got_keys(&mut self, id: [u8; 32], answer: Option<Vec<u8>>) {
+        for session in self.sessions() {
+            session.got_keys(&id, answer.as_deref());
+        }
+        self.settle();
+    }
+
     fn sessions(&mut self) -> impl Iterator<Item = &mut Session> {
         let visits = self
             .behind
@@ -1029,6 +1093,7 @@ impl Client {
         }
         self.follow_passes();
         self.notice_secluded();
+        let mut queued = 0..self.outputs.len();
         for visit in &mut self.behind {
             visit.session.follow(&self.host.state().status);
             visit.flush(true, &mut self.host, &mut self.outputs);
@@ -1052,11 +1117,16 @@ impl Client {
         while let Some(output) = self.host.poll() {
             self.outputs.push_back(output);
         }
-        self.outputs.retain(|output| !is_double(output));
+        // Earlier inputs may already have queued the conversation's own copy.
+        if !open.is_empty() {
+            self.outputs
+                .retain(|output| queued.next().is_some() || !is_double(output));
+        }
         for phone in &mut self.phones {
             phone.session.follow(&self.host.state().status);
             phone.flush(true, &mut self.host, &mut self.outputs);
         }
+        self.follow_routes();
         while let Some(output) = self.host.poll() {
             self.outputs.push_back(output);
         }
@@ -1075,10 +1145,16 @@ impl Client {
             self.at_mut(place).read_direct(&wanted.channel, false);
         }
         let mut index = 0;
+        let mut problems = Vec::new();
         while index < self.phones.len() {
             let phone = &mut self.phones[index];
             let is_shown = Some(&phone.destination) == self.phone.as_ref();
-            if is_shown || phone.session.state().in_voice {
+            if let Some(why) = phone.session.take_send_problem()
+                && (!is_shown || !phone.session.state().is_online())
+            {
+                problems.push(format!("Private message: {why}"));
+            }
+            if is_shown || phone.session.state().in_voice || phone.session.sending() {
                 index += 1;
                 continue;
             }
@@ -1086,6 +1162,12 @@ impl Client {
             let mut phone = self.phones.remove(index);
             let past = phone.session.take_past();
             self.pasts.insert(phone.destination, past);
+        }
+        for problem in problems {
+            match self.phone_mut() {
+                Some(phone) => phone.notice(&problem),
+                None => self.main_mut().notice(&problem),
+            }
         }
     }
 }
@@ -1163,11 +1245,24 @@ impl Visit {
                 Output::Close { link } => Output::Close {
                     link: number(tunnel, link),
                 },
+                Output::Media {
+                    link,
+                    sender,
+                    voice_id,
+                    key,
+                } => Output::Media {
+                    link: number(tunnel, link),
+                    sender,
+                    voice_id,
+                    key,
+                },
                 // What people say on visits is in their `Member::remark`.
                 Output::Chat(_) | Output::Erase(_) if !is_main => continue,
                 // Only the host's concern the user.
                 Output::Object(_) => continue,
-                Output::Chat(_) | Output::Erase(_) | Output::GetPass(_) => output,
+                Output::Chat(_) | Output::Erase(_) | Output::GetPass(_) | Output::Keys { .. } => {
+                    output
+                }
             };
             outputs.push_back(output);
         }
@@ -1670,19 +1765,27 @@ mod tests {
             act(&mut world.client);
             world.collect();
             let sent = world.host[before..].iter().filter_map(|body| match body {
-                Body::UtterancePublish(it) => Some((it.utterance_id, it.text.clone(), it.spoken)),
+                Body::UtterancePublish(it) => {
+                    if it.spoken {
+                        assert!(it.text.is_empty());
+                        assert!(it.caption.is_some());
+                    }
+                    Some((it.utterance_id, it.text.clone(), it.spoken))
+                }
                 _ => None,
             });
             sent.collect::<Vec<_>>()
         };
         assert_eq!(sent(&mut world, &|it| it.caption("off", true)), []);
         world.client.set_captions(true);
+        assert_eq!(sent(&mut world, &|it| it.caption("out of voice", true)), []);
+        world.client.set_voice(true);
         let good = sent(&mut world, &|it| {
             it.caption("good", false);
             it.caption("good morning", true);
             it.caption("all", false);
         });
-        let spoken = |id, text: &str| (id, text.to_string(), true);
+        let spoken = |id, _: &str| (id, String::new(), true);
         assert_eq!(
             good,
             [
@@ -1748,6 +1851,7 @@ mod tests {
             Grant {
                 pass: signed.encode_to_vec(),
                 name: "Ann".into(),
+                ..Default::default()
             }
         };
 
@@ -1838,6 +1942,105 @@ mod tests {
     }
 
     #[test]
+    fn private_delivery_needs_confirmation_even_after_navigation() {
+        use sha2::{Digest, Sha256};
+
+        let scope = format!(
+            "direct/{}",
+            crate::hex(&Sha256::digest(format!(
+                "{} {}-bot",
+                "01".repeat(32),
+                "02".repeat(32)
+            )))
+        );
+        let ready = || {
+            Body::SessionReady(pb::SessionReady {
+                handle: "Ann".into(),
+                user: vec![1; 32].into(),
+                participant_id: "m".into(),
+                inbox: "inbox/ann".into(),
+                ..Default::default()
+            })
+        };
+        for failure in ["timeout", "rejected", "disconnect", "visible", "ok"] {
+            let mut world = World::online(None);
+            world.host_sends(ready());
+            let person = |id, name: &str| pb::Person {
+                user: vec![id; 32].into(),
+                handle: name.into(),
+            };
+            world.host_sends(Body::Direct(pb::Direct {
+                scope: scope.clone(),
+                people: vec![person(1, "Ann"), person(2, "Bob/bot")],
+                ..Default::default()
+            }));
+            world.client.show_direct(&scope);
+            world.collect();
+            let tunnel = *world.tunnels.keys().next().unwrap();
+            world.from(tunnel, ready());
+            world.client.say_direct("hello");
+            let mut request = None;
+            while let Some(output) = world.client.poll() {
+                if let Output::Send(data) = output
+                    && let Some(Body::GatewayData(to)) = Envelope::decode(&data[..]).unwrap().body
+                {
+                    let message = Envelope::decode(to.envelope).unwrap();
+                    if matches!(message.body, Some(Body::TextPublish(_))) {
+                        request = Some(message.request_id);
+                    }
+                }
+            }
+            let request = request.unwrap();
+            if failure != "visible" {
+                world.client.close_direct();
+            }
+            world.collect();
+            assert!(world.tunnels.contains_key(&tunnel));
+            world.outputs.clear();
+            match failure {
+                "timeout" => (0..401).for_each(|_| world.client.tick()),
+                "disconnect" | "visible" => {
+                    world.host_sends(Body::GatewayClose(pb::GatewayClose {
+                        tunnel,
+                        reason: "offline".into(),
+                    }))
+                }
+                _ => {
+                    let response = if failure == "ok" {
+                        Body::Ack(pb::Ack {})
+                    } else {
+                        Body::Error(pb::Error {
+                            message: "rejected".into(),
+                            ..Default::default()
+                        })
+                    };
+                    let envelope = Envelope::new(request, response).encode_to_vec().into();
+                    world.host_sends(Body::GatewayData(pb::GatewayData { tunnel, envelope }));
+                }
+            }
+            world.collect();
+            let notices = world
+                .outputs
+                .iter()
+                .filter_map(|output| match output {
+                    Output::Chat(chat) if matches!(chat.entry, crate::Entry::Notice(_)) => {
+                        Some(chat.channel.as_str())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            match failure {
+                "ok" => assert!(notices.is_empty()),
+                "visible" => assert_eq!(notices, [scope.as_str()]),
+                _ => assert_eq!(notices, ["tower"], "{failure}"),
+            }
+            if failure != "visible" {
+                assert!(world.client.phones.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn a_conversation_opens_beside_the_channel_and_counts_as_read() {
         let mut world = with_directs(None);
         assert!(
@@ -1889,6 +2092,14 @@ mod tests {
         world.host_sends(text("hi"));
         world.from(tunnel, text("hi"));
         assert_eq!(heard(&mut world), 1);
+        // A native client can receive several events in a single batch.
+        let envelope = Envelope::new(0, text("next")).encode_to_vec().into();
+        let data = Body::GatewayData(pb::GatewayData { tunnel, envelope });
+        world
+            .client
+            .received(&Envelope::new(0, data).encode_to_vec());
+        world.host_sends(text("next"));
+        assert_eq!(heard(&mut world), 1);
         assert!(!unread(&world));
         world.client.close_direct();
         world.collect();
@@ -1896,6 +2107,46 @@ mod tests {
         world.host_sends(text("are you there"));
         assert_eq!(heard(&mut world), 1);
         assert!(unread(&world));
+    }
+
+    #[test]
+    fn a_private_call_sends_captions_to_the_tower_only_while_in_tower_voice() {
+        let hearing = Falloff {
+            near: 1.0,
+            far: 10.0,
+        };
+        let mut world = with_directs(Some(hearing.into()));
+        world.client.set_captions(true);
+        world.client.show_direct("direct/1");
+        world.collect();
+        let tunnel = *world.tunnels.keys().next().unwrap();
+        world.from(tunnel, named());
+        world.client.set_call(true);
+        let call = world.client.capture_id();
+        let captions = |bodies: &[Body]| {
+            bodies.iter().filter(|body| {
+            matches!(body, Body::UtterancePublish(it) if it.spoken && it.caption.is_some())
+        }).count()
+        };
+        world.client.caption("private", false);
+        world.collect();
+        assert_eq!(captions(&world.host), 0);
+        assert_eq!(captions(&world.tunnels[&tunnel].1), 1);
+        world.client.set_voice(true);
+        let both = world.client.capture_id();
+        assert_ne!(call, both);
+        world.client.caption("to both", false);
+        world.collect();
+        assert_eq!(captions(&world.host), 1);
+        assert_eq!(captions(&world.tunnels[&tunnel].1), 2);
+        world.client.set_voice(false);
+        assert_ne!(both, world.client.capture_id());
+        world.client.caption("private again", true);
+        world.client.set_muted(true);
+        world.client.caption("muted", true);
+        world.collect();
+        assert_eq!(captions(&world.host), 1);
+        assert_eq!(captions(&world.tunnels[&tunnel].1), 3);
     }
 
     #[test]
@@ -1984,7 +2235,8 @@ mod tests {
             participant_id: "a".into(),
             utterance_id: 9,
             text: "hey".into(),
-            spoken: true,
+            spoken: false,
+            caption: None,
         }));
         assert_eq!(world.outputs, []);
         let state = world.client.state();

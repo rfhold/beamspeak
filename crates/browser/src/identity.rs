@@ -1,23 +1,73 @@
-use beamspeak_core::{Identity, clean_alias, hex, parse_hex};
+use beamspeak_core::{Identity, clean_alias};
+use js_sys::Uint8Array;
+use wasm_bindgen::prelude::*;
 
 use crate::{describe, window};
 
-const KEY: &str = "beamspeak.identity";
+#[wasm_bindgen(raw_module = "./identity.js")]
+extern "C" {
+    #[wasm_bindgen(catch, js_name = takeIdentity)]
+    fn take_identity() -> Result<Uint8Array, JsValue>;
+}
 
-/// Loads the user's key from local storage, creating it on the first visit.
-/// Any script on this origin can read it.
+/// The page unlocks the device before starting either client.
 pub fn load_identity() -> Result<Identity, String> {
-    let storage = window().local_storage().map_err(describe)?;
-    let storage = storage.ok_or("this page needs local storage")?;
-    if let Some(text) = storage.get_item(KEY).map_err(describe)? {
-        let seed = parse_hex(&text).and_then(|seed| seed.try_into().ok());
-        let seed = seed.ok_or("the stored key is damaged")?;
-        return Ok(Identity::from_seed(seed));
+    let bytes = take_identity().map_err(describe)?;
+    let mut seed = [0; 64];
+    if bytes.length() != seed.len() as u32 {
+        return Err("the stored key is damaged".into());
     }
-    let identity = Identity::generate().map_err(|err| err.to_string())?;
-    let text = hex(&identity.seed());
-    storage.set_item(KEY, &text).map_err(describe)?;
-    Ok(identity)
+    bytes.copy_to(&mut seed);
+    bytes.fill(0, 0, bytes.length());
+    let identity = Identity::from_device(&seed).ok_or("invalid device keys")?;
+    seed.fill(0);
+    Ok(identity.with_archive(Records))
+}
+
+struct Records;
+
+fn slot(name: &str) -> String {
+    format!("beamspeak.keys.{name}")
+}
+
+impl beamspeak_core::Archive for Records {
+    fn read(&self, name: &str) -> Option<Vec<u8>> {
+        let storage = window().local_storage().ok()??;
+        beamspeak_core::parse_hex(&storage.get_item(&slot(name)).ok()??)
+    }
+
+    fn write(&self, name: &str, data: &[u8]) -> bool {
+        window()
+            .local_storage()
+            .ok()
+            .flatten()
+            .is_some_and(|storage| {
+                storage
+                    .set_item(&slot(name), &beamspeak_core::hex(data))
+                    .is_ok()
+            })
+    }
+
+    fn remove(&self, name: &str) {
+        if let Ok(Some(storage)) = window().local_storage() {
+            let _ = storage.remove_item(&slot(name));
+        }
+    }
+
+    fn prune(&self, now_ms: u64) {
+        let Ok(Some(storage)) = window().local_storage() else {
+            return;
+        };
+        for index in (0..storage.length().unwrap_or(0)).rev() {
+            if let Ok(Some(name)) = storage.key(index)
+                && let Some(name) = name.strip_prefix("beamspeak.keys.")
+                && let Some(record) = self.read(name)
+                && beamspeak_core::key_expired(&record, now_ms)
+            {
+                self.remove(name);
+            }
+        }
+    }
 }
 
 const ALIAS: &str = "beamspeak.alias";

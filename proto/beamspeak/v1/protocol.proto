@@ -54,6 +54,10 @@ message Envelope {
     Block block = 54;
     BlockList block_list = 55;
     Report report = 56;
+    SealedText sealed_text = 57;
+    VoiceKey voice_key = 58;
+    VoiceShare voice_share = 59;
+    VoiceShares voice_shares = 60;
   }
 }
 
@@ -166,6 +170,7 @@ message SessionReady {
   string inbox = 8;
   // Whether this user may erase what others wrote in channels.
   bool is_owner = 9;
+  uint32 voice_id = 10;
 }
 
 // Someone who can be mentioned as "@" and their handle.
@@ -299,6 +304,61 @@ message TextPublish {
   string text = 2;
 }
 
+// Signed by device. Sent to the account service alone. Publish unused HPKE
+// public keys, or take one per other device of the named participants.
+message KeyRequest {
+  bytes device = 1;
+  bytes account = 2;
+  bytes issuer = 3;
+  uint64 time_ms = 4;
+  bytes nonce = 5;
+  repeated bytes publish = 6;
+  repeated bytes claim = 7;
+  bytes signature = 8;
+  // The device survived a local archive reset. Replace only its unused keys.
+  bool replace = 9;
+}
+
+message Prekey {
+  bytes device = 1;
+  bytes key = 2;
+}
+
+message KeyOwner {
+  bytes account = 1;
+  string handle = 2;
+  repeated Prekey keys = 3;
+}
+
+message KeyAnswer {
+  repeated KeyOwner people = 1;
+  // The accepted prefix of publish. Another tab may have refilled first.
+  uint32 published = 2;
+  // Retired public keys never given to a sender. Their private halves can go.
+  repeated bytes unused = 3;
+}
+
+// One copy of the group session key for each receiving device.
+message WrappedKey {
+  bytes device = 1;
+  bytes prekey = 2;
+  bytes sealed = 3;
+}
+
+message SealedText {
+  string scope = 1;
+  bytes device = 2;
+  bytes pass = 3;
+  uint64 time_ms = 4;
+  bytes session = 5;
+  repeated WrappedKey keys = 6;
+  bytes message = 7;
+  repeated string mentions = 8;
+  bytes signature = 9;
+  // Shared by every copy. Zero for memory only, UINT64_MAX for no expiry.
+  uint64 archive_until_ms = 10;
+}
+
 message TextEvent {
   string scope = 1;
   string event_id = 2;
@@ -321,6 +381,7 @@ message TextEvent {
   // It was erased. Only its scope, number and times are left. Sent again like
   // this to everyone who may have it.
   bool erased = 12;
+  SealedText sealed = 13;
 }
 
 // Erases a message that a scope keeps, which the sender must be in: their own,
@@ -436,6 +497,38 @@ message SpatialEvent {
   Quaternion orientation = 4;
   uint64 sequence = 5;
   bool on_phone = 6;
+}
+
+// Ephemeral HPKE key bound to one connection in one scope.
+message VoiceKey {
+  string scope = 1;
+  string participant_id = 2;
+  uint32 voice_id = 3;
+  bytes device = 4;
+  bytes pass = 5;
+  bytes key = 6;
+  bytes signature = 7;
+}
+
+message VoiceShare {
+  string scope = 1;
+  string participant_id = 2;
+  string to = 3;
+  uint64 epoch = 4;
+  bytes sealed = 5;
+  bytes signature = 6;
+}
+
+// A sender can serve a crowd without starving other control traffic.
+message VoiceShares {
+  repeated VoiceShare shares = 1;
+}
+
+// Encoded only inside an HPKE envelope. Captions also reach people who
+// have not joined voice, so their key must be independent of the audio key.
+message MediaSecrets {
+  bytes audio = 1;
+  bytes captions = 2;
 }
 
 // May be repeated with the same stream to change the volume.
@@ -554,6 +647,7 @@ message UtterancePublish {
   uint64 utterance_id = 2;
   string text = 3;
   bool spoken = 4;
+  SealedCaption caption = 5;
 }
 
 message UtteranceEvent {
@@ -562,4 +656,11 @@ message UtteranceEvent {
   uint64 utterance_id = 3;
   string text = 4;
   bool spoken = 5;
+  SealedCaption caption = 6;
+}
+
+message SealedCaption {
+  uint64 sequence = 1;
+  bytes ciphertext = 2;
+  bytes signature = 3;
 }

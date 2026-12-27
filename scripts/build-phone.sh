@@ -10,7 +10,8 @@ lib=libbeamspeak_phone
 bindings() {
     local built
     cargo build --locked -p beamspeak-phone --lib
-    built=$(ls "$target/debug/$lib".{so,dylib} 2>/dev/null | head -1)
+    built="$target/debug/$lib.so"
+    if [[ $(uname) == Darwin ]]; then built="$target/debug/$lib.dylib"; fi
     cargo run --locked -p beamspeak-phone --features bindgen --bin beamspeak-bindgen -- generate \
         --library "$built" --language swift --language kotlin --out-dir "$out/bindings" \
         --config crates/phone/uniffi.toml --no-format

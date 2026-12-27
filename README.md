@@ -12,7 +12,9 @@ join its channel.
 | `crates/web` | Browser client |
 | `crates/spatial` | 3D client, for desktops and browsers |
 | `crates/tower` | The tower without graphics: where things are, where one can walk, who hears whom |
-| `crates/core` | Every client's rules, without I/O |
+| `crates/core` | Every client's rules, including private conversations and key exchange |
+| `crates/media` | Encrypts and authenticates voice frames before WebRTC |
+| `crates/store` | Storage, encrypted backups and migration |
 | `crates/browser` | Runs `core` on browser networking, WebRTC and sound |
 | `crates/native` | Runs `core` on desktop networking, WebRTC and sound devices |
 | `crates/relay` | Passes voice on to whoever is near. Part of the server, or for games to build in |
@@ -53,8 +55,10 @@ offers to refresh when one is ready. There, "Visit in 3D" leads
 to the tower, which is a download of about 10 MB. Building it needs the
 `wasm32-unknown-unknown` target and a `wasm-bindgen` CLI matching `Cargo.lock`.
 
-Two desktop clients on one machine share a key, and so a name, unless one of them
-gets `--identity other.key`. Use headphones: desktop clients have no echo
+Two desktop clients in one profile share a key. The desktop needs a working
+Secret Service on Linux, Keychain on macOS or Credential Manager on Windows.
+For isolated tests `--identity other.key` uses a plain file instead. Keep that
+file private. Use headphones: desktop clients have no echo
 cancellation.
 
 If your voice is cut off, or silence is not, measure your microphone with
@@ -90,8 +94,9 @@ all devices of the user. Reports reach the owners as private messages, which
 needs accounts, a store and an owner who has signed in. Owners can delete any
 message that a channel keeps, and everyone can delete their own.
 
-`--refuse-words FILE` has a server refuse messages and names with any of the words
-in that file, one per line.
+`--refuse-words FILE` checks names and messages the server can read against a
+list of words, one per line. Reporting a private message shares the selected
+text and your explanation with the server and the owners handling the report.
 
 ## Accounts
 
@@ -143,7 +148,24 @@ choose the button beside someone's name, to begin one. "Call" adds voice, which
 goes on while you read elsewhere. Someone has one call at a time, and in the text
 clients it takes the place of voice in a channel.
 
-Whoever runs the server can read what it keeps, private or not.
+### Who can read a conversation
+
+The heading says **End-to-end encrypted** for a private conversation between
+people. Each device encrypts new messages for the other devices in that
+conversation. The server still sees who talks to whom, when, message sizes
+and whom you mention. Earlier messages and reports can appear with an
+**Unencrypted** label. Channels, typed bubbles in the tower and conversations
+with an agent are readable by the server.
+
+A device can read history for which it has keys. Signing in on a new device
+or recovering a passkey does not restore old keys. Keep your old device if you
+need that history. An offline device can receive new conversations while it
+has unused keys at the account service. If nobody on a recipient's account has
+one, sending fails. Ask them to reconnect, then try again.
+
+An encrypted mention stays in your inbox for the shorter of the two limits
+in effect when it was sent: the conversation's and your inbox's. If either
+keeps nothing, you only see it live.
 
 ## Agents
 
@@ -166,7 +188,8 @@ Remove it on the account service's page, which takes effect within 15 minutes.
 
 In the tower, others see it like anyone else. It walks to a channel, a person or
 a floor, taking the lift by itself, and can follow someone. What people nearby
-write or say with captions on reaches it as text, and it answers in bubbles. It
+write in bubbles reaches it as text, and it answers in bubbles. Agents receive
+neither voice nor speech captions. An agent
 can enter the lobby and rooms of that one server only, and is gone ten minutes
 after it was last heard of.
 
@@ -195,6 +218,7 @@ Say that a friend runs `wss://friend.example`, and `wss://home.example` should
 list it:
 
 ```sh
+export BEAMSPEAK_STORE_KEY=/etc/beamspeak/store.key
 beamspeak-server --store friend.sqlite --members --public-url wss://friend.example \
   --trust-gateway wss://home.example
 ```
@@ -215,40 +239,60 @@ Each server has its own members, channels and voice. A game world is a program o
 its own with its own positions, so people hear each other nearby only within one
 world. Voice in a channel does not depend on the world that someone plays in.
 
-## Surviving the loss of a machine
+## Encrypted stores
 
-One machine with a SQLite file is enough for most. To keep going when a machine
-dies, run the same server on three, with NATS JetStream on each of them:
+Public servers with a store and public account services require SQLCipher.
+Keep the database key and a different backup key outside the data directory.
+Each file holds 32 random bytes written as 64 hex digits. For a fresh install,
+in a private directory, run this once:
 
 ```sh
-beamspeak-server 127.0.0.1:8080 --public-url wss://voice.example \
-  --store nats://10.0.0.1:4222,10.0.0.2:4222,10.0.0.3:4222/voice --members
+export BEAMSPEAK_STORE_KEY="$PWD/store.key"
+export BEAMSPEAK_BACKUP_KEY="$PWD/backup.key"
+(umask 077; set -Ce; openssl rand -hex 32 >store.key; openssl rand -hex 32 >backup.key)
 ```
 
-- One of them is active. The others stand by and do not listen until they take
-  over: about 20 seconds after the active one vanishes, or at once if it is
-  stopped. Clients reconnect by themselves, and voice comes back with them.
-- Give each server, and the account service, a bucket of its own, which is the
-  last part of the address. Create none by hand.
-- The name in `--public-url` needs the address of every machine in DNS, and the
-  proxy on each has to lead to whichever server listens.
-- NATS needs two of its three servers, and `sync_interval: always` so that a
-  power cut loses nothing. It has to be version 2.11 or later. Nobody else may
-  reach it, as it holds everything.
-- If NATS asks for a login, set `NATS_USER` and `NATS_PASSWORD`.
-- Three copies are no backup, as a mistake reaches all of them.
+Give the services read access only to the store key. Keep secure, recoverable
+copies of both keys and `issuer.key` separately. A backup without its key
+cannot restore a server. Plain SQLite and NATS remain available for local
+tests. Public deployments use one machine.
 
-What someone sends in the very moment of the loss can be gone. They do not see it
-in the channel then.
+### Upgrading to protocol 5
+
+Schedule downtime for the account service and all servers. Prepare compatible
+clients first. Older clients cannot join or read new messages. Before changing
+anything, stop writes, back up **every** store with the old tools and check that
+each copy restores. Secure these copies as plaintext.
+
+Work on offline copies. For each database use a fresh destination and the new
+tools, with both key paths set:
+
+```sh
+beamspeak-store --import-plaintext old.sqlite new.sqlite
+beamspeak-store --backup-to new.sqlite test-backup.sqlite
+beamspeak-store --backup-from test-backup.sqlite restored.sqlite
+beamspeak-store restored.sqlite
+```
+
+Check the copied record counts, owners, memberships and history in isolation.
+Stop on any mismatch. Keep the originals and their sidecar files together.
+Point services at the verified new files with the right ownership. Start
+accounts first, then the servers. Check login, a private message, a call and
+a fresh backup before reopening access. Until writes resume, rollback means
+stopping the new services and restoring the old binaries and original files.
+After writes resume that would lose new data. Preserve both sets and reconcile
+them before any rollback. Import protects the file at rest; it cannot give old
+messages end-to-end encryption.
 
 ## Backups
 
-`beamspeak-store FROM TO` copies everything from one store into another that is
-still empty, even while the first is in use. If interrupted, run it again. Either can be a file or on NATS, so
-it makes backups, restores them, and moves a server from one machine to three.
+`beamspeak-store FROM TO` copies a store to an empty destination even while
+the source is in use. If interrupted, run the same copy again. Use `--backup-to`
+when saving and `--backup-from` when restoring to select the separate backup key.
 
 For all stores of a machine at once, list them in `/etc/beamspeak/stores`, one
-per line with a name and the place:
+per line with a name and the place. The packaged tools use `/etc/beamspeak/store.key`
+and `/etc/beamspeak/backup.key`:
 
 ```sh
 beamspeak-backup save >backup.tar
@@ -260,10 +304,18 @@ a backup over SSH, checks it, and deletes those older than 30 days. Its key can
 be limited to this one command, as described there, and nothing at home has to be
 reachable. Have something tell you when the job fails or no longer runs.
 
-Backups contain every message that is kept, in readable form. Messages that were
-deleted since stay in old backups until those are deleted too, and come back if
-you restore one. The key that signs passes is not included: keep `issuer.key`
-yourself, as without it servers no longer know the account service.
+The tar contains encrypted SQLite files, their names and checksums. Messages
+deleted since the backup can come back on restore. The keys stay outside the
+archive. Keep each backup key for as long as you need its backups.
+After a restore the account service discards the snapshot's supply of one-use
+keys. Users must reconnect to replenish them before they can receive new
+private messages. Use `beamspeak-store` for backups and restores. A file copy
+of a live database can reissue keys that devices have already used.
+
+If you reinstall the app, your device identity may survive without the local
+message archive. On reconnect the app replaces its unused public keys. This
+allows new conversations to reach the device again. It cannot recover messages
+sent to keys that disappeared, including messages already in flight.
 
 ## The tower
 
@@ -284,9 +336,8 @@ red barrier. In a place that belongs to another server, only people on that
 server hear you. Everyone in the tower can still see that you are there.
 
 Your phone has your private conversations and calls. Others see you bent over it,
-though not what is on it. Calls and the tower do not exclude each other: if you
-are in voice, people nearby hear you while you talk on the phone, and you hear
-them.
+though not what is on it. **For a private call, leave tower voice (V).** If you
+keep both on, people nearby can hear your side of the call and see your captions.
 
 Whoever is not in voice has a red, crossed out speaker over their head, as they
 hear nobody. A red, crossed out microphone means that they hear you, but have
@@ -320,7 +371,7 @@ servers".
 
 ## Captions
 
-The desktop, 3D and Android clients can write down what you say, for whoever would
+The native desktop, 3D and phone clients can write down what you say, for whoever would
 hear you. Turn that on while in voice with the button, F4, or `--captions` from the
 start. Everyone, including those in browsers, sees the captions; browsers cannot
 make them.
@@ -337,26 +388,26 @@ the server:
   cargo run --release -p beamspeak-desktop --features speech-model -- --speech-model MODEL.gguf
   ```
 
-On Android 13 and later, the phone's own recognition does it, without a network.
-If a phone has none, the speech service chosen in Android's settings does. Should
-that app have access to the internet, BeamSpeak asks you first, because it cannot
-tell whether what you say then stays on the phone. The service has to accept sound
-from other apps.
+Phones require on-device speech recognition. On Android 13 and later, a fallback
+speech service must accept audio from other apps and lack internet permission.
+If local recognition is unavailable, captions stay off.
 
 ## Other machines
 
 ```sh
-cargo run -p beamspeak-server -- 0.0.0.0:8080 --web-dir target/web --web-addr 0.0.0.0:8081
-cargo run -p beamspeak-desktop -- ws://SERVER:8080
+cargo run -p beamspeak-server -- --public-url wss://voice.example.com --web-dir target/web
+cargo run -p beamspeak-desktop -- wss://voice.example.com
 ```
 
 - Clients that connect by host name or through a proxy need the server to know
   that name: `--public-url wss://voice.example.com`. It then refuses every other
   address, including its own IP.
-- Browsers allow the microphone only on `https://` or localhost, so remote
-  browser users need a TLS proxy in front of both ports.
-- Open the server's TCP port, and the UDP port with the same number for voice.
-  Voice goes straight to that UDP port, never through a proxy.
+- Put a TLS proxy on the same machine. Send WebSocket upgrades to
+  `127.0.0.1:8080` and web traffic to `127.0.0.1:8081`. Clients require
+  `wss://` and `https://` outside loopback. Voice in the browser needs
+  `RTCRtpScriptTransform`; a browser without it can still use text chat.
+- Open the proxy's HTTPS port and the server's UDP port for voice.
+  Voice goes straight to that UDP port, never through the web proxy.
 - Voice also accepts TCP on that port, for browsers and networks without UDP, such
   as Vanadium with its default settings. That needs a server that listens
   elsewhere, as behind a TLS proxy on the same machine. The server prints whether
@@ -417,7 +468,9 @@ there and in `Cargo.toml`.
   only if it has the same signature.
 - The app for iPhones and iPads needs Xcode and XcodeGen, and is not signed: open the
   archive in Xcode, which signs and uploads it. It is not in the App Store yet.
-  `apps/apple/scripts/test.sh` tries it in a simulator.
+  `apps/apple/scripts/test.sh` creates a temporary simulator, tests Keychain
+  migration and the app with microphone access off, then removes the simulator.
+  The simulator uses a local ad hoc signature.
 
 On Android, [Obtainium](https://obtainium.imranr.dev) installs the app and its
 updates from `https://github.com/rfhold/beamspeak`.
@@ -451,11 +504,14 @@ just package server    # with the browser client and the account service; needs 
 just deploy            # installs that on the machine behind beamspeak.io
 ```
 
-`infra/pulumi` describes a Hetzner machine, or three, the DNS records and what
+`infra/pulumi` describes a Hetzner machine, the DNS records and what
 runs there: all servers and the account service, each as a user of its own, and
 Caddy for TLS. `just deploy` needs the tokens for Hetzner, Cloudflare and the Pulumi
 backend, and must run from an address in `adminCidrs`. The private server's tower
-has the others in it, never the other way around.
+has the others in it, never the other way around. Set the Pulumi secrets
+`storeKey` and `backupKey` to distinct 64-digit lowercase hex values. Deploy
+refuses a plaintext database, a change of key in place, or `machines: 3`.
+Follow [Upgrading to protocol 5](#upgrading-to-protocol-5) first.
 
 A machine costs the same while it is switched off, so spinning down deletes it:
 
@@ -465,7 +521,8 @@ just spin up ~/backups/beamspeak-20261225T120000Z.tar
 ```
 
 The servers stop for the last backup, which is restored on this computer to see
-that it works. Pulumi then asks before it deletes anything, and if you decline,
+that it works. For this check set `BEAMSPEAK_BACKUP_KEY` to the local path of
+the matching backup key. Pulumi then asks before it deletes anything, and if you decline,
 the servers start again. The address, DNS records and keys stay. The same way
 back also replaces a machine that was lost. New machines get new certificates,
 and Let's Encrypt gives only five a week for the same name.
@@ -473,22 +530,6 @@ and Let's Encrypt gives only five a week for the same name.
 `backupKeys` in the stack's configuration lists the public SSH keys that may
 fetch backups from the machine, and can do nothing else there. A new machine
 refuses to start without a backup, unless told to begin with `none`.
-
-### Three machines
-
-With `machines: 3` in the configuration there are three of them in one location,
-on separate hardware, and everything goes on when one dies. Each runs NATS, all
-servers and Caddy, and the names lead to all three.
-
-- To change between one and three, spin down, set `machines`, and spin up with
-  the backup.
-- Each machine gets its own certificates. Whoever checks a name may ask any
-  machine, so they pass such questions on to each other. That makes three
-  certificates per name each time, so spinning up twice within a week reaches
-  the limit of Let's Encrypt. Caddy then tries ZeroSSL.
-- The machines talk over a private network at Hetzner, where NATS needs a
-  password but nothing is encrypted.
-- Deploying goes through the machines one by one. Clients reconnect a few times.
 
 ## Security
 
@@ -513,17 +554,27 @@ servers and Caddy, and the names lead to all three.
   connected drop out within 15 minutes.
 - Anyone can make any number of accounts, so blocking one does not keep a person
   away.
-- Connections are unencrypted without a TLS proxy. Voice is always encrypted,
-  but its keys are exchanged through the server, so the server must be trusted.
-- Only whoever runs the server sees your IP address. Clients refuse voice on
-  servers that would show it to others, unless you allow direct voice.
-- Whoever runs the server could also listen in, since it relays the voice.
-- A home server sees the IP addresses of those who reach other servers through
-  it, and could read and change their text there, or act as them. Voice to those
-  servers stays encrypted on the way through. So visit through servers you trust.
+- Private messages between people use Megolm. The account service distributes
+  one-use public keys and vouches for devices. You trust it to identify them
+  correctly. Removing a device does not erase keys it already received. A
+  sending session lasts up to five minutes or 100 messages. The app keeps
+  decryption keys for history on each device, encrypted separately from the
+  signing key. This limits forward secrecy: someone with the archive and its
+  secret, or access to an unlocked device, can read that history.
+- Voice and speech captions are encrypted by the clients. The relay moves
+  SFrame packets and sees their timing, size and source. It controls public
+  room membership and proximity, so an operator can admit a listener. In a
+  private call the clients also check who belongs to the conversation.
+- Your home server and account service see your IP address. Clients refuse
+  voice on servers that would show it to others, unless you allow direct voice.
+- A home server can read or change channel and agent text in a tunnel. It
+  sees who visits which servers. Both it and the destination can withhold
+  messages. Use servers and account services you trust.
 - The 3D client reports its own position, so a modified one can listen anywhere
   in the tower.
-- The browser keeps its key unencrypted in local storage.
+- Browsers wrap the device keys with a non-extractable Web Crypto key in
+  IndexedDB. The site that supplies the app can run code with access to them.
+  Clearing site data can permanently remove access to old messages.
 - Messages are shown as Markdown, but never load images or HTML, and their
   links open only `http` and `https` addresses.
 - Never give away a build with the `driver` feature: it lets other programs
@@ -539,6 +590,7 @@ scripts/test-spatial-client.sh    # never the real microphone or speakers
 scripts/test-browser.sh           # needs Firefox and Node.js 22+
 scripts/test-relay.sh             # so does this, and a network
 scripts/test-privacy.sh           # who learns whose IP address
+packaging/tests/encryption.sh     # after cargo build -p beamspeak-store
 scripts/test-captions.sh SPEECH.wav    # needs Hex running
 ```
 
@@ -548,8 +600,49 @@ content into `target/preview`, which helps when changing how it looks.
 `cargo run --release -p beamspeak-relay --example load -- --help` measures how
 many players the voice relay can take. With `--converge --players 100`, everyone
 walks from 30 cells to one spot, reported second by second.
+Add `--encrypted` to measure SFrame with keys already installed. For key
+distribution and private text costs, run
+`cargo test --release -p beamspeak-core --lib cost -- --ignored --nocapture`.
+To check all 39,800 directions after 200 simultaneous logins over loopback,
+run `cargo test --release -p beamspeak-server --test voice_keys -- --ignored --nocapture`.
 
 After editing `proto/`, run `buf generate`.
+
+### Local store review
+
+For a rehearsal on one machine, build the web client and run the separate
+review example from the repository root:
+
+```sh
+just web
+cargo run --locked -p beamspeak-accounts --features review --example review
+```
+
+Open the printed browser address. Enter the printed server address and use
+the code from the temporary file. Anyone with that code shares `@Reviewer`.
+Use sample data only. Send `filtertest` in the lobby to see the word filter.
+Open the conversation with Robin for an encrypted reply or a call. Robin
+plays a brief tone every three seconds. Moderator receives reports. Both
+test clients use synthetic audio. Some browsers, including Firefox, refuse
+voice over loopback. Use the native client to hear the tone.
+
+To try deletion, open the account page and confirm with `Reviewer`. The next
+sign-in creates a new account. The service keeps its own issuer, accounts
+and chat data in memory. Ctrl-C or expiry stops the whole exercise. The
+default is one hour. Set `--seconds` after `--` for up to one day.
+Clients can keep local data after the exercise, so use a separate profile.
+To restart, run the same command with a fresh client profile. Each run
+creates a new code, issuer and stores. Use the new browser and account addresses.
+The example listens only on loopback. The normal account service never
+accepts a review code.
+
+To test the example after the build above, use:
+
+```sh
+cargo test --locked -p beamspeak-accounts --features review --lib --example review
+bash -ec 'source scripts/virtual-audio.sh
+node tests/browser/review.mjs'
+```
 
 ## License
 

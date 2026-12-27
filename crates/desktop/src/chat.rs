@@ -37,7 +37,7 @@ impl BeamSpeak {
         let theme = cx.theme();
         let state = self.phone.as_ref().unwrap_or(main);
         let (glyph, count) = match self.phone {
-            Some(_) => (Glyph::Message, "Private".into()),
+            Some(_) => (Glyph::Message, state.privacy().into()),
             None => (Glyph::Hash, state.head_count()),
         };
         // Without the server, there is no conversation either.
@@ -88,6 +88,9 @@ impl BeamSpeak {
     /// Lets the user talk in the private conversation in view.
     fn call_button(&self, main: &State, voice: &State, cx: &mut Context<Self>) -> Option<Button> {
         let phone = self.phone.as_ref()?;
+        if !phone.can_call() && !phone.in_voice {
+            return None;
+        }
         let direct = main.directs.get(&phone.channel);
         let ringing = direct.is_some_and(|it| !it.talking.is_empty());
         let button = Button::new("call").small();

@@ -91,15 +91,18 @@ impl Directory {
     }
 
     /// Remembers the name that a user has now.
-    pub async fn meet(&self, user: &[u8; 32], name: &str) -> Result<()> {
+    pub async fn meet(&self, user: &[u8; 32], name: &str) -> Result<bool> {
         let person = format!("person.{}", hex(user));
         let handle = format!("handle.{}", name.to_ascii_lowercase());
+        let mut renamed = false;
         for (key, value) in [(person, name.to_string()), (handle, hex(user))] {
-            if self.text(&key).await?.as_ref() != Some(&value) {
+            let previous = self.text(&key).await?;
+            if previous.as_ref() != Some(&value) {
+                renamed |= key.starts_with("person.") && previous.is_some();
                 self.store.set(&key, value.as_bytes()).await?;
             }
         }
-        Ok(())
+        Ok(renamed)
     }
 
     /// Remembers an agent, so that others can mention it.

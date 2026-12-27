@@ -35,6 +35,7 @@ pub fn read(path: &Path) -> Result<Vec<(Id, Record)>> {
                 key: row.get(0)?,
                 name: row.get(1)?,
                 added: row.get(2)?,
+                prekeys: Vec::new(),
             })
         })?;
     }

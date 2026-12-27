@@ -17,7 +17,6 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.system.Os
 import androidx.annotation.RequiresApi
-import androidx.core.content.edit
 import io.beamspeak.core.Problem
 import io.beamspeak.core.Speech
 import java.io.IOException
@@ -40,7 +39,7 @@ sealed interface Recognition {
     data object OnDevice : Recognition
 
     /** The one that the user chose in Android's settings. */
-    data class Chosen(val component: ComponentName, val name: String, val online: Boolean) : Recognition
+    data class Chosen(val component: ComponentName) : Recognition
 
     data class Missing(val reason: String) : Recognition
 }
@@ -48,7 +47,6 @@ sealed interface Recognition {
 /** Captions of what the user says, by the phone's own speech recognition. */
 class PhoneSpeech(private val context: Context) : Speech {
     private val main = Handler(Looper.getMainLooper())
-    private val choices = context.getSharedPreferences("captions", Context.MODE_PRIVATE)
     private var hearing: Hearing? = null
 
     fun recognition(): Recognition {
@@ -60,12 +58,11 @@ class PhoneSpeech(private val context: Context) : Speech {
         val component = chosen?.let(ComponentName::unflattenFromString) ?: only()
             ?: return Recognition.Missing("this phone has no speech recognition")
         val packages = context.packageManager
-        val name = runCatching {
-            packages.getApplicationLabel(packages.getApplicationInfo(component.packageName, 0)).toString()
-        }.getOrDefault(component.packageName)
-        val online = packages.checkPermission(android.Manifest.permission.INTERNET, component.packageName) ==
-            PackageManager.PERMISSION_GRANTED
-        return Recognition.Chosen(component, name, online)
+        if (packages.checkPermission(android.Manifest.permission.INTERNET, component.packageName) !=
+            PackageManager.PERMISSION_DENIED) {
+            return Recognition.Missing("choose a speech service without internet access")
+        }
+        return Recognition.Chosen(component)
     }
 
     private fun only(): ComponentName? {
@@ -73,16 +70,9 @@ class PhoneSpeech(private val context: Context) : Speech {
         return services.singleOrNull()?.serviceInfo?.let { ComponentName(it.packageName, it.name) }
     }
 
-    /** Whether the user has to agree, as it could send what they say elsewhere. */
-    fun needsConsent(it: Recognition) =
-        it is Recognition.Chosen && it.online && choices.getString("trusted", null) != it.component.packageName
-
-    fun trust(it: Recognition.Chosen) = choices.edit { putString("trusted", it.component.packageName) }
-
     override fun begin() {
         val recognition = recognition()
         if (recognition is Recognition.Missing) throw Problem.Failed(recognition.reason)
-        if (needsConsent(recognition)) throw Problem.Failed("turn captions on again to allow them")
         if (Build.VERSION.SDK_INT >= 33) hearing = Hearing(context, main, recognition)
     }
 

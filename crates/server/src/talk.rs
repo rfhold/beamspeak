@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use beamspeak_protocol as pb;
-use beamspeak_protocol::{Body, MAX_TEXT_BYTES};
+use beamspeak_protocol::{Body, MAX_TEXT_BYTES, Message};
 use uuid::Uuid;
 
 use crate::Shared;
@@ -28,6 +28,49 @@ pub struct Talker {
     pub shared: Arc<Shared>,
 }
 
+enum Content {
+    Plain(String),
+    Sealed(Box<pb::SealedText>),
+    Report(String),
+}
+
+fn mentions(event: &pb::TextEvent) -> Vec<&str> {
+    match &event.sealed {
+        Some(sealed) => sealed.mentions.iter().map(String::as_str).collect(),
+        None => pb::mentions(&event.text),
+    }
+}
+
+fn check_sealed(sealed: &pb::SealedText) -> Result<(), Refusal> {
+    let valid_key = |key: &pb::WrappedKey| {
+        key.device.len() == 32 && key.prekey.len() == 32 && (1..=512).contains(&key.sealed.len())
+    };
+    let valid_handle = |(index, handle): (usize, &String)| {
+        let valid = match handle.split_once('/') {
+            Some((name, agent)) => pb::is_name(name) && pb::is_name(agent),
+            None => pb::is_name(handle),
+        };
+        valid
+            && !sealed.mentions[..index]
+                .iter()
+                .any(|other| other.eq_ignore_ascii_case(handle))
+    };
+    if sealed.session.len() != 32
+        || sealed.device.len() != 32
+        || sealed.signature.len() != 64
+        || !(1..=8192).contains(&sealed.pass.len())
+        || !(1..=4608).contains(&sealed.message.len())
+        || !(1..=499).contains(&sealed.keys.len())
+        || !sealed.keys.iter().all(valid_key)
+        || sealed.mentions.len() > MAX_PEOPLE
+        || !sealed.mentions.iter().enumerate().all(valid_handle)
+        || sealed.encoded_len() > 200 * 1024
+    {
+        return refuse("invalid_sealed_text", "invalid encrypted message");
+    }
+    Ok(())
+}
+
 impl Talker {
     /// Says something in a scope that they may use.
     pub async fn say(&self, scope: &str, text: String) -> Result<(), Refusal> {
@@ -36,10 +79,38 @@ impl Talker {
         if is_inbox(scope) {
             return refuse("not_allowed", "mention someone, or write to them");
         }
-        self.deliver(scope, text).await
+        self.deliver(scope, Content::Plain(text)).await
     }
 
-    async fn deliver(&self, scope: &str, text: String) -> Result<(), Refusal> {
+    pub async fn say_sealed(&self, sealed: pb::SealedText) -> Result<(), Refusal> {
+        check_sealed(&sealed)?;
+        self.deliver(&sealed.scope.clone(), Content::Sealed(Box::new(sealed)))
+            .await
+    }
+
+    async fn deliver(&self, scope: &str, content: Content) -> Result<(), Refusal> {
+        self.check_entry(scope).await?;
+        let people = match is_private(scope) {
+            true => Some(self.people(scope).await?),
+            false => None,
+        };
+        let human_direct = scope.starts_with(DIRECT)
+            && people
+                .as_ref()
+                .is_some_and(|group| group.iter().all(|person| person.agent.is_none()));
+        let (text, sealed) = match content {
+            Content::Plain(_) if human_direct => {
+                return refuse("encryption_required", "encrypt private messages");
+            }
+            Content::Sealed(_) if !human_direct => {
+                return refuse(
+                    "not_allowed",
+                    "only private conversations between people accept encrypted messages",
+                );
+            }
+            Content::Plain(text) | Content::Report(text) => (text, None),
+            Content::Sealed(sealed) => (String::new(), Some(sealed)),
+        };
         let mut history = self.history(scope).await?;
         let Member {
             id,
@@ -54,33 +125,56 @@ impl Talker {
             participant_id: id.clone(),
             timestamp_ms: now_ms(),
             text,
+            sealed,
             // Those whom it reaches elsewhere may not know the sender.
             user: user.to_vec().into(),
             alias: alias.clone(),
             handle: handle.clone(),
             ..Default::default()
         };
-        let people = match is_private(scope) {
-            true => Some(self.people(scope).await?),
-            false => None,
-        };
-        let copy = event.clone();
-        let keeps = history.as_mut().is_some_and(|it| it.keep().on);
+        let keep = history.as_mut().map(|it| it.keep()).unwrap_or_default();
+        let keeps = keep.on;
+        if let Some(letter) = &event.sealed {
+            let until = letter.archive_until_ms;
+            let matches = match (keeps, keep.seconds) {
+                (false, _) => until == 0,
+                (true, 0) => until == u64::MAX,
+                (true, seconds) => until >= event.timestamp_ms as u64 + seconds * 1000,
+            };
+            if !matches {
+                return refuse(
+                    "keep_changed",
+                    "message retention changed. Please send again.",
+                );
+            }
+        }
         let news = match history.as_mut().filter(|_| keeps) {
             // Locked until everyone has it, so that numbers arrive in order.
             Some(history) => or_unsaved(history.add(event).await)?,
             None => vec![event],
         };
+        let copy = news
+            .last()
+            .filter(|event| {
+                event
+                    .sealed
+                    .as_ref()
+                    .is_none_or(|it| !it.mentions.is_empty())
+            })
+            .cloned();
         or_unsaved(self.shared.announce(scope, news).await)?;
         let number = history.as_mut().filter(|_| keeps).map(|it| it.newest());
-        drop(history);
         if people.is_some()
             && let Some(number) = number
             && let Err(refusal) = self.read(scope, number).await
         {
             eprintln!("cannot remember what was read: {refusal:?}");
         }
-        self.mention(copy, people).await;
+        // Finish inbox copies before another device can erase the original.
+        if let Some(copy) = copy {
+            self.mention(copy, people).await;
+        }
+        drop(history);
         Ok(())
     }
 
@@ -91,7 +185,7 @@ impl Talker {
         else {
             return;
         };
-        let handles = pb::mentions(&event.text).into_iter().take(MAX_MENTIONS);
+        let handles = mentions(&event).into_iter().take(MAX_MENTIONS);
         let mut told = Vec::new();
         for handle in handles {
             let copied = async {
@@ -119,10 +213,21 @@ impl Talker {
                 let copy = pb::TextEvent {
                     scope: principal.inbox(),
                     origin: event.scope.clone(),
+                    number: 0,
+                    expires_ms: if event.sealed.is_some() {
+                        event.expires_ms
+                    } else {
+                        0
+                    },
                     ..event.clone()
                 };
                 let mut inbox = histories.open(&copy.scope, now_ms()).await?;
-                let news = match inbox.keep().on {
+                let keep = inbox.keep().on
+                    && copy
+                        .sealed
+                        .as_ref()
+                        .is_none_or(|it| it.archive_until_ms != 0);
+                let news = match keep {
                     true => inbox.add(copy).await?,
                     false => vec![copy],
                 };
@@ -173,7 +278,7 @@ impl Talker {
         let news = erased.into_iter().collect();
         or_unsaved(self.shared.announce(scope, news).await)?;
         drop(history);
-        if pb::mentions(&event.text).is_empty() {
+        if mentions(&event).is_empty() {
             return Ok(());
         }
         // Those it mentions may have other names by now.
@@ -293,14 +398,14 @@ impl Talker {
             text += &format!("\n\nReason: {reason}");
         }
         let (quote, note) = match &said {
-            Some(event) => (short(&event.text), "They wrote"),
-            None => (short(&report.text), "They said, according to this report"),
+            Some(event) if event.sealed.is_none() => (short(&event.text), "They wrote"),
+            _ => (short(&report.text), "They said, according to this report"),
         };
         if !quote.is_empty() {
             text += &format!("\n\n{note}:\n\n> {}", quote.replace('\n', "\n> "));
         }
         let direct = self.begin(directory, people).await?;
-        self.deliver(&direct.scope, text).await
+        self.deliver(&direct.scope, Content::Report(text)).await
     }
 
     /// Opens the conversation of these people, and tells them if it is new.
@@ -377,22 +482,46 @@ impl Talker {
 
     pub async fn describe_direct(&self, scope: &str) -> Result<pb::Direct, Refusal> {
         let directory = self.directory()?;
+        let people = self.participants(&self.people(scope).await?).await?;
+        let read = or_unsaved(directory.read(&self.principal(), scope).await)?;
+        let history = self.history(scope).await?;
+        Ok(pb::Direct {
+            scope: scope.into(),
+            people,
+            newest: history.map_or(0, |mut it| it.newest()),
+            read,
+        })
+    }
+
+    async fn participants(&self, principals: &[Principal]) -> Result<Vec<pb::Person>, Refusal> {
+        let directory = self.directory()?;
         let mut people = Vec::new();
-        for principal in &*self.people(scope).await? {
+        for principal in principals {
             people.push(pb::Person {
                 user: principal.user.to_vec().into(),
                 handle: or_unsaved(directory.handle(principal).await)?,
             });
         }
-        let read = or_unsaved(directory.read(&self.principal(), scope).await)?;
-        let history = self.history(scope).await?;
-        let scope = scope.into();
-        Ok(pb::Direct {
-            scope,
-            people,
-            newest: history.map_or(0, |mut it| it.newest()),
-            read,
-        })
+        Ok(people)
+    }
+
+    /// Each participant keeps their own read position.
+    pub async fn refresh_handles(&self) -> Result<(), Refusal> {
+        let directory = self.directory()?;
+        for scope in or_unsaved(directory.talks(&self.principal()).await)? {
+            let people = self.people(&scope).await?;
+            let direct = pb::Direct {
+                scope,
+                people: self.participants(&people).await?,
+                ..Default::default()
+            };
+            self.shared
+                .hub
+                .lock()
+                .unwrap()
+                .tell_people(&people, Body::Direct(direct));
+        }
+        Ok(())
     }
 
     pub async fn directs(&self) -> Result<Vec<pb::Direct>, Refusal> {

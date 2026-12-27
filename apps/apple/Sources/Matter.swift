@@ -19,7 +19,7 @@ struct Matter {
     var meaning: String {
         switch act {
         case .report:
-            "The owners of this server will see your report\(text.isEmpty ? "" : " with this message"), and who sent it. "
+            "The server and its owners will see your report\(text.isEmpty ? "" : " with this message"), and who sent it. "
                 + "They can answer you in private."
         case .block:
             "You will not see or hear them or their agents any more. They are not told, and can still follow what you say "

@@ -12,6 +12,9 @@ pub fn parse_server(text: &str) -> (String, Option<String>) {
     let server = server.trim_end_matches('/');
     let url = match server.split_once("://") {
         Some(("https", host)) => format!("wss://{host}"),
+        Some(("http", host)) if beamspeak_protocol::account_address(server).is_some() => {
+            format!("ws://{host}")
+        }
         None if !server.is_empty() => format!("wss://{server}"),
         _ => server.into(),
     };
@@ -56,6 +59,8 @@ mod tests {
         assert_eq!(link("wss://a.example", "1"), "https://a.example/#invite=1");
         assert_eq!(parse_server(" a.example/ ").0, "wss://a.example");
         assert_eq!(parse_server("ws://b:1").0, "ws://b:1");
+        assert_eq!(parse_server("http://[::1]:8080/").0, "ws://[::1]:8080");
+        assert_eq!(parse_server("http://remote").0, "http://remote");
         assert_eq!(parse_server("").0, "");
     }
 }

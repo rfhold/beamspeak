@@ -253,6 +253,11 @@ impl Shared {
 
 impl Server {
     pub async fn bind(addr: SocketAddr, config: Config) -> Result<Self> {
+        anyhow::ensure!(
+            config.accounts.is_empty()
+                || beamspeak_protocol::account_address(&config.accounts).is_some(),
+            "the account service needs HTTPS outside localhost"
+        );
         // First, as voice does without a TCP port that is taken.
         let listener = TcpListener::bind(addr).await?;
         let voices = config.relay.as_ref().map_or(0, |relay| relay.rules.slots);

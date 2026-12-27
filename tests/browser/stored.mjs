@@ -10,3 +10,13 @@ export function stored(file, key) {
     store.close();
   }
 }
+
+// The fixture uses ordinary SQLite so this checks the chat protocol itself.
+export function contains(file, text) {
+  const store = new DatabaseSync(file, { readOnly: true });
+  try {
+    return !!store.prepare("SELECT 1 FROM entries WHERE instr(value, ?) > 0 LIMIT 1").get(Buffer.from(text));
+  } finally {
+    store.close();
+  }
+}

@@ -15,7 +15,9 @@
 - Buf for every protobuf generation step. Generated code is tracked, so a
   checkout builds without Buf.
 - Channels keep messages only if an owner says so, for as long as they say.
-- Not for now: federation, end-to-end encryption.
+- End-to-end encryption for private text between people, voice and speech
+  captions. Keep channel moderation and server-hosted agents working.
+- Federation remains out of scope.
 
 ## Architecture
 
@@ -29,10 +31,11 @@ desktop   spatial   web      spatial runs on either engine,
                ---- protocol ----
 ```
 
-`core::Session` holds every rule a client follows and does no I/O. A driver
+`core::Session` holds the rules a client follows. A driver
 tells it what happened (`received`, `link_connected`, `tick`, `set_voice`),
 then carries out the `Output`s it returns (`Send`, `Open`, `Answer`, `Close`,
-`Chat`). There are two drivers with the same
+`Chat`, `Keys`, `Media`). Only encrypted records go through `core::Archive`
+to local storage. There are two drivers with the same
 interface: `native::Engine` and `browser::Engine`.
 
 `core::Client` combines the session on the home server with those on others,
@@ -59,8 +62,8 @@ Signing in returns to them by an `io.beamspeak:` address. Another app could catc
 the code in it, but the code works only with the key of the device that asked.
 
 In `native`, everything that happens goes through one inbox to one loop, so
-nothing about the session needs a lock. Only the mixer is shared, between
-WebRTC (packets in), the audio thread (sound out) and that loop (volume).
+nothing about the session needs a lock. WebRTC shares the mixer with the
+audio thread and the loop. Each link also holds its own frame keys and counters.
 
 On the server, each connection is one task that logs in and then handles
 requests in order. `Hub` holds the members of each scope.
@@ -68,7 +71,8 @@ requests in order. `Hub` holds the members of each scope.
 ## What is kept
 
 `crates/store` keeps values by key, for the server and the account service. It
-is a SQLite file, or a bucket in NATS JetStream for several machines.
+uses SQLCipher for public deployments. Plain SQLite and NATS JetStream remain
+available for local development and the standby tests.
 
 - **Every change names the revision it replaces**, so two writers cannot undo
   each other's work. Whoever loses reads again and retries.
@@ -111,18 +115,64 @@ is a SQLite file, or a bucket in NATS JetStream for several machines.
 - **In 3D a call does not end voice nearby**: whoever stands next to someone on
   the phone hears them.
 - **A mention is a copy**, made only for people who could have read the original.
+  At send time, the shorter of the inbox and conversation limits applies to
+  encrypted copies. Once the copy expires, an empty entry keeps its number
+  until the inbox limit so that older mentions stay reachable.
 - **The files of earlier versions are only read**, once, into a new store.
 - **A lease says who is active**, if the store is shared. Its holder stops a few
   seconds before anyone else can get it, and passes it on when asked to stop.
   Even if two were active, revisions and numbers keep them from overwriting each
   other.
-- **A backup is another store**, a SQLite file, so that copying it back is all
-  there is to restoring. The lease stays behind.
+- **A backup is another store**, encrypted under a separate key. The lease
+  and the identifier of the current device key queues stay behind. A restored
+  account service can only offer keys that devices publish after the restore.
+  See [the conversion and recovery steps](README.md#encrypted-stores).
 - **A standby does not listen**, so a proxy finds the active one by trying. It
   reads the store only once it is its turn, since members and layouts then stay in
   memory.
 - **Clients notice silence**, after 15 seconds, and try each address of the name
   for 2. Scripts in browsers cannot see pings, so servers send a `Heartbeat`.
+
+## Encryption between devices
+
+The [protocol](proto/README.md) describes the wire format and version change.
+The account service is the authority for account numbers, names and linked
+devices. Clients get its public key over HTTPS. A malicious issuer could add
+a device. There is no independent verification between people. A browser
+also trusts the site supplying the app.
+
+- **Device keys stay local.** Desktop credentials, Android Keystore, the Apple
+  Keychain or Web Crypto protect a signing seed and a separate archive secret.
+  Preserve the signing identity on upgrade. Check the protected copy before
+  removing the old file or browser entry. A locked store stops startup.
+- **Private text uses short Megolm sender sessions.** Each device publishes
+  one-use HPKE public keys while online. The sender checks the account list
+  and wraps a new session key for each available device. A signed envelope
+  accompanies every message so any history page can be opened first. The
+  server copies the envelope to a mentioned person's inbox. It learns their
+  name but cannot search the message. If the user switches conversations
+  during a send, the client keeps the connection until the server confirms
+  delivery, refuses it or times out.
+- **History requires keys.** The recipient saves the session key encrypted
+  under its local archive secret before discarding the one-use private key.
+  A private key can be needed for an unread message years later. The device
+  keeps it encrypted until use or confirmation that it expired unused.
+  Sessions for unretained conversations stay in memory. Retained session
+  keys allow older messages to be read on that device. This limits forward
+  secrecy: an exposed archive secret and archive can reveal retained history.
+  Clearing the archive or linking a new device does not recover it.
+- **The server needs some text.** Channels, typed bubbles, reports and
+  conversations including an agent are readable by the server. A report
+  discloses only the message selected and the reporter's explanation.
+- **Audio keys change with listeners.** Each client checks the other devices'
+  signed ephemeral keys, including account membership in a call. It sends new
+  sender keys in batches over the signaling channel. When someone joins,
+  existing listeners keep playing until the first frame with the new key.
+  On departure, sending stops until fresh keys have been distributed.
+  Audio uses SFrame over Opus, before WebRTC. Browsers run the same Rust code
+  in a worker using encoded transforms. Missing keys or transforms prevent
+  sending clear audio.
+  Captions have their own key so people reading without audio can see them.
 
 ## Voice relay
 
@@ -143,8 +193,9 @@ is muted or blocked, and clients never report positions.
   negotiated again as people move.
 - **Packets name their speaker** in the CSRC field, as the game's own number for
   that player, so voice and name cannot get out of step.
-- **Voices are forwarded, not decoded or mixed.** Clients still do distance and
-  direction. The relay could listen in.
+- **Clients decode and mix voices.** The relay routes encrypted packets by
+  speaker. It controls range and membership in a channel, so proximity is
+  no guarantee of privacy.
 - **Each time someone gets a slot, numbering continues without a gap**, or
   clients would take what they missed for lost packets.
 - **Connections are recognized by ICE credentials, not address**, because ports
@@ -179,8 +230,9 @@ library directly, so no protocol for positions is needed.
   special case for them.
 - **Logins through a gateway name it**, so servers can refuse some. Those that
   limit who may join refuse all by default, since a gateway can act as its users.
-- **Voice stays encrypted through the gateway**, which only forwards packets,
-  told apart by ICE credentials and then by address.
+- **Voice stays encrypted through the gateway.** While ICE checks several
+  network paths, each reply goes back to the source of its transaction.
+  A successful nomination selects the path for voice.
 - **Speech recognition belongs in clients.** Native ones run a
   `native::Recognizer` on a thread of its own, which loses words rather than
   delaying voice. Hex is the default; `speech-model` is a build feature because
@@ -210,7 +262,10 @@ link in the log, as accounts do not exist before the service runs.
 
 ### Accounts
 
-`crates/accounts` is such a service. Its accounts are nothing but passkeys.
+`crates/accounts` uses passkeys. The separate `review` example has its own
+issuer and two in-memory stores. A temporary code opens a shared test account
+on loopback. The example uses the normal device approval, pass and key APIs.
+The normal account router has no route for the review code.
 
 - **Passkeys link device keys, and devices log in.** So the login, gateways and
   games stay as they were, and only one web page deals with passkeys. A pass
@@ -222,6 +277,9 @@ link in the log, as accounts do not exist before the service runs.
 - **Asking for a pass needs no proof**, as passes are useless without the key.
   The answer also has the account's name, so whoever knows a device's public key,
   such as a server, can look that up.
+- **Publishing and claiming keys require a device signature.** The service
+  checks the issuer, account, time and nonce, and consumes keys once. This
+  endpoint has its own per-account rate limit.
 - **Clients check what servers ask for**: the service must have an `https`
   address, and its pass must name the server, or the server does not get it.
 - **Names are unique and easy to type**, so that people can mention each other.
@@ -336,6 +394,9 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 | Login attacks (replayed, forged, passed on), allowlist, passes, scopes, floods, stuck clients | `crates/server/tests/server.rs` |
 | Invites work for as many as they are for and survive restarts, aliases reach others, a full server | `crates/server/tests/server.rs`, `crates/server/src/members.rs` |
 | The store, alike on SQLite and three NATS servers | `scripts/test-nats.sh` |
+| Encrypted import, separate backup key, restore and wrong-key failures | `packaging/tests/encryption.sh`, `crates/store/tests` |
+| Device keys, encrypted history and offline delivery | `crates/accounts/src/keys.rs`, `crates/core/src/letters/tests.rs`, `tests/browser/accounts.mjs` |
+| Voice and caption keys, replay handling, rotation and group costs | `crates/core/src/session/voice_keys/tests.rs`, `crates/media/src/tests.rs`, `crates/server/tests/voice_keys.rs`, `crates/relay/examples/load.rs` |
 | No confirmed write is lost when the leading NATS server is killed | `scripts/test-failover.sh` |
 | Kept messages: pages, limits, catching up, who may change what | `crates/server/src/history.rs`, `crates/server/tests/server.rs`, `crates/core/src/session.rs`, `tests/browser/accounts.mjs`, `crates/desktop/tests/window.rs` |
 | Deleting messages, reports, blocking, refused words, and that nothing is left of deleted accounts | `crates/server/tests/server.rs`, `crates/accounts/src/store.rs`, `crates/core/src/client.rs`, `crates/desktop/tests/window.rs`, `tests/browser/accounts.mjs` |
@@ -345,6 +406,7 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 | Taking over from a killed server and NATS server, and from one that stops: reconnecting, voice, every message that was seen is kept once and in order | `scripts/test-standby.sh` |
 | Backups: fetching, restoring onto NATS, refusing broken ones and stores in use | `scripts/test-backup.sh`, `crates/store/tests/store.rs` |
 | An invite link and an alias in Firefox | `scripts/test-browser.sh` |
+| Disposable review account, code expiry, device approval, synthetic call, reports, deletion and a fresh account | `crates/accounts/src/review.rs`, `crates/accounts/examples/review/tests.rs`, `tests/browser/review.mjs` |
 | The browser client opens without a server, updates in the background and asks first | `tests/browser/update.mjs` |
 | Accounts in Firefox with a pretend security key: web and native sign-in, several devices, signing out, recovery, removal, blocking | `tests/browser/accounts.mjs` |
 | Agents: tokens, headers, versions, reading, writing, listening, who may read what | `crates/server/tests/server.rs`, `crates/server/src/mcp` |
@@ -359,9 +421,9 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 | Changing the list of servers, and where the gateway leads | `crates/tower/src/layout.rs`, `crates/server/tests/server.rs` |
 | Gateway: trust, limits, voice and text both ways | `crates/server/tests`, `crates/native/tests/engine.rs` |
 | The tower in Firefox: voice through the home server, lift, walking to a room, owners dragging servers | `tests/browser/tower.mjs` |
-| Captions: pauses, long speech, failures | `crates/native/src/captions.rs` |
+| Captions: pauses, long speech, failures, and a change of channel or call while the device transcribes speech | `crates/native/src/captions.rs`, `crates/core/src/client.rs` |
 | What the phone apps show and do: rooms, messages, voice both ways, captions, recent servers | `crates/phone/tests/app.rs` |
-| The iPhone app: connecting, writing, joining voice, messages above the keyboard, asking for a report, blocking | `apps/apple/scripts/test.sh` |
+| The iPhone app: Keychain migration, chat, voice, messages above the keyboard, reports, blocks | `apps/apple/scripts/test.sh` |
 | Recorded speech to captions, through the desktop client | `scripts/test-captions.sh` |
 | The desktop window: buttons, keys, narrow sizes, hostile Markdown, 10,000 messages | `crates/desktop/tests/window.rs` |
 | Desktop client with sound devices (virtual) | `scripts/test-desktop-client.sh` |
@@ -376,23 +438,22 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 
 - Never tested: separate machines, NAT and TURN, Chromium and Safari, losing a
   sound device during a call, real conversations.
-- The relay was measured only on one machine over loopback, with the simulated
-  players running on it too: 2,000 players, 8 voices each, 800,000 packets/s on
-  8 workers. Real networks, packet loss and long runs are untested.
+- The relay and key exchange benchmarks use loopback, with the simulated
+  players on the same machine. Real networks, packet loss and long runs need tests.
 - Passkeys were tested only with a pretend security key in Firefox.
 - Three machines were tested as containers on one computer, by killing and
   freezing them, with a stand-in for Let's Encrypt. So neither power loss, real
   networks nor Hetzner. Which address a browser tries, and for how long, is up
   to the browser.
 - A message sent just as the server dies can be lost without a notice.
-- The account service does not limit how often someone may ask.
+- Most account endpoints still need rate limits.
 - No measurements of latency or capacity of the mesh.
-- No security review.
-- The Android app was tried by hand in an emulator with Android 16, with its own
-  speech recognition: no real phone, Bluetooth headset or other speech service,
-  and no signing in or deleting an account from there.
-- The app for iPhones was tried in a simulator, writing and joining voice without a
-  microphone: no sound, captions, signing in, deleting an account or real phone.
+- No independent security audit. In particular, the integration of the group
+  protocol with device discovery, retention and revocation needs review.
+- Android sign-in tests use a synthetic callback to the emulator. Test the
+  system browser, passkeys, deletion, audio, captions and Bluetooth on a phone.
+- On iPhone, test the passkey flow, account deletion, audio, captions and
+  Bluetooth on a real device. Simulator tests use synthetic data and no microphone.
 - Captions were tested with one 8 second recording, not with real microphones.
 - Disconnecting waits for a speech model that is still loading.
 - The relay limits voices by distance without knowing the tower's walls, so

@@ -4,6 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+review = ["dep:subtle"]
+
+[[example]]
+name = "review"
+required-features = ["review"]
+
 [dependencies]
 anyhow.workspace = true
 axum = "0.8"
@@ -12,12 +19,24 @@ beamspeak-pass.workspace = true
 beamspeak-protocol.workspace = true
 beamspeak-store.workspace = true
 clap.workspace = true
+ed25519-dalek.workspace = true
 getrandom.workspace = true
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+subtle = { version = "2", optional = true }
 tokio.workspace = true
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 webauthn-rs = { version = "0.6.3", features = ["conditional-ui"] }
+
+[dev-dependencies]
+beamspeak-core.workspace = true
+beamspeak-native.workspace = true
+beamspeak-relay.workspace = true
+beamspeak-server.workspace = true
+beamspeak-voice.workspace = true
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.7", features = ["fs"] }

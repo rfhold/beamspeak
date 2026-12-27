@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BeamSpeak · Test account</title>
+  <link rel="stylesheet" href="/page.css">
+  <script type="module" src="/review.js"></script>
+</head>
+<body>
+<main>
+  <h1><img src="/wordmark.svg" width="254" height="34" alt="BeamSpeak"></h1>
+  <section id="start">
+    <p id="purpose">Test account · @Reviewer</p>
+    <p class="hint">Anyone with the code can use this account. Use sample messages only. Robin and Moderator are test clients.</p>
+    <form id="enter">
+      <label for="code">Review code</label>
+      <input type="password" id="code" autocomplete="off" maxlength="32" required autocapitalize="none" spellcheck="false">
+      <button class="primary">Sign in</button>
+    </form>
+  </section>
+  <section id="done" hidden>
+    <p>You can return to BeamSpeak.</p>
+    <a id="back" hidden>Back to BeamSpeak</a>
+  </section>
+  <section id="account" hidden>
+    <p>Test account · <strong>@Reviewer</strong></p>
+    <p>Send Robin a private message or start a call. The test clients have no microphones.</p>
+    <button id="leave">Delete this account</button>
+  </section>
+  <section id="deletion" hidden>
+    <p>This deletes the shared test account. The next sign-in creates a new one.</p>
+    <form id="delete">
+      <label for="confirmation">Type Reviewer to confirm.</label>
+      <input id="confirmation" autocomplete="off" required>
+      <button class="danger">Delete my account</button>
+    </form>
+    <button id="stay">Keep it</button>
+  </section>
+  <section id="deleted" hidden>
+    <p>The test account is gone. Return to BeamSpeak to sign in again.</p>
+  </section>
+  <p id="problem" role="alert"></p>
+</main>
+</body>
+</html>

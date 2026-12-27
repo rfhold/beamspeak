@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use beamspeak_core::{Identity, hex};
 use beamspeak_phone::{Listener, Phone, Problem, Screen, Sound, SoundLine, Speech};
 use beamspeak_relay::Rules;
 use beamspeak_server::Server;
@@ -98,7 +99,7 @@ struct User {
 }
 
 impl User {
-    fn new(directory: &Path, hz: f64) -> Self {
+    fn new(directory: &Path, seed: [u8; 32], hz: f64) -> Self {
         let devices = Arc::new(Devices {
             hz,
             ..Default::default()
@@ -106,6 +107,7 @@ impl User {
         let bell = Arc::new(Bell(AtomicBool::new(false)));
         let phone = Phone::new(
             directory.display().to_string(),
+            [seed, [9; 32]].concat(),
             Arc::clone(&devices) as Arc<dyn Sound>,
             Some(Arc::new(Parrot)),
             Arc::clone(&bell) as Arc<dyn Listener>,
@@ -172,8 +174,8 @@ async fn two_phones_write_and_talk() {
     tokio::spawn(server.run());
 
     let files = std::env::temp_dir().join(format!("beamspeak-phone-{}", std::process::id()));
-    let ann = User::new(&files.join("ann"), 440.0);
-    let bob = User::new(&files.join("bob"), 700.0);
+    let ann = User::new(&files.join("ann"), [1; 32], 440.0);
+    let bob = User::new(&files.join("bob"), [2; 32], 700.0);
     assert!(!ann.phone.screen().connected);
     ann.phone.connect(url.clone(), "Ann".into());
     bob.phone.connect(url.clone(), "Bob".into());
@@ -198,7 +200,8 @@ async fn two_phones_write_and_talk() {
     // Nothing is kept here, so nobody can delete it, and nobody owns this.
     let line = bob.phone.log().into_iter().find(|it| it.text == "hello");
     let line = line.unwrap();
-    assert!(!line.author.is_empty() && !line.may_erase);
+    assert_eq!(line.author, hex(&Identity::from_seed([1; 32]).public_key()));
+    assert!(!line.may_erase);
     assert!(ann.phone.log().iter().all(|it| it.author.is_empty()));
     let place = bob.phone.screen().place;
     bob.phone
@@ -258,7 +261,22 @@ async fn two_phones_write_and_talk() {
 
     ann.phone.disconnect();
     ann.until("first page", |it| !it.connected).await;
-    let again = User::new(&files.join("ann"), 0.0).phone.screen();
+    let again = User::new(&files.join("ann"), [1; 32], 0.0).phone.screen();
     assert_eq!((&*again.alias, &again.recent), ("Ann", &vec![url]));
+    assert!(!files.join("ann/identity.key").exists());
     std::fs::remove_dir_all(files).unwrap();
+}
+
+#[test]
+fn rejects_malformed_device_keys() {
+    for length in [0, 31, 32, 33, 63, 65] {
+        let result = Phone::new(
+            ".".into(),
+            vec![1; length],
+            Arc::new(Devices::default()),
+            None,
+            Arc::new(Bell(AtomicBool::new(false))),
+        );
+        assert!(result.is_err());
+    }
 }

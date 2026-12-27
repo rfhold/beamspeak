@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use beamspeak_core::{Call, IceServer, voice_number};
+use beamspeak_core::{Call, Frames, IceServer, voice_number};
 use beamspeak_voice::mixer::{Mixer, Packet, Slot};
 use beamspeak_voice::{FRAME, SAMPLE_RATE};
 use rtc::media::Sample;
@@ -36,7 +36,7 @@ const SSRC: u32 = 0x4245_4d53;
 
 pub enum LinkCommand {
     Answer(String),
-    Packet(Arc<[u8]>),
+    Packet(Vec<u8>),
 }
 
 pub enum LinkEvent {
@@ -47,6 +47,7 @@ pub enum LinkEvent {
 }
 
 pub struct Link {
+    pub frames: Arc<Mutex<Frames>>,
     pub id: u64,
     pub call: Call,
     pub ice_servers: Vec<IceServer>,
@@ -63,6 +64,7 @@ impl Link {
         let (gathering, gathered) = watch::channel(RTCIceGatheringState::New);
         let (connection, state) = watch::channel(RTCPeerConnectionState::New);
         let handler = Handler {
+            frames: self.frames.clone(),
             link: self.id,
             relayed: matches!(self.call, Call::Relay { .. }),
             mixer: Arc::clone(&self.mixer),
@@ -129,7 +131,7 @@ impl Link {
                     Some(LinkCommand::Packet(packet)) => {
                         if let Some(payload_type) = payload_type {
                             let sample = Sample {
-                                data: packet.to_vec().into(),
+                                data: packet.into(),
                                 duration: FRAME,
                                 ..Sample::new(Instant::now())
                             };
@@ -243,6 +245,7 @@ async fn negotiated_payload_type(sender: &dyn RtpSender) -> Result<u8> {
 }
 
 struct Handler {
+    frames: Arc<Mutex<Frames>>,
     link: u64,
     /// Whether packets name the speaker.
     relayed: bool,
@@ -262,6 +265,7 @@ impl PeerConnectionEventHandler for Handler {
     }
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+        let frames = self.frames.clone();
         let (link, relayed, mixer) = (self.link, self.relayed, Arc::clone(&self.mixer));
         tokio::spawn(async move {
             let start = Instant::now();
@@ -278,6 +282,11 @@ impl PeerConnectionEventHandler for Handler {
                     None => continue,
                 };
                 let sequence = header.sequence_number;
+                let expected = if relayed { header.csrc[0] } else { 0 };
+                let Some(payload) = frames.lock().unwrap().decrypt(expected, &packet.payload)
+                else {
+                    continue;
+                };
                 let mut mixer = mixer.lock().unwrap();
                 let Some(stream) = slot.stream(source, sequence, &mut mixer) else {
                     continue;
@@ -288,7 +297,7 @@ impl PeerConnectionEventHandler for Handler {
                     sequence,
                     timestamp: header.timestamp,
                     arrival: start.elapsed(),
-                    payload: packet.payload.to_vec(),
+                    payload,
                 });
             }
         });

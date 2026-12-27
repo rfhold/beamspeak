@@ -21,11 +21,17 @@ struct ConversationView: View {
             ToolbarItem(placement: .principal) {
                 HStack(spacing: 6) {
                     Sign(screen.place.isPrivate ? .message : .hash, size: 18).foregroundStyle(Color.muted)
-                    Text(screen.place.title).font(.ours(17, "Medium")).foregroundStyle(Color.bright).lineLimit(1)
+                    VStack(spacing: 1) {
+                        Text(screen.place.title).font(.ours(17, "Medium")).foregroundStyle(Color.bright).lineLimit(1)
+                        if !screen.place.privacy.isEmpty {
+                            Text(screen.place.privacy).font(.caption2).foregroundStyle(Color.muted)
+                                .lineLimit(1).minimumScaleFactor(0.75)
+                        }
+                    }
                 }
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if screen.place.isPrivate { call }
+                if screen.place.isPrivate && (screen.place.canCall || screen.voice.here) { call }
                 Button { people = true } label: { Sign(.people) }.accessibilityLabel("People: \(screen.headCount)")
             }
         }
@@ -85,11 +91,15 @@ private struct MessagesView: View {
         let screen = model.screen
         ScrollViewReader { reader in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    if screen.hasEarlier {
-                        ProgressView().frame(maxWidth: .infinity).padding(8).onAppear { loadEarlier(reader) }
+                VStack(alignment: .leading, spacing: 0) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        if screen.hasEarlier {
+                            ProgressView().frame(maxWidth: .infinity).padding(8).onAppear { loadEarlier(reader) }
+                        }
+                        rows(model.log.dropLast(12))
                     }
-                    ForEach(model.log, id: \.id) { MessageView(line: $0) { matter = $0 }.id($0.id) }
+                    // With the iPad keyboard up, a lazy stack can leave the last row blank.
+                    rows(model.log.suffix(12))
                 }
                 .padding(.vertical, 8)
             }
@@ -109,6 +119,10 @@ private struct MessagesView: View {
                 if model.screen.hasEarlier { loadEarlier(reader) }
             }
         }
+    }
+
+    private func rows(_ lines: ArraySlice<Line>) -> some View {
+        ForEach(lines, id: \.id) { MessageView(line: $0) { matter = $0 }.id($0.id) }
     }
 
     private func loadEarlier(_ reader: ScrollViewProxy) {

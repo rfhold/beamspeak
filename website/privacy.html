@@ -16,32 +16,37 @@
   </header>
   <main class="page">
     <h1>Privacy</h1>
-    <p>Last changed on 25 December 2026.</p>
-    <p>The BeamSpeak apps have no advertising, analytics or tracking, and report nothing to us. They talk to the server you enter, to the account service that server uses, and through your server to others you visit.</p>
+    <p>Last changed on 26 December 2026. The encryption described here applies to apps and servers using BeamSpeak protocol 5.</p>
+    <p>The BeamSpeak apps have no advertising, analytics or tracking. They talk to the server you enter, to the account service that server uses, and through your server to others you visit.</p>
     <h2>Who is responsible</h2>
     <p>Anyone can run a BeamSpeak server. Whoever runs one decides what it keeps and is responsible for it, so ask them about your data there. For questions about the apps or this page, write to <a href="mailto:beamspeak@rholden.dev">beamspeak@rholden.dev</a>.</p>
     <h2>On your device</h2>
-    <p>The app keeps a key that identifies your device, the name you chose, and the addresses of recent servers. Uninstalling a desktop app may leave that file behind.</p>
-    <p>It uses the microphone only while you are in voice. If you turn on captions, your speech becomes text on your device, and that text is sent to the people who hear you. Android phones without speech recognition of their own use the speech app you chose in Android’s settings. If that app can use the internet, BeamSpeak asks you first, as that app’s privacy policy then applies.</p>
+    <p>The app keeps your name, recent servers, a key that identifies your device and encrypted keys for reading private messages. Your operating system or browser protects the device keys. Keep your original device if you need older messages. A passkey alone cannot restore their keys. Uninstalling the app may leave some data behind. Clearing app or site data can permanently remove access to older messages.</p>
+    <p>The app uses the microphone while you are in voice. If you turn on captions, your device turns your speech into text. BeamSpeak requires local speech recognition. People in the room can see captions even with their audio off.</p>
+    <p>In the 3D tower, you can use tower voice and a call together. People nearby can then hear your side of the call and see your captions. For a private call, leave tower voice.</p>
+    <h2>What is encrypted</h2>
+    <p>Voice, speech captions and new private messages between people are end-to-end encrypted. The server routes them without the keys to read or play them. It sees who is present, when you send a message, its size and whom you mention. Earlier messages, channel text, typed bubbles in the tower, conversations with an agent and reports are readable by the server.</p>
+    <p>Choose an account service you trust to identify devices. In a browser, you also trust the site that supplies the app. A server controls who can join a channel. Anyone taking part can save or share what they see and hear.</p>
     <h2>On a server</h2>
     <ul>
-      <li>Your IP address, while you are connected to it directly. People you talk to do not get it.</li>
+      <li>Your IP address, while you are connected to it directly. People you talk to do not get it through the relay. If you explicitly allow direct voice, the people you connect to directly see your address.</li>
       <li>Your name, your key or account number, and whether you are a member.</li>
       <li>Messages in channels, for as long as the owner of the server chose. In channels that keep nothing, messages are passed on and not stored.</li>
-      <li>Private messages and mentions, for 30 days unless those whom they concern choose otherwise.</li>
+      <li>Private messages and mentions, for 30 days unless those whom they concern choose otherwise. For encrypted mentions, the shorter of the conversation and inbox limits applies when the message is sent.</li>
       <li>Whom you blocked, so that it works on all your devices. Nobody else is shown this.</li>
-      <li>What you report about others. It goes to the owners of the server, who see that it came from you.</li>
-      <li>Voice is passed on and never recorded by BeamSpeak’s server software. Someone who changes that software could listen.</li>
+      <li>What you report, including the text of a message you choose to report. The server and the owners who receive the report see it and know it came from you.</li>
+      <li>BeamSpeak relays voice and captions without recording them.</li>
     </ul>
     <h2>At the account service</h2>
-    <p>Your account’s name, the public part of your passkeys, the names of the devices and agents you added, and when you added them. It has no email address, phone number, password or fingerprint of yours. After you delete it, only its random number stays there for about a year, so that servers know what to erase.</p>
+    <p>The service keeps your account’s name, the public part of your passkeys, the devices and agents you added, when you added them and public keys for your devices. It sees your IP address and the account IDs in your requests for keys. It receives no email address, phone number, password or biometric data from the app.</p>
+    <p>After deletion, the service keeps the account’s random number for about a year so servers know what to erase. It also keeps fingerprints of used public keys separately to prevent reuse.</p>
     <h2>AI agents</h2>
     <p>An agent that someone connects can read the channels that person can read. What happens to it then depends on the AI service they use. Agents are marked as such in every channel.</p>
     <h2>This website</h2>
     <p>It sets no cookies. Cloudflare delivers it, and GitHub delivers the downloads. Both see your IP address when you use them.</p>
     <h2>Seeing or deleting your data</h2>
     <p>On your account’s page you can see and remove devices, passkeys and agents. You can delete each message you wrote that a server keeps.</p>
-    <p>To delete your whole account, choose “Delete my account” in the phone apps, or “Your account” in the others. The account service deletes it at once. Within an hour, servers of that account service erase your messages, your membership and your list of blocked people. A server that is not running does so when it starts again.</p>
+    <p>To delete your whole account, choose “Delete my account” in the phone apps, or “Your account” in the others. The account service deletes it at once. Servers connected to that service normally erase your messages, membership and list of blocked people within an hour. A disconnected server can catch up while the deletion ID is still available. If it stays offline longer, contact its operator.</p>
     <p>Erased messages can stay in backups for as long as whoever runs the server keeps those. If you use a server without an account, ask its owner to delete what it has of you.</p>
   </main>
   <footer><a href="/support.html">Support</a><a href="/privacy.html">Privacy</a><a href="/terms.html">Terms</a><a href="https://github.com/rfhold/beamspeak">Source code</a></footer>

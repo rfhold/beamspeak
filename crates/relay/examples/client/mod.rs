@@ -5,6 +5,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
+use beamspeak_media::Frames;
 use beamspeak_relay::{PlayerId, Relay};
 use str0m::change::SdpAnswer;
 use str0m::media::{Direction, MediaKind, Mid, Pt};
@@ -26,6 +27,7 @@ pub struct Client {
     due: Instant,
     sent: u64,
     start: Instant,
+    frames: Option<Frames>,
 }
 
 #[allow(dead_code, reason = "not every user checks everything")]
@@ -84,6 +86,7 @@ impl Client {
             due: Instant::now(),
             sent: 0,
             start,
+            frames: None,
         }
     }
 
@@ -110,6 +113,21 @@ impl Client {
         self.rtc.is_alive() && self.rtc.is_connected()
     }
 
+    #[allow(dead_code, reason = "only the load example enables encryption")]
+    pub fn encrypt(&mut self, players: u32) {
+        // Predictable keys for synthetic load only.
+        let mut frames = Frames::new();
+        for speaker in 1..=players {
+            let key = speaker.to_be_bytes().repeat(8);
+            if speaker == self.id {
+                frames.set_sender(speaker, &key);
+            } else {
+                frames.set_receiver(speaker, &key);
+            }
+        }
+        self.frames = Some(frames);
+    }
+
     /// Sends the next 20 ms. Quiet ones are sent as well, as browsers do.
     pub fn speak(&mut self, talking: bool) {
         self.sent += 1;
@@ -123,13 +141,20 @@ impl Client {
         payload[..4].copy_from_slice(&self.id.to_be_bytes());
         let now = self.start.elapsed().as_nanos() as u64;
         payload[4..12].copy_from_slice(&now.to_be_bytes());
+        let encrypted;
+        let payload = if let Some(frames) = &mut self.frames {
+            encrypted = frames.encrypt(&payload).expect("SFrame encryption failed");
+            encrypted.as_slice()
+        } else {
+            &payload[..]
+        };
         let level = ExtensionValues {
             audio_level: Some(if talking { -20 } else { -90 }),
             voice_activity: Some(talking),
             ..Default::default()
         };
         let time = (self.sent * 960) as u32;
-        let write = RtpWrite::new(pt, self.sent.into(), time, Instant::now(), &payload[..]);
+        let write = RtpWrite::new(pt, self.sent.into(), time, Instant::now(), payload);
         let mut api = self.rtc.direct_api();
         if let Some(stream) = api.stream_tx_by_mid(self.microphone, None) {
             stream.write_rtp(write.ext_vals(level));
@@ -214,11 +239,24 @@ impl Client {
                     let _ = self.socket.send_to(&packet.contents, packet.destination);
                 }
                 Output::Event(Event::RtpPacket(packet)) => {
-                    let part = |at: usize| packet.payload[at..at + 8].try_into().unwrap();
-                    let sent = Duration::from_nanos(u64::from_be_bytes(part(4)));
+                    let announced = packet.header.csrc[0];
+                    let decrypted;
+                    let payload = if let Some(frames) = &mut self.frames {
+                        assert_eq!(packet.header.csrc_count, 1);
+                        assert_ne!(announced, 0);
+                        decrypted = frames
+                            .decrypt(announced, &packet.payload)
+                            .expect("SFrame authentication or speaker check failed");
+                        decrypted.as_slice()
+                    } else {
+                        &packet.payload[..]
+                    };
+                    let sent = Duration::from_nanos(u64::from_be_bytes(
+                        payload[4..12].try_into().unwrap(),
+                    ));
                     hear(Heard {
-                        speaker: u32::from_be_bytes(packet.payload[..4].try_into().unwrap()),
-                        announced: packet.header.csrc[0],
+                        speaker: u32::from_be_bytes(payload[..4].try_into().unwrap()),
+                        announced,
                         slot: packet.header.ssrc,
                         sequence: *packet.seq_no,
                         delay: self.start.elapsed().saturating_sub(sent),

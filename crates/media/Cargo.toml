@@ -1,0 +1,15 @@
+[package]
+name = "beamspeak-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+sframe = { version = "2.1.1", default-features = false, features = ["rust-crypto"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"

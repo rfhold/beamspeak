@@ -66,7 +66,10 @@ fn mark(user: &[u8; 32]) -> String {
 }
 
 fn ask(url: &str) -> Result<Vec<[u8; 32]>> {
-    let request = ureq::get(url).config().timeout_global(Some(TIMEOUT));
+    let request = ureq::get(url)
+        .config()
+        .max_redirects(0)
+        .timeout_global(Some(TIMEOUT));
     let answer: Value = request.build().call()?.body_mut().read_json()?;
     let accounts = answer["accounts"].as_array().context("no accounts")?;
     let ids = accounts.iter().filter_map(|it| parse_user(it.as_str()?));

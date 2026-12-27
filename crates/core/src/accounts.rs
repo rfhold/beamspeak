@@ -7,8 +7,23 @@ use beamspeak_protocol::{Body, Envelope, Message};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Grant {
     pub pass: Vec<u8>,
+    /// One address each. Only these go to other people.
+    pub proofs: Vec<Vec<u8>>,
     /// What the account is called. Empty if it has no name.
     pub name: String,
+    /// The account service's public signing key, obtained over HTTPS.
+    pub issuer: [u8; 32],
+    pub prekeys: usize,
+}
+
+impl Grant {
+    pub(crate) fn proof(&self, address: &str) -> Option<&[u8]> {
+        self.proofs.iter().find_map(|proof| {
+            let signed = pb::SignedPass::decode(&proof[..]).ok()?;
+            let pass = pb::Pass::decode(signed.pass).ok()?;
+            (pass.servers == [address]).then_some(proof.as_slice())
+        })
+    }
 }
 
 /// Why there is no pass.
@@ -22,16 +37,16 @@ pub enum PassProblem {
 /// Whether to talk to the service at `url`, as named by the server at
 /// `server`. Only servers on this machine may send clients to this machine.
 pub(crate) fn is_usable(url: &str, server: &str) -> bool {
-    let plain = |host: &str| !host.is_empty() && !host.contains(['/', '?', '#', '@', '\\', ' ']);
-    let is_local = |host: &str| {
-        let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
-        name == "localhost" || name == "127.0.0.1"
+    let Some(service) = pb::account_address(url) else {
+        return false;
     };
-    match url.split_once("://") {
-        Some(("https", host)) => plain(host) && (!is_local(host) || is_local(server)),
-        Some(("http", host)) => plain(host) && is_local(host) && is_local(server),
-        _ => false,
-    }
+    let host = service.rsplit_once(':').unwrap().0.trim_end_matches('.');
+    let local = host == "localhost"
+        || host.ends_with(".localhost")
+        || service
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|addr| addr.ip().to_canonical().is_loopback());
+    !local || pb::local_address(server)
 }
 
 /// Whether this pass is of any use at the server at `address`. It is nobody
@@ -56,10 +71,10 @@ pub fn greeting(key: &[u8; 32]) -> Vec<u8> {
 /// The account service in the answer of the server at `url`. Empty if it has
 /// none, `None` if this is no answer or the service must not be used.
 pub fn accounts_in(answer: &[u8], url: &str) -> Option<String> {
+    let server = pb::connection_address(url)?;
     match Envelope::decode(answer).ok()?.body? {
         Body::ServerHello(hello) => {
-            let usable =
-                hello.accounts.is_empty() || is_usable(&hello.accounts, &pb::address(url)?);
+            let usable = hello.accounts.is_empty() || is_usable(&hello.accounts, &server);
             usable.then_some(hello.accounts)
         }
         _ => None,
@@ -99,11 +114,18 @@ mod tests {
         assert!(is_usable("https://id.example", far));
         assert!(is_usable("https://id.example:8443", far));
         assert!(is_usable("http://localhost:80", "127.0.0.1:8080"));
+        assert!(is_usable("http://[::1]:80", "[::1]:8080"));
         for bad in [
             "",
             "http://id.example",
             "http://localhost:80",
             "https://127.0.0.1:8080",
+            "https://[::1]",
+            "https://[::ffff:127.0.0.1]",
+            "https://localhost.",
+            "https://test.localhost",
+            "https://127.1",
+            "https://2130706433",
             "https://id.example/path",
             "https://me@id.example",
             "file:///etc/passwd",
@@ -125,6 +147,10 @@ mod tests {
         assert_eq!(ask("https://id.example").unwrap(), "https://id.example");
         assert_eq!(ask("").unwrap(), "");
         assert_eq!(ask("http://localhost:80"), None);
+        assert_eq!(
+            accounts_in(&answer("https://id.example"), "ws://voice.example"),
+            None
+        );
         assert_eq!(
             accounts_in(&greeting(&[1; 32]), "wss://voice.example"),
             None

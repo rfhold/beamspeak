@@ -94,6 +94,7 @@ pub struct Member {
     pub agent: Option<String>,
     /// The relay's number for them.
     pub voice_id: PlayerId,
+    voice_key: Option<pb::VoiceKey>,
     /// What others should call them. May be empty.
     pub alias: String,
     stream_id: Option<String>,
@@ -112,6 +113,7 @@ impl Member {
             handle: String::new(),
             agent: None,
             voice_id,
+            voice_key: None,
             alias: String::new(),
             stream_id: None,
             volume: None,
@@ -264,11 +266,16 @@ impl Hub {
         self.objects.get(scope)?.get(name)
     }
 
-    pub fn rename(&mut self, scope_name: &str, id: &str, alias: &str) {
+    pub fn rename(&mut self, scope_name: &str, profile: &Member) {
+        let id = &profile.id;
         if let Some(scope) = self.scopes.get_mut(scope_name)
             && let Some(member) = scope.members.get_mut(id)
         {
-            member.alias = alias.into();
+            member.alias.clone_from(&profile.alias);
+            if member.handle != profile.handle {
+                member.handle.clone_from(&profile.handle);
+                member.voice_key = None;
+            }
             let news = member.presence(scope_name, true);
             scope.tell_others(id, news);
         }
@@ -325,6 +332,38 @@ impl Hub {
         }
     }
 
+    pub fn voice_key(&mut self, id: &str, key: pb::VoiceKey) -> Result<(), Refusal> {
+        let member = self.member(&key.scope, id)?;
+        if key.participant_id != id
+            || key.voice_id != member.voice_id
+            || key.device.len() != 32
+            || key.key.len() != 32
+            || key.signature.len() != 64
+            || key.pass.len() > 8192
+        {
+            return refuse("invalid_voice_key", "invalid voice key or sender");
+        }
+        member.voice_key = Some(key.clone());
+        self.scopes[&key.scope].tell_others(id, Body::VoiceKey(key));
+        Ok(())
+    }
+
+    pub fn voice_share(&mut self, id: &str, share: pb::VoiceShare) -> Result<(), Refusal> {
+        self.member(&share.scope, id)?;
+        if share.participant_id != id
+            || share.epoch == 0
+            || share.signature.len() != 64
+            || !(1..=256).contains(&share.sealed.len())
+        {
+            return refuse("invalid_voice_share", "invalid voice share or sender");
+        }
+        let Some(recipient) = self.scopes[&share.scope].members.get(&share.to) else {
+            return refuse("not_in_scope", "that participant is not here");
+        };
+        recipient.outbox.send(0, Body::VoiceShare(share));
+        Ok(())
+    }
+
     /// Passes on an utterance to those who would hear it: everyone if nobody
     /// here has a position, or else whoever is within `range`.
     pub fn utter(
@@ -339,6 +378,7 @@ impl Hub {
             utterance_id: update.utterance_id,
             text: update.text,
             spoken: update.spoken,
+            caption: update.caption,
             scope: update.scope.clone(),
         });
         let frame = encode(0, event);
@@ -370,6 +410,9 @@ impl Hub {
         });
         for member in scope.members.values() {
             news.push(member.presence(name, true));
+            if let Some(key) = &member.voice_key {
+                news.push(Body::VoiceKey(key.clone()));
+            }
             if let Some(stream_id) = &member.stream_id {
                 news.push(member.voice(name, stream_id, true));
             }

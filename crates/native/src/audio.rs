@@ -41,6 +41,7 @@ const GATE_HOLD: u32 = 15;
 /// Devices are open only in voice, and the microphone only while unmuted.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Wanted {
+    pub capture: u64,
     pub in_voice: bool,
     pub muted: bool,
     pub captions: bool,
@@ -48,7 +49,7 @@ pub struct Wanted {
 
 pub enum AudioEvent {
     /// Encoded speech to transmit.
-    Packet(Arc<[u8]>),
+    Packet { capture: u64, data: Arc<[u8]> },
     /// Who is talking changed: the user, or any of these voices.
     Speaking { me: bool, sources: BTreeSet<u64> },
     /// What the devices are doing changed.
@@ -57,13 +58,19 @@ pub enum AudioEvent {
 
 pub struct AudioThread {
     pub audio: Box<dyn Audio>,
-    pub encoder: Encoder,
     pub gate_db: f32,
     pub mixer: Arc<Mutex<Mixer>>,
     pub wanted: Receiver<Wanted>,
     /// Where to send the microphone for captions.
     pub captions: Option<SyncSender<Heard>>,
     pub report: Box<dyn Fn(AudioEvent) + Send>,
+}
+
+// A stream owns both partial samples and Opus redundancy from earlier frames.
+struct Capture {
+    input: Box<dyn Microphone>,
+    encoder: Encoder,
+    gate: VoiceGate,
 }
 
 impl AudioThread {
@@ -80,11 +87,11 @@ impl AudioThread {
     fn talk(&mut self, mut wanted: Wanted) {
         let mut microphone = Device::closed();
         let mut speaker = Device::closed();
-        let mut gate = VoiceGate::new(self.gate_db, GATE_HOLD);
         let mut talking = false;
         let mut reported = (false, BTreeSet::new());
         let mut reported_status = String::new();
         loop {
+            let previous = wanted.capture;
             match self.wanted.recv_timeout(POLL_INTERVAL) {
                 Ok(latest) if !latest.in_voice => return,
                 Ok(latest) => wanted = latest,
@@ -92,24 +99,38 @@ impl AudioThread {
                 Err(RecvTimeoutError::Disconnected) => return,
             }
 
-            if wanted.muted {
+            if wanted.muted || previous != wanted.capture {
                 microphone = Device::closed();
                 talking = false;
-            } else {
+            }
+            if !wanted.muted {
                 microphone.with(
-                    || self.audio.microphone(),
-                    |microphone| {
-                        while let Some(frame) = microphone.read()? {
-                            talking = gate.open(&frame);
+                    || {
+                        Ok(Box::new(Capture {
+                            input: self.audio.microphone()?,
+                            encoder: Encoder::new()?,
+                            gate: VoiceGate::new(self.gate_db, GATE_HOLD),
+                        }))
+                    },
+                    |stream| {
+                        while let Some(frame) = stream.input.read()? {
+                            talking = stream.gate.open(&frame);
                             if talking {
-                                let packet = self.encoder.encode(&frame)?;
-                                (self.report)(AudioEvent::Packet(packet.into()));
+                                let packet = stream.encoder.encode(&frame)?;
+                                (self.report)(AudioEvent::Packet {
+                                    capture: wanted.capture,
+                                    data: packet.into(),
+                                });
                             }
                             if let Some(captions) =
                                 self.captions.as_ref().filter(|_| wanted.captions)
                             {
                                 // Better to lose words than to hold up voice.
-                                let _ = captions.try_send(Heard { frame, talking });
+                                let _ = captions.try_send(Heard {
+                                    capture: wanted.capture,
+                                    frame,
+                                    talking,
+                                });
                             }
                         }
                         Ok(())
@@ -190,5 +211,91 @@ impl<T: ?Sized> Device<T> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synthetic::ToneAudio;
+    use beamspeak_voice::{FRAME_SAMPLES, tone};
+    use std::sync::mpsc;
+
+    type Samples = Arc<Mutex<Vec<f32>>>;
+    struct Input(Samples);
+    struct TestAudio(mpsc::Sender<Samples>);
+
+    impl Audio for TestAudio {
+        fn microphone(&self) -> Result<Box<dyn Microphone>> {
+            let samples = Samples::default();
+            self.0.send(samples.clone()).unwrap();
+            Ok(Box::new(Input(samples)))
+        }
+
+        fn speaker(&self) -> Result<Box<dyn Speaker>> {
+            ToneAudio::new(0.0).0.speaker()
+        }
+    }
+
+    impl Microphone for Input {
+        fn read(&mut self) -> Result<Option<MonoFrame>> {
+            let mut samples = self.0.lock().unwrap();
+            if samples.len() < FRAME_SAMPLES {
+                return Ok(None);
+            }
+            let frame = samples[..FRAME_SAMPLES].try_into().unwrap();
+            samples.drain(..FRAME_SAMPLES);
+            Ok(Some(frame))
+        }
+    }
+
+    #[test]
+    fn changing_destinations_discards_partial_samples_and_encoder_history() {
+        let (open, inputs) = mpsc::channel();
+        let (send, wanted) = mpsc::channel();
+        let (packets, received) = mpsc::channel();
+        let (captions, heard) = mpsc::sync_channel(4);
+        let audio = AudioThread {
+            audio: Box::new(TestAudio(open)),
+            gate_db: VoiceGate::DEFAULT_DB,
+            mixer: Arc::default(),
+            wanted,
+            captions: Some(captions),
+            report: Box::new(move |event| {
+                if let AudioEvent::Packet { capture, data } = event {
+                    packets.send((capture, data)).unwrap();
+                }
+            }),
+        };
+        let thread = std::thread::spawn(move || audio.run());
+        let wait = Duration::from_secs(3);
+        let route = |capture| Wanted {
+            capture,
+            in_voice: true,
+            muted: false,
+            captions: true,
+        };
+        send.send(route(1)).unwrap();
+        let old = inputs.recv_timeout(wait).unwrap();
+        let first = tone::frame(0, 440.0, 0.3);
+        old.lock()
+            .unwrap()
+            .extend(first.iter().chain(&first[..FRAME_SAMPLES / 2]));
+        assert_eq!(received.recv_timeout(wait).unwrap().0, 1);
+        assert_eq!(heard.recv_timeout(wait).unwrap().frame, first);
+        send.send(route(2)).unwrap();
+        let new = inputs.recv_timeout(wait).unwrap();
+        old.lock().unwrap().extend(&first[FRAME_SAMPLES / 2..]);
+        let next = tone::frame(0, 700.0, 0.3);
+        new.lock().unwrap().extend(next);
+        let (capture, packet) = received.recv_timeout(wait).unwrap();
+        assert_eq!(capture, 2);
+        assert_eq!(
+            packet.as_ref(),
+            Encoder::new().unwrap().encode(&next).unwrap()
+        );
+        assert_eq!(heard.recv_timeout(wait).unwrap().frame, next);
+        drop(send);
+        thread.join().unwrap();
     }
 }

@@ -18,8 +18,8 @@ pub struct ClientArgs {
     /// [default: ws://127.0.0.1:8080]
     pub url: Option<String>,
 
-    /// File with your secret key, created if missing. Whoever has the file
-    /// is you. [default: beamspeak/identity.key in your config directory]
+    /// Use a plaintext secret key file instead of the OS keyring.
+    /// Created if missing. Anyone with the file can impersonate you.
     #[arg(long)]
     pub identity: Option<PathBuf>,
 
@@ -56,10 +56,16 @@ impl ClientArgs {
     }
 
     pub fn load_identity(&self) -> Result<Identity> {
-        self.profile()?.identity()
+        let profile = self.profile()?;
+        let identity = if self.identity.is_some() {
+            profile.identity()?
+        } else {
+            profile.keyring_identity()?
+        };
+        Ok(profile.remember_keys(identity))
     }
 
-    /// The alias to use, which is kept next to the key it belongs to.
+    /// The alias to use, kept in the profile settings.
     pub fn load_alias(&self) -> String {
         match &self.alias {
             Some(alias) => clean_alias(alias),

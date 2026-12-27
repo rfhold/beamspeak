@@ -7,9 +7,17 @@
 # before starting the servers. If that is interrupted, do it again.
 #
 # beamspeak-backup check    fails if the last store there has nothing yet
+# BEAMSPEAK_STORE_KEY and BEAMSPEAK_BACKUP_KEY name separate files containing
+# 64 random hex digits each. Keep both files outside the archive.
 set -eu
 umask 077
 stores=${BEAMSPEAK_STORES:-/etc/beamspeak/stores}
+if [ "$stores" = /etc/beamspeak/stores ]; then
+    export BEAMSPEAK_STORE_KEY=/etc/beamspeak/store.key
+    export BEAMSPEAK_BACKUP_KEY=/etc/beamspeak/backup.key
+    [ -r "$BEAMSPEAK_STORE_KEY" ] && [ -r "$BEAMSPEAK_BACKUP_KEY" ] ||
+        { echo "missing store or backup key" >&2; exit 1; }
+fi
 store() {
     (
         login=$(dirname "$stores")/$1.nats
@@ -26,25 +34,46 @@ save)
     while read -r name place; do
         [ -n "$name" ] || continue
         echo "$name" >&2
-        store "$name" "$place" "$work/$name.sqlite"
+        store "$name" --backup-to "$place" "$work/$name.sqlite"
     done <"$stores"
     cd "$work"
     # Also shows that nothing is missing.
     sha256sum -- *.sqlite >SHA256SUMS
-    tar -cf - -- *
+    tar -cf - -- SHA256SUMS *.sqlite
     ;;
 restore)
-    tar -xf - -C "$work"
-    (cd "$work" && sha256sum --quiet -c SHA256SUMS)
+    # Only materialize regular store files and the manifest. Reject a legacy
+    # SQLite header before writing its contents to the working directory.
+    export work
+    tar -xf - --to-command='
+        set -euC
+        case "$TAR_FILENAME" in
+            */*|-*|.*) exit 1 ;;
+            SHA256SUMS) cat >"$work/SHA256SUMS"; exit ;;
+            *.sqlite) ;;
+            *) exit 1 ;;
+        esac
+        file=$work/$TAR_FILENAME
+        if [ "${BEAMSPEAK_STORE_KEY+x}${BEAMSPEAK_BACKUP_KEY+x}" ]; then
+            header=$(head -c 16 | base64)
+            [ "$header" != "U1FMaXRlIGZvcm1hdCAzAA==" ] || { echo "plaintext backup" >&2; exit 1; }
+            printf "%s" "$header" | base64 -d >"$file"
+            cat >>"$file"
+        else
+            cat >"$file"
+        fi
+    '
+    (cd "$work" && sha256sum -- *.sqlite >actual && sort actual >expected && sort SHA256SUMS | cmp - expected)
     while read -r name place; do
-        [ -z "$name" ] || [ -f "$work/$name.sqlite" ] || { echo "no $name in this backup" >&2; exit 1; }
+        [ -n "$name" ] || continue
+        store "$name" --backup-from "$work/$name.sqlite"
     done <"$stores"
     while read -r name place; do
         [ -n "$name" ] || continue
         echo "$name" >&2
         # The servers' users have to get through; the stores stay private.
         case $place in *://*) ;; *) (umask 022 && mkdir -p "$(dirname "$place")") ;; esac
-        store "$name" "$work/$name.sqlite" "$place"
+        store "$name" --backup-from "$work/$name.sqlite" "$place"
     done <"$stores"
     ;;
 check)

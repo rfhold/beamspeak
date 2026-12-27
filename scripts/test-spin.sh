@@ -7,6 +7,9 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work"/{bin,backups}
 export WORK=$work PATH=$work/bin:$PWD/target/debug:$PATH BEAMSPEAK_STACK=test
+export BEAMSPEAK_STORE_KEY=$work/store.key BEAMSPEAK_BACKUP_KEY=$work/backup.key
+openssl rand -hex 32 >"$BEAMSPEAK_STORE_KEY"
+openssl rand -hex 32 >"$BEAMSPEAK_BACKUP_KEY"
 cat >"$work/bin/pulumi" <<'END'
 #!/bin/sh
 echo "pulumi $* ${BEAMSPEAK_RESTORE:-}" >>"$WORK/log"

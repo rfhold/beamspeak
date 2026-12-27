@@ -5,10 +5,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 use beamspeak_core::{
-    Call, Client, Grant, Guest, Identity, Object, Output, PassProblem, State, Status, TICK, Talk,
-    hex, parse_server,
+    Call, Client, Frames, Grant, Guest, Identity, Object, Output, PassProblem, State, Status, TICK,
+    Talk, hex, parse_server,
 };
-use beamspeak_voice::codec::Encoder;
 use beamspeak_voice::mixer::Mixer;
 use beamspeak_voice::proximity::Hearing;
 use tokio::sync::{mpsc, watch};
@@ -74,7 +73,7 @@ impl Engine {
     pub fn start(config: Config) -> Result<Self> {
         let (url, invite) = parse_server(&config.url);
         let key = hex(&config.identity.public_key());
-        let mut client = Client::new(config.identity, &url, config.hearing);
+        let mut client = Client::new(config.identity.clone(), &url, config.hearing);
         client.allow_direct_voice(config.direct_voice);
         client.set_alias(&config.alias);
         let invited = invite.is_some();
@@ -106,7 +105,6 @@ impl Engine {
         let report = inputs.clone();
         let audio = AudioThread {
             audio: config.audio,
-            encoder: Encoder::new()?,
             gate_db: config.gate_db,
             mixer: Arc::clone(&mixer),
             wanted: wanted_receiver,
@@ -116,6 +114,7 @@ impl Engine {
         let driver = Driver {
             url,
             key,
+            identity: config.identity,
             code: None,
             signing_in: None,
             invited,
@@ -212,6 +211,7 @@ enum Input {
     Socket(u64, SocketEvent),
     /// From the account service at this URL.
     Pass(String, Result<Grant, PassProblem>),
+    Keys([u8; 32], Option<Vec<u8>>),
     SignIn,
     /// The user did, at this URL, and came back with a code.
     SignedIn(String, String),
@@ -226,6 +226,7 @@ struct Driver {
     url: String,
     /// The user's public key, in hexadecimal.
     key: String,
+    identity: Identity,
     /// Links this device at an account service, the next time that one is asked
     /// for a pass.
     code: Option<(String, String)>,
@@ -245,7 +246,7 @@ struct Driver {
     objects: mpsc::UnboundedSender<Object>,
     inputs: Inputs,
     socket: mpsc::UnboundedSender<Vec<u8>>,
-    links: HashMap<u64, mpsc::Sender<LinkCommand>>,
+    links: HashMap<u64, Transport>,
     mixer: Arc<Mutex<Mixer>>,
     wanted: std::sync::mpsc::Sender<Wanted>,
     /// What the audio thread was told last.
@@ -267,11 +268,15 @@ impl Driver {
                             return;
                         }
                         self.handle(input);
+                        // Apply key changes before the next audio packet in this batch.
+                        self.carry_out();
                     }
                 }
-                _ = tick.tick() => self.client.tick(),
+                _ = tick.tick() => {
+                    self.client.tick();
+                    self.carry_out();
+                }
             }
-            self.carry_out();
             self.publish();
         }
     }
@@ -284,6 +289,7 @@ impl Driver {
             }
             Input::Socket(..) => {}
             Input::Pass(accounts, pass) => self.client.got_pass(&accounts, pass),
+            Input::Keys(id, keys) => self.client.got_keys(id, keys),
             Input::SignIn => self.sign_in(),
             Input::SignedIn(accounts, code) => {
                 self.code = Some((accounts, code));
@@ -292,7 +298,15 @@ impl Driver {
             }
             Input::Link(link, event) => self.link_event(link, event),
             Input::Audio(event) => self.audio_event(event),
-            Input::Caption(Caption::Text { text, done }) => self.client.caption(&text, done),
+            Input::Caption(Caption::Text {
+                capture,
+                text,
+                done,
+            }) => {
+                if capture == self.client.capture_id() {
+                    self.client.caption(&text, done);
+                }
+            }
             Input::Caption(Caption::Failed(why)) => self.client.caption_failed(&why),
             Input::Stop => {}
         }
@@ -320,10 +334,15 @@ impl Driver {
 
     fn audio_event(&mut self, event: AudioEvent) {
         match event {
-            AudioEvent::Packet(packet) => {
+            AudioEvent::Packet { capture, data } => {
+                if capture != self.client.capture_id() {
+                    return;
+                }
                 for link in self.client.listeners() {
-                    if let Some(commands) = self.links.get(&link) {
-                        let _ = commands.try_send(LinkCommand::Packet(Arc::clone(&packet)));
+                    if let Some(transport) = self.links.get(&link)
+                        && let Some(sealed) = transport.frames.lock().unwrap().encrypt(&data)
+                    {
+                        let _ = transport.commands.try_send(LinkCommand::Packet(sealed));
                     }
                 }
             }
@@ -338,8 +357,23 @@ impl Driver {
                 Output::Send(message) => drop(self.socket.send(message)),
                 Output::Open { link, call } => self.open_link(link, call),
                 Output::Answer { link, sdp } => {
-                    if let Some(commands) = self.links.get(&link) {
-                        let _ = commands.try_send(LinkCommand::Answer(sdp));
+                    if let Some(transport) = self.links.get(&link) {
+                        let _ = transport.commands.try_send(LinkCommand::Answer(sdp));
+                    }
+                }
+                Output::Media {
+                    link,
+                    sender,
+                    voice_id,
+                    key,
+                } => {
+                    if let Some(transport) = self.links.get(&link) {
+                        let mut frames = transport.frames.lock().unwrap();
+                        if sender {
+                            frames.set_sender(voice_id, key.as_bytes());
+                        } else {
+                            frames.set_receiver(voice_id, key.as_bytes());
+                        }
                     }
                 }
                 // The link shuts down once nobody can send it commands.
@@ -348,6 +382,17 @@ impl Driver {
                 Output::Erase(erase) => drop(self.chat.send(Talk::Erase(erase))),
                 Output::Object(object) => drop(self.objects.send(object)),
                 Output::GetPass(accounts) => self.get_pass(accounts),
+                Output::Keys {
+                    accounts,
+                    id,
+                    request,
+                } => {
+                    let inputs = self.inputs.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let keys = sign_in::keys(&accounts, &request).ok();
+                        let _ = inputs.send(Input::Keys(id, keys));
+                    });
+                }
             }
         }
     }
@@ -355,9 +400,18 @@ impl Driver {
     fn get_pass(&mut self, accounts: String) {
         let code = self.code.take_if(|(from, _)| *from == accounts);
         let (key, inputs) = (self.key.clone(), self.inputs.clone());
+        let identity = self.identity.clone();
         tokio::task::spawn_blocking(move || {
             let code = code.as_ref().map(|(_, code)| code.as_str());
-            let pass = sign_in::get_pass(&accounts, &key, code);
+            let pass = sign_in::get_pass(&accounts, &key, code).and_then(|grant| {
+                if let Some(request) = identity.refill(&grant).map_err(PassProblem::Failed)? {
+                    let answer = sign_in::keys(&accounts, &request).map_err(PassProblem::Failed)?;
+                    identity
+                        .refilled(&request, &answer)
+                        .map_err(PassProblem::Failed)?;
+                }
+                Ok(grant)
+            });
             let _ = inputs.send(Input::Pass(accounts, pass));
         });
     }
@@ -396,6 +450,7 @@ impl Driver {
         let state = self.client.voice();
         share(&self.voice, state);
         let wanted = Wanted {
+            capture: self.client.capture_id(),
             in_voice: self.client.is_talking(),
             muted: state.muted,
             captions: state.captioning,
@@ -422,10 +477,18 @@ impl Driver {
 
     fn open_link(&mut self, id: u64, call: Call) {
         let (commands, receiver) = mpsc::channel(LINK_QUEUE);
-        self.links.insert(id, commands);
+        let frames = Arc::new(Mutex::new(Frames::new()));
+        self.links.insert(
+            id,
+            Transport {
+                commands,
+                frames: frames.clone(),
+            },
+        );
         let inputs = self.inputs.clone();
         let ice_servers = self.client.ice_servers(&call).to_vec();
         let link = Link {
+            frames,
             id,
             call,
             ice_servers,
@@ -435,6 +498,11 @@ impl Driver {
         };
         tokio::spawn(link.run());
     }
+}
+
+struct Transport {
+    commands: mpsc::Sender<LinkCommand>,
+    frames: Arc<Mutex<Frames>>,
 }
 
 /// Tells the others only if there is something new.

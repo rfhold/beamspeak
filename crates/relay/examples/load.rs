@@ -40,6 +40,9 @@ struct Args {
     /// where the middle ones meet. Replaces `--crowd` and `--size`.
     #[arg(long)]
     converge: bool,
+    /// Protect synthetic Opus payloads with per-speaker SFrame keys.
+    #[arg(long)]
+    encrypted: bool,
     #[arg(long, default_value_t = 15)]
     seconds: usize,
     /// Threads that play the players.
@@ -150,7 +153,14 @@ fn main() {
             thread::spawn(move || {
                 let ids = (0..args.players).filter(|id| id % args.threads == index);
                 let mut clients: Vec<Client> = ids
-                    .map(|id| Client::join(&relay, id, (args.ip, 0).into(), args.slots, start))
+                    .map(|index| {
+                        let mut client =
+                            Client::join(&relay, index + 1, (args.ip, 0).into(), args.slots, start);
+                        if args.encrypted {
+                            client.encrypt(args.players);
+                        }
+                        client
+                    })
                     .collect();
                 while !clients.iter().all(Client::is_connected) {
                     clients.iter_mut().for_each(|client| client.run(|_| {}));
@@ -241,7 +251,7 @@ fn play(args: &Args, clients: &mut [Client], world: &World) -> Vec<Report> {
     let mut reports: Vec<Report> = Vec::new();
     // The last packet of each voice.
     let mut last: HashMap<(PlayerId, _), (PlayerId, u64)> = HashMap::new();
-    let mut random = Random(u64::from(clients.first().map_or(0, |client| client.id)) + 99);
+    let mut random = Random(u64::from(clients.first().map_or(0, |client| client.id - 1)) + 99);
     let begin = Instant::now();
     let mut next = begin;
     let mut frame = 0;
@@ -256,14 +266,14 @@ fn play(args: &Args, clients: &mut [Client], world: &World) -> Vec<Report> {
             }
             next += Duration::from_millis(20);
             for client in &mut *clients {
-                let talking = &world.talking[client.id as usize];
+                let talking = &world.talking[(client.id - 1) as usize];
                 // Everyone talks or not for two seconds at a time.
                 if frame % 100 == 0 {
                     talking.store(random.next() * 100.0 < args.talking as f32, Relaxed);
                 }
                 client.speak(talking.load(Relaxed));
                 if frame % CHECK_EVERY == 0 {
-                    let audible = audible(args, world, &positions, client.id);
+                    let audible = audible(args, world, &positions, client.id - 1);
                     report.expected += (audible.min(args.slots) as u32 * CHECK_EVERY) as u64;
                 }
             }
@@ -283,7 +293,7 @@ fn play(args: &Args, clients: &mut [Client], world: &World) -> Vec<Report> {
                 if heard.speaker != heard.announced {
                     report.wrong_name += 1;
                 }
-                if apart(&positions, id, heard.speaker) > args.range + SLACK {
+                if apart(&positions, id - 1, heard.speaker - 1) > args.range + SLACK {
                     report.too_far += 1;
                 }
                 if report.received.is_multiple_of(16) {
@@ -353,7 +363,7 @@ fn wander(args: &Args, relay: &Relay, world: &World) {
         }
         world.positions.write().unwrap().clone_from(&places);
         relay.update(|crowd| {
-            for (id, &position) in (0..).zip(&places) {
+            for (id, &position) in (1..).zip(&places) {
                 crowd.place(id, Place { room: 0, position });
             }
         });

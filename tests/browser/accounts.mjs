@@ -8,7 +8,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { launch, sleep, until } from "./firefox.mjs";
-import { stored } from "./stored.mjs";
+import { contains, stored } from "./stored.mjs";
 
 const [PRIVATE, PRIVATE_WEB, PUBLIC, PUBLIC_WEB, ACCOUNTS] = [18820, 18821, 18822, 18823, 18824];
 // Apart from the others, as each takes three ports in a row.
@@ -19,6 +19,13 @@ const web = (port) => `http://127.0.0.1:${port}/`;
 const folder = mkdtempSync(join(tmpdir(), "beamspeak-accounts-"));
 const children = [];
 const step = (name) => console.log(`ok - ${name}`);
+
+const newDevice = (page) => page.eval(`new Promise((resolve, reject) => {
+  localStorage.clear();
+  const request = indexedDB.deleteDatabase("beamspeak.identity");
+  request.onsuccess = () => resolve(true);
+  request.onerror = () => reject(request.error);
+})`);
 
 function run(program, args, env = {}) {
   const options = { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, ...env } };
@@ -121,7 +128,7 @@ try {
   await status(page, "Connected");
   step("the account works on both servers, without signing in again");
 
-  await page.eval("localStorage.clear()");
+  await newDevice(page);
   await page.reload();
   await connect(page, url(PRIVATE));
   await signIn(page, "Ann");
@@ -143,7 +150,7 @@ try {
   if (process.env.SHOTS) {
     writeFileSync(join(process.env.SHOTS, "web-signed-in.png"), Buffer.from(await page.screenshot(), "base64"));
   }
-  await page.eval("localStorage.clear()");
+  await newDevice(page);
   await type(url(PRIVATE));
   await label(page, "enter", "Sign in");
   if (process.env.SHOTS) {
@@ -252,7 +259,7 @@ try {
   await press(page, "members");
   await press(page, "invite");
   const invite = await until("invite", () => page.eval(`document.getElementById("link").value`));
-  await page.eval("localStorage.clear()");
+  await newDevice(page);
   await page.navigate(`${web(PRIVATE_WEB)}tower.html?server=${encodeURIComponent(url(PRIVATE))}`);
   await signIn(page);
   await until("the tower", () => page.eval("location.pathname").then((it) => it === "/tower.html"));
@@ -504,6 +511,21 @@ try {
   await page.eval(`void document.querySelector('#channels [data-channel="lobby"]').click()`);
   step("mentions stand out, and are completed while typing");
 
+  await page.eval(`(() => {
+    document.getElementById("person").value = "@Ann/scout";
+    document.getElementById("new-direct").requestSubmit();
+  })()`);
+  await label(page, "title", "Ann/scout");
+  await label(page, "count", "Server can read messages");
+  assert.equal(await page.eval(`document.getElementById("call").hidden`), true);
+  await page.eval(`document.getElementById("text").focus()`);
+  await page.keys("hello to the agent", "Enter");
+  const chatStore = join(folder, "private.sqlite");
+  await until("the agent's message", async () => contains(chatStore, "hello to the agent"));
+  await page.eval(`void document.querySelector('#channels [data-channel="lobby"]').click()`);
+  await label(page, "title", "lobby");
+  step("conversations with agents disclose that the server reads messages");
+
   const refresh = (refresh_token) => token({ grant_type: "refresh_token", refresh_token, client_id: app.client_id });
   const renewed = await refresh(tokens.refresh_token);
   assert.equal(renewed.status, 200, JSON.stringify(renewed.body));
@@ -531,7 +553,8 @@ try {
 
   // The port sets apart what the two pages store.
   const guest = await firefox.page(web(PUBLIC_WEB));
-  await guest.eval("localStorage.clear()");
+  await ready(guest);
+  await newDevice(guest);
   await guest.reload();
   await ready(guest);
   await connect(guest, invite);
@@ -571,6 +594,7 @@ try {
   await holds("Bob", page, `document.querySelector('#people [data-handle="Bob"]') !== null`);
   await page.eval(`void document.querySelector('#people [data-handle="Bob"]').click()`);
   await label(page, "title", "Bob");
+  await label(page, "count", "End-to-end encrypted");
   await write(page, "just between us");
   await says(page, "just between us");
   await holds("something new", guest, `${direct("Ann")}?.className === "unread"`);
@@ -578,15 +602,44 @@ try {
   await shot(guest, "web-unread");
   await guest.eval(`void ${direct("Ann")}.click()`);
   await says(guest, "just between us");
+  await label(guest, "count", "End-to-end encrypted");
+  assert.equal(contains(chatStore, "just between us"), false);
   await holds("nothing new", guest, `${direct("Ann")}?.className === ""`);
   await write(guest, "got it");
   await says(page, "got it");
+  await guest.navigate("about:blank");
+  // Reopen the conversation on a new sender session with Bob offline.
   await page.reload();
   await connect(page, url(PRIVATE));
   await holds("nothing new after coming back", page, `${direct("Bob")}?.className === ""`);
   await page.eval(`void ${direct("Bob")}.click()`);
   await says(page, "got it");
-  step("two people write to each other in private");
+  // Leave the conversation before the account service returns the keys.
+  await page.eval(`(() => {
+    const fetch = window.fetch.bind(window);
+    window.fetch = async (...args) => {
+      if (String(args[0]).endsWith("/api/keys")) {
+        window.fetch = fetch;
+        await new Promise(resolve => { window.releaseKeys = resolve; });
+      }
+      return fetch(...args);
+    };
+  })()`);
+  await write(page, "see you soon @Bob");
+  await holds("delayed key lookup", page, `typeof window.releaseKeys === "function"`);
+  await page.eval(`void document.querySelector('#channels [data-channel="lobby"]').click()`);
+  await label(page, "title", "lobby");
+  await page.eval(`void window.releaseKeys()`);
+  await guest.navigate(web(PUBLIC_WEB));
+  await connect(guest, url(PRIVATE));
+  await holds("new offline message", guest, `${direct("Ann")}?.className === "unread"`);
+  await guest.eval(`void ${direct("Ann")}.click()`);
+  await says(guest, "see you soon @Bob");
+  await says(guest, "just between us");
+  assert.equal(contains(chatStore, "see you soon"), false);
+  await page.eval(`void ${direct("Bob")}.click()`);
+  await says(page, "see you soon @Bob");
+  step("two people read encrypted messages after a restart and offline delivery");
 
   await page.eval(`void document.querySelector('#channels [data-channel="lobby"]').click()`);
   await label(page, "title", "lobby");
@@ -701,10 +754,11 @@ try {
     await each.activate();
     await each.eval(`void (window.confirm = () => true, window.prompt = () => "that hurts")`);
   }
-  await guest.eval(`void ${direct("Ann")}.click()`);
-  await page.eval(`void ${direct("Bob")}.click()`);
-  await label(guest, "title", "Ann");
-  await label(page, "title", "Bob");
+  for (const [each, name] of [[guest, "Ann"], [page, "Bob"]]) {
+    await holds(`conversation with ${name}`, each, `!!${direct(name)}`);
+    await each.eval(`void ${direct(name)}.click()`);
+    await label(each, "title", name);
+  }
   // Only then are they connected to it.
   for (const each of [guest, page]) await says(each, "in the tower");
   await write(guest, "oh no");
@@ -741,6 +795,25 @@ try {
   await write(guest, "friends again");
   await says(page, "friends again");
   step("a blocked person is hidden, also after coming back, until they are not");
+
+  // A reinstall can keep the device identity but lose all the message keys.
+  await guest.eval(`void Object.keys(localStorage).filter(name => name.startsWith("beamspeak.keys."))
+    .forEach(name => localStorage.removeItem(name))`);
+  await guest.reload();
+  await connect(guest, url(PRIVATE));
+  for (const [each, name] of [[guest, "Ann"], [page, "Bob"]]) {
+    await holds(`conversation with ${name}`, each, `!!${direct(name)}`);
+    await each.eval(`void ${direct(name)}.click()`);
+    await label(each, "title", name);
+  }
+  await says(page, "in the tower");
+  await holds("missing history keys", guest, `document.body.innerText.includes("cannot open or verify")`);
+  await write(page, "after reinstall");
+  await says(guest, "after reinstall");
+  assert.equal(await seen(guest, "in the tower"), false);
+  await lobby(page);
+  await lobby(guest);
+  step("a device with a new archive can read new private messages");
 
   await page.activate();
   await page.eval(`void (window.confirm = () => true)`);

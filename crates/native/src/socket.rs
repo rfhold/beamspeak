@@ -81,9 +81,13 @@ async fn connect(
 /// Tries every address that the name has, as some may be of machines that are
 /// gone.
 async fn dial(url: &str) -> Result<TcpStream> {
-    let address = pb::address(url).context("that address is not usable")?;
+    let address =
+        pb::connection_address(url).context("use wss:// or a local development server")?;
     let mut problem = anyhow!("the server has no address");
     for address in lookup_host(&address).await? {
+        if url.starts_with("ws://") && !address.ip().is_loopback() {
+            continue;
+        }
         match timeout(ADDRESS_TIMEOUT, TcpStream::connect(address)).await {
             Ok(Ok(tcp)) => {
                 tcp.set_nodelay(true)?;
@@ -94,4 +98,15 @@ async fn dial(url: &str) -> Result<TcpStream> {
         }
     }
     Err(problem)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn refuses_remote_plaintext_before_dialing() {
+        let err = dial("ws://example.invalid").await.unwrap_err();
+        assert!(err.to_string().contains("wss://"));
+    }
 }

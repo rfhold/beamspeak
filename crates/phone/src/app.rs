@@ -64,17 +64,22 @@ enum Order {
 
 #[uniffi::export]
 impl Phone {
-    /// Keeps the user's key and settings in `directory`, which no other app may
-    /// read and no backup should copy.
+    /// The OS supplies the signing and history keys.
     #[uniffi::constructor]
     pub fn new(
         directory: String,
+        seed: Vec<u8>,
         sound: Arc<dyn Sound>,
         speech: Option<Arc<dyn Speech>>,
         listener: Arc<dyn Listener>,
     ) -> Result<Arc<Self>, Problem> {
+        let mut seed = seed;
+        let identity = Identity::from_device(&seed);
+        seed.fill(0);
+        let identity = identity.ok_or_else(|| anyhow::anyhow!("invalid device key length"))?;
+        std::fs::create_dir_all(&directory).map_err(anyhow::Error::from)?;
         let profile = Profile::new(PathBuf::from(directory).join("identity.key"));
-        let identity = profile.identity()?;
+        let identity = profile.remember_keys(identity);
         let shared = Arc::new(Mutex::new(Shared {
             key: hex(&identity.public_key()),
             ..Default::default()

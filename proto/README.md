@@ -1,7 +1,10 @@
-# BeamSpeak protocol, version 4
+# BeamSpeak protocol, version 5
 
 Clients and server exchange one `beamspeak.v1.Envelope` per binary WebSocket
-message. Voice travels separately, over WebRTC.
+message. Voice travels separately, over WebRTC. Use `wss` and `https` except
+on loopback. Version 5 requires encrypted media and private text between
+people. Upgrade clients, servers and the account service together. There is
+no negotiation back to cleartext.
 
 ## Login
 
@@ -28,9 +31,19 @@ Before it expires, the client sends a new one in `PassRenewal`. Otherwise the
 server replies with the error `pass_expired` and disconnects. How clients get
 passes is up to the service. If it is `beamspeak-accounts`, `ServerHello` names
 its URL: clients post `{"key": HEX}` to `/api/pass` there and get
-`{"pass": HEX}`, or status 404 if the user has to sign in first.
+the pass, name, issuer key, count of available prekeys and a list of proofs,
+or status 404 if the user has to sign in first. Each proof is a signed pass
+for just one server. Use these proofs when communicating with other devices.
 
 A pass can name an account, which then is the user, whatever their key.
+
+The account service also accepts a hex protobuf `KeyRequest` at `/api/keys`.
+The device signs `key_request_payload` including issuer, account, time, nonce,
+and either the public keys to publish or accounts to look up. The JSON
+`answer` is a hex `KeyAnswer`. `published` counts keys accepted from the
+start of the batch. A lookup consumes one available public key per eligible
+device except the requester. The client checks the exact set of accounts and
+their handles. Clients get these answers directly from the account service.
 
 ## Invites and aliases
 
@@ -88,7 +101,21 @@ which shows them each other's IP address. Clients must ask their user first.
    part of it. Clients ignore separate `IceCandidate` signals.
 3. A new offer replaces the connection.
 
-Voice is Opus, announced as `opus/48000/2`.
+Voice is Opus, announced as `opus/48000/2`. Encrypt each encoded frame with
+SFrame (RFC 9605, AES-256-GCM) before WebRTC. The key ID is the sender's
+`SessionReady.voice_id`. The native relay receiver checks it against the CSRC.
+Never play a frame without an authenticated decryption.
+
+On joining a scope, advertise a signed `VoiceKey` with an ephemeral X25519
+public key. Verify the device against the scoped account proof or, for a
+server without accounts, the member's public key. In calls also check the
+participant list against the conversation ID. Send `MediaSecrets` by HPKE
+in signed `VoiceShare` messages, individually or in `VoiceShares` batches
+of up to 16. Accept only increasing epochs for that peer and exchange.
+Generate a fresh sender key on membership or link changes. An audio key
+goes only to devices in voice. A separate caption key goes to readers.
+See `crates/core/src/session/voice_keys.rs` for the signed fields and
+`crates/media` for the frame format and replay window.
 
 ## Positions
 
@@ -114,9 +141,8 @@ where users come from.
    server and that of the gateway, so neither can be exchanged. The other
    server decides whether to accept logins from that gateway.
 3. In answers to WebRTC offers the gateway replaces the other server's address
-   with its own, and forwards the packets. They remain encrypted between the
-   client and the other server, but the messages in a tunnel are not hidden from
-   the gateway.
+   with its own, and forwards the packets. The gateway sees the control
+   messages in the tunnel. Private text and media remain encrypted.
 
 ## Utterances
 
@@ -124,6 +150,8 @@ where users come from.
 recognized by their client from speech. It reaches those in range, or everyone
 in the scope without positions. Sending the same `utterance_id` again replaces
 the text, as when recognition improves. Clients show it for a few seconds.
+Speech uses a signed `SealedCaption` with an increasing sequence number and
+XChaCha20-Poly1305 ciphertext. Typed bubbles use `text` and reach agents too.
 
 ## Objects
 
@@ -160,6 +188,21 @@ can enter it.
   than `read`.
 - A participant has one voice. For a call beside voice elsewhere, open a second
   connection with `GatewayOpen` and the server's own address.
+
+For a conversation between people, wait for `KeepEvent` before sending
+`SealedText`. Set `archive_until_ms` to zero for messages kept only in
+memory, the maximum unsigned 64-bit value for indefinite retention, or a
+time covering the full retention period. A `keep_changed` error means the
+message was refused. Use the new policy and a fresh session before retrying.
+Each sender starts a Megolm session (version 1, using vodozemac) for
+at most five minutes or 100 messages. Each envelope repeats the session key
+wrapped for each recipient device with HPKE (X25519, HKDF-SHA256,
+ChaCha20-Poly1305). An Ed25519 signature binds the envelope to the destination
+server, conversation, device, proof, timestamp, mentions and key expiry.
+See `crates/core/src/letters.rs` for the exact encoding. The server can route
+mentions and copy sealed events without opening them. A `Report` may contain
+the selected text. Agent conversations use `text` because the agent runs on
+the server. Older stored messages remain readable as unencrypted history.
 
 ## Unused so far
 

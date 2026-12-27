@@ -428,7 +428,9 @@ i.busy::after { content: none; }
   #chat header { height: auto; padding: 0.4rem 1rem; }
   #chat header > :not(#keep, #kept, #call), #chat header:has(> #keep[hidden]):has(> #kept[hidden]):has(> #call[hidden]) { display: none; }
   /* The strips mark the channel in view, but a conversation may be out of sight there. */
-  #chat header:has(> .message) > :is(#kind, #title) { display: block; }
+  #chat header:has(> .message) { display: flex; flex-wrap: wrap; }
+  #chat header:has(> .message) > :is(#kind, #title, #count) { display: block; }
+  #chat header:has(> .message) #count { order: 1; flex-basis: 100%; padding-left: 0; font-size: 0.75rem; }
   #managing { order: 4; display: flex; background: var(--panel); }
   #controls { order: 4; grid-template-columns: 1fr auto; align-items: center; padding-block: 0.5rem; background: var(--panel); }
   #microphone { grid-row: 2; grid-column: 1 / -1; }

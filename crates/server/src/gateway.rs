@@ -2,11 +2,10 @@
 //! those servers then never see.
 //!
 //! Messages travel through the client's own connection and voice through one
-//! port. Voice stays encrypted between the client and the other server;
-//! only the addresses on the packets change here.
+//! port. Encrypted voice frames pass through unchanged.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,6 +15,7 @@ use beamspeak_protocol as pb;
 use beamspeak_protocol::{Body, Envelope, Message, Signal};
 use beamspeak_relay::{Arrivals, Entrance, Peer, Port, Streams};
 use futures_util::{SinkExt, StreamExt};
+use ice::stun::{StunMessage, TransId};
 use tokio::net::{TcpStream, UdpSocket, lookup_host};
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
@@ -58,7 +58,10 @@ pub struct Gateway {
 impl Gateway {
     pub async fn start(config: Config) -> Result<Self> {
         for url in &config.neighbors {
-            ensure!(pb::address(url).is_some(), "{url} is not a server");
+            ensure!(
+                pb::connection_address(url).is_some(),
+                "use wss:// or a local development server for gateway neighbors"
+            );
         }
         let port = Port::bind(SocketAddr::new(config.address, config.port));
         let port = port.with_context(|| format!("cannot use UDP port {}", config.port))?;
@@ -93,9 +96,9 @@ impl Gateway {
 
     /// Connects to a neighbor. `None` if `url` is not one.
     pub fn open(&self, number: u32, url: &str, outbox: Outbox) -> Option<Tunnel> {
-        let address = pb::address(url)?;
+        let address = pb::connection_address(url)?;
         let mut neighbors = self.neighbors.subscribe();
-        let leads_there = |url: &&String| pb::address(url).as_ref() == Some(&address);
+        let leads_there = |url: &&String| pb::connection_address(url).as_ref() == Some(&address);
         let url = neighbors.borrow().iter().find(leads_there)?.clone();
         let (sender, messages) = mpsc::channel(BACKLOG);
         let voice = Arc::clone(&self.voice);
@@ -229,9 +232,13 @@ async fn converse(
 /// Tries every address that the name has, as some may be of machines that are
 /// gone.
 async fn dial(url: &str) -> Result<TcpStream> {
-    let address = pb::address(url).context("that address is not usable")?;
+    let address =
+        pb::connection_address(url).context("use wss:// or a local development server")?;
     let mut problem = anyhow!("the server has no address");
     for address in lookup_host(&address).await? {
+        if url.starts_with("ws://") && !address.ip().is_loopback() {
+            continue;
+        }
         match timeout(ADDRESS_TIMEOUT, TcpStream::connect(address)).await {
             Ok(Ok(tcp)) => {
                 tcp.set_nodelay(true)?;
@@ -267,6 +274,15 @@ struct Route {
     /// Faces the neighbor, and nobody else.
     socket: UdpSocket,
     client: Mutex<Option<Peer>>,
+    checks: Mutex<VecDeque<Check>>,
+}
+
+/// While ICE tries several paths, each reply must go back on its own path.
+struct Check {
+    transaction: TransId,
+    client: Peer,
+    nominated: bool,
+    pending: bool,
 }
 
 /// Keeps a route open.
@@ -311,6 +327,7 @@ impl Forwarder {
             name: name.clone(),
             socket,
             client: Mutex::default(),
+            checks: Mutex::default(),
         });
         let mut routes = self.routes.lock().unwrap();
         ensure!(!routes.by_name.contains_key(&name), "that name is taken");
@@ -369,29 +386,86 @@ impl Forwarder {
     }
 
     fn route(&self, client: Peer, packet: &[u8]) -> Option<Arc<Route>> {
-        let mut routes = self.routes.lock().unwrap();
-        if let Some(name) = stun_recipient(packet)
-            && let Some(route) = routes.by_name.get(name).cloned()
-        {
-            // Also covers clients whose address changes.
-            let before = route.client.lock().unwrap().replace(client);
-            if before != Some(client) {
-                if let Some(before) = before
-                    && let Entry::Occupied(entry) = routes.by_client.entry(before)
-                    // Someone else may have that address by now.
-                    && Arc::ptr_eq(entry.get(), &route)
-                {
-                    entry.remove();
-                }
-                routes.by_client.insert(client, Arc::clone(&route));
-            }
+        if packet.starts_with(&[0, 1]) {
+            let request = StunMessage::parse(packet).ok()?;
+            let (name, _) = request.split_username()?;
+            let route = self.routes.lock().unwrap().by_name.get(name)?.clone();
+            route.register(client, request);
             return Some(route);
         }
-        routes.by_client.get(&client).cloned()
+        self.routes.lock().unwrap().by_client.get(&client).cloned()
+    }
+
+    fn select(&self, route: &Arc<Route>, client: Peer) {
+        let mut routes = self.routes.lock().unwrap();
+        if !routes
+            .by_name
+            .get(&route.name)
+            .is_some_and(|it| Arc::ptr_eq(it, route))
+        {
+            return;
+        }
+        if let Some(before) = route.client.lock().unwrap().replace(client)
+            && let Entry::Occupied(entry) = routes.by_client.entry(before)
+            && Arc::ptr_eq(entry.get(), route)
+        {
+            entry.remove();
+        }
+        routes.by_client.insert(client, Arc::clone(route));
     }
 }
 
 impl Route {
+    fn register(&self, client: Peer, request: StunMessage<'_>) {
+        const MAX_CHECKS: usize = 32;
+        let transaction = request.trans_id();
+        let mut checks = self.checks.lock().unwrap();
+        if let Some(check) = checks
+            .iter_mut()
+            .find(|check| check.transaction == transaction)
+        {
+            if check.client == client {
+                check.pending = true;
+            }
+            return;
+        }
+        if checks.len() == MAX_CHECKS {
+            checks.pop_front();
+        }
+        checks.push_back(Check {
+            transaction,
+            client,
+            nominated: request.use_candidate(),
+            pending: true,
+        });
+    }
+
+    fn recipient(self: &Arc<Self>, forwarder: &Forwarder, packet: &[u8]) -> Option<Peer> {
+        if !packet.starts_with(&[1, 1]) && !packet.starts_with(&[1, 17]) {
+            return *self.client.lock().unwrap();
+        }
+        let reply = StunMessage::parse(packet).ok()?;
+        let (client, select) = {
+            let mut checks = self.checks.lock().unwrap();
+            let index = checks
+                .iter()
+                .position(|check| check.pending && check.transaction == reply.trans_id())?;
+            checks[index].pending = false;
+            let select = checks[index].nominated && reply.is_successful_binding_response();
+            if select {
+                // Older nominations may still get replies or be retransmitted.
+                for earlier in checks.iter_mut().take(index + 1) {
+                    earlier.nominated = false;
+                }
+            }
+            (checks[index].client, select)
+        };
+        if select {
+            forwarder.select(self, client);
+        }
+        Some(client)
+    }
+
     /// Passes on what the neighbor sends.
     async fn send_back(self: Arc<Self>, forwarder: Arc<Forwarder>) {
         let mut buffer = [0; MAX_DATAGRAM];
@@ -401,9 +475,8 @@ impl Route {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             };
-            let client = *self.client.lock().unwrap();
             let packet = &buffer[..length];
-            match client {
+            match self.recipient(&forwarder, packet) {
                 Some(Peer { address, tcp: true }) => forwarder.streams.send(packet, address),
                 Some(Peer { address, .. }) => {
                     let _ = forwarder.socket.try_send_to(packet, address);
@@ -435,45 +508,87 @@ fn candidate(line: &str) -> Option<Peer> {
     })
 }
 
-/// The name of the connection that a STUN binding request is for.
-fn stun_recipient(packet: &[u8]) -> Option<&str> {
-    const HEADER: usize = 20;
-    const BINDING_REQUEST: [u8; 2] = [0, 1];
-    const COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
-    const USERNAME: u16 = 6;
-    if packet.get(..2)? != BINDING_REQUEST || packet.get(4..8)? != COOKIE {
-        return None;
-    }
-    let mut attributes = packet.get(HEADER..)?;
-    loop {
-        let (kind, rest) = attributes.split_first_chunk::<2>()?;
-        let (length, rest) = rest.split_first_chunk::<2>()?;
-        let length = usize::from(u16::from_be_bytes(*length));
-        let value = rest.get(..length)?;
-        if u16::from_be_bytes(*kind) == USERNAME {
-            return std::str::from_utf8(value).ok()?.split(':').next();
-        }
-        attributes = rest.get(length.next_multiple_of(4)..)?;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn stun_requests_name_their_recipient() {
-        let mut packet = vec![0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42];
-        packet.extend([7; 12]);
-        packet.extend([0x80, 0x22, 0, 3, b'x', b'y', b'z', 0]);
-        packet.extend([0, 6, 0, 7]);
-        packet.extend(b"them:me\0");
-        assert_eq!(stun_recipient(&packet), Some("them"));
-        for length in 0..packet.len() - 1 {
-            assert_eq!(stun_recipient(&packet[..length]), None);
+    #[tokio::test]
+    async fn refuses_remote_plaintext_before_dialing() {
+        let err = dial("ws://example.invalid").await.unwrap_err();
+        assert!(err.to_string().contains("wss://"));
+        let config = Config {
+            neighbors: vec!["ws://example.invalid".into()],
+            address: Ipv4Addr::LOCALHOST.into(),
+            port: 0,
+        };
+        assert!(Gateway::start(config).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn simultaneous_checks_keep_their_return_paths() {
+        // Only the relay authenticates checks. Use dummy integrity bytes here.
+        fn packet(message: StunMessage<'_>) -> Vec<u8> {
+            let mut data = [0; 512];
+            let len = message
+                .to_bytes(Some(b"test"), &mut data, |_, _| [0; 20])
+                .unwrap();
+            data[..len].to_vec()
         }
-        packet[1] = 0x11;
-        assert_eq!(stun_recipient(&packet), None);
+        let gateway = Gateway::start(Config {
+            neighbors: vec![],
+            address: Ipv4Addr::LOCALHOST.into(),
+            port: 0,
+        })
+        .await
+        .unwrap();
+        let voice = &gateway.voice;
+        let answer = "a=ice-ufrag:them\r\na=candidate:1 1 udp 1 127.0.0.1 12345 typ host\r\n";
+        let (_, passage) = voice
+            .redirect(answer, Ipv4Addr::LOCALHOST.into())
+            .await
+            .unwrap();
+        let route = &passage.route;
+        let a = Peer {
+            address: "127.0.0.1:10000".parse().unwrap(),
+            tcp: false,
+        };
+        let b = Peer {
+            address: "127.0.0.1:10001".parse().unwrap(),
+            tcp: true,
+        };
+        let request = |id, nominate| {
+            packet(StunMessage::binding_request(
+                "them:me", id, true, 1, 1, nominate,
+            ))
+        };
+        let reply = |id| packet(StunMessage::binding_reply(id, a.address));
+        let first = TransId::new();
+        let other = TransId::new();
+        let check = request(first, true);
+        for length in 0..check.len() {
+            assert!(voice.route(a, &check[..length]).is_none());
+        }
+        assert!(voice.route(a, &check).is_some());
+        assert!(voice.route(b, &request(other, false)).is_some());
+        assert!(voice.route(a, b"media").is_none());
+        assert_eq!(route.recipient(voice, &reply(first)), Some(a));
+        assert_eq!(route.recipient(voice, &reply(other)), Some(b));
+        assert_eq!(route.recipient(voice, &reply(first)), None);
+        assert_eq!(route.recipient(voice, b"media"), Some(a));
+        assert!(voice.route(a, b"media").is_some());
+        assert!(voice.route(b, b"media").is_none());
+
+        let late = TransId::new();
+        let moved = TransId::new();
+        assert!(voice.route(a, &request(late, true)).is_some());
+        assert!(voice.route(b, &request(moved, true)).is_some());
+        assert_eq!(route.recipient(voice, &reply(moved)), Some(b));
+        assert_eq!(route.recipient(voice, &reply(late)), Some(a));
+        assert!(voice.route(a, &request(late, true)).is_some());
+        assert_eq!(route.recipient(voice, &reply(late)), Some(a));
+        assert_eq!(route.recipient(voice, b"media"), Some(b));
+        assert!(voice.route(a, b"media").is_none());
+        assert!(voice.route(b, b"media").is_some());
     }
 
     #[test]

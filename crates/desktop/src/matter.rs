@@ -174,12 +174,15 @@ impl BeamSpeak {
 
     /// Asks whether to go through with it.
     pub(crate) fn question(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let (act, Matter { name, .. }) = self.asking.as_ref()?;
+        let (act, Matter { name, text, .. }) = self.asking.as_ref()?;
         let (title, note) = match act {
             Act::Report => (
                 format!("Report {name}?"),
-                "The owners of this server will see what this is about, and who sent it. They \
-                 can answer you in private.",
+                if text.is_empty() {
+                    "The server and its owners will see your report and your name. They can answer you in private."
+                } else {
+                    "The server and its owners will see this message, your report and your name. They can answer you in private."
+                },
             ),
             Act::Delete => (
                 "Delete this message?".into(),

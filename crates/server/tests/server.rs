@@ -33,13 +33,18 @@ async fn start(config: Config) -> String {
 struct Client {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     id: String,
+    voice_id: u32,
 }
 
 impl Client {
     async fn connect(url: &str) -> Self {
         let (socket, _) = connect_async(url).await.unwrap();
         let id = String::new();
-        Self { socket, id }
+        Self {
+            socket,
+            id,
+            voice_id: 0,
+        }
     }
 
     async fn login(url: &str, identity: &Identity) -> Self {
@@ -47,7 +52,10 @@ impl Client {
         let hello = client.hello(identity).await;
         client.send(proof(url, identity, &hello)).await;
         match client.next().await {
-            Some(Body::SessionReady(ready)) => client.id = ready.participant_id,
+            Some(Body::SessionReady(ready)) => {
+                client.id = ready.participant_id;
+                client.voice_id = ready.voice_id;
+            }
             other => panic!("not logged in: {other:?}"),
         }
         client
@@ -183,6 +191,109 @@ fn subscribe(scope: &str) -> Body {
 fn text(scope: &str, text: &str) -> Body {
     let (scope, text) = (scope.into(), text.into());
     Body::TextPublish(pb::TextPublish { scope, text })
+}
+
+fn sealed(scope: &str, mentions: &[&str]) -> pb::SealedText {
+    pb::SealedText {
+        scope: scope.into(),
+        device: vec![1; 32].into(),
+        pass: vec![2; 64].into(),
+        session: vec![3; 32].into(),
+        keys: vec![pb::WrappedKey {
+            device: vec![4; 32].into(),
+            prekey: vec![5; 32].into(),
+            sealed: vec![6; 96].into(),
+        }],
+        message: vec![7; 128].into(),
+        mentions: mentions.iter().map(|s| s.to_string()).collect(),
+        signature: vec![8; 64].into(),
+        time_ms: 1,
+        archive_until_ms: u64::MAX,
+    }
+}
+
+#[tokio::test]
+async fn voice_keys_follow_membership_and_shares_have_one_recipient() {
+    let url = start(Config::default()).await;
+    let mut ann = Client::join(&url, "room").await;
+    let mut bob = Client::join(&url, "room").await;
+    let mut eve = Client::join(&url, "other").await;
+    assert_ne!(ann.voice_id, 0);
+    assert_ne!(ann.voice_id, bob.voice_id);
+    let key = pb::VoiceKey {
+        scope: "room".into(),
+        participant_id: ann.id.clone(),
+        voice_id: ann.voice_id,
+        device: vec![1; 32].into(),
+        key: vec![2; 32].into(),
+        signature: vec![3; 64].into(),
+        ..Default::default()
+    };
+    for bad in [
+        pb::VoiceKey {
+            voice_id: bob.voice_id,
+            ..key.clone()
+        },
+        pb::VoiceKey {
+            participant_id: bob.id.clone(),
+            ..key.clone()
+        },
+        pb::VoiceKey {
+            key: vec![1; 31].into(),
+            ..key.clone()
+        },
+    ] {
+        assert_eq!(
+            ann.request(Body::VoiceKey(bad)).await.unwrap_err(),
+            "invalid_voice_key"
+        );
+    }
+    ann.request(Body::VoiceKey(key.clone())).await.unwrap();
+    let receive = async |client: &mut Client| {
+        client
+            .until(|body| match body {
+                Body::VoiceKey(key) => Some(key),
+                _ => None,
+            })
+            .await
+    };
+    assert_eq!(receive(&mut bob).await, key);
+    let share = pb::VoiceShare {
+        scope: "room".into(),
+        participant_id: ann.id.clone(),
+        to: eve.id.clone(),
+        epoch: 1,
+        sealed: vec![4; 96].into(),
+        signature: vec![5; 64].into(),
+    };
+    assert_eq!(
+        ann.request(Body::VoiceShare(share.clone()))
+            .await
+            .unwrap_err(),
+        "not_in_scope"
+    );
+    eve.send(subscribe("room")).await;
+    assert_eq!(receive(&mut eve).await, key);
+    assert_eq!(
+        bob.request(Body::VoiceShare(share.clone()))
+            .await
+            .unwrap_err(),
+        "invalid_voice_share"
+    );
+    ann.request(Body::VoiceShare(share.clone())).await.unwrap();
+    let received = eve
+        .until(|body| match body {
+            Body::VoiceShare(share) => Some(share),
+            _ => None,
+        })
+        .await;
+    assert_eq!(received, share);
+    ann.request(text("room", "done")).await.unwrap();
+    bob.until(|body| {
+        assert!(!matches!(body, Body::VoiceShare(_)));
+        matches!(body, Body::TextEvent(_)).then_some(())
+    })
+    .await;
 }
 
 fn publish_voice(scope: &str, stream_id: &str) -> Body {
@@ -808,8 +919,13 @@ async fn utterances_reach_whoever_would_hear_them() {
     let utterance = Body::UtterancePublish(pb::UtterancePublish {
         scope: "world".into(),
         utterance_id: 9,
-        text: "psst".into(),
+        text: String::new(),
         spoken: true,
+        caption: Some(pb::SealedCaption {
+            sequence: 1,
+            signature: vec![1; 64].into(),
+            ciphertext: vec![2; 44].into(),
+        }),
     });
     speaker.request(utterance).await.unwrap();
     speaker.send(text("world", "end")).await;
@@ -825,7 +941,8 @@ async fn utterances_reach_whoever_would_hear_them() {
         assert_eq!(uttered.is_some(), heard);
         if let Some(event) = uttered {
             assert_eq!(event.participant_id, speaker.id);
-            assert_eq!((event.text.as_str(), event.spoken), ("psst", true));
+            assert!(event.text.is_empty() && event.spoken);
+            assert_eq!(event.caption.unwrap().ciphertext, vec![2; 44]);
         }
     }
 }
@@ -1262,12 +1379,70 @@ async fn people_write_to_each_other_and_mention_each_other() {
 
     // It reaches Bob although he has not entered. Eve does not hear of it even
     // though it mentions her.
-    ann.request(text(scope, "psst, not @Eve")).await.unwrap();
+    assert_eq!(
+        ann.request(text(scope, "psst")).await.unwrap_err(),
+        "encryption_required"
+    );
+    assert_eq!(
+        eve.request(Body::SealedText(sealed(scope, &[])))
+            .await
+            .unwrap_err(),
+        "not_subscribed"
+    );
+    let mut huge = sealed(scope, &[]);
+    huge.keys[0].sealed = vec![1; 512].into();
+    huge.keys = vec![huge.keys[0].clone(); 380];
+    for bad in [
+        sealed(scope, &["bob", "Bob"]),
+        sealed(scope, &["@bob"]),
+        huge,
+    ] {
+        assert_eq!(
+            ann.request(Body::SealedText(bad)).await.unwrap_err(),
+            "invalid_sealed_text"
+        );
+    }
+    let mut temporary = sealed(scope, &[]);
+    temporary.archive_until_ms = 0;
+    assert_eq!(
+        ann.request(Body::SealedText(temporary)).await.unwrap_err(),
+        "keep_changed"
+    );
+    ann.request(Body::KeepPublish(pb::KeepPublish {
+        scope: scope.into(),
+        keep: true,
+        seconds: 86400,
+    }))
+    .await
+    .unwrap();
+    let mut private = sealed(scope, &["Eve", "Bob"]);
+    private.time_ms = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    private.archive_until_ms = private.time_ms + 86_400_000 + 900_000;
+    ann.request(Body::SealedText(private.clone()))
+        .await
+        .unwrap();
     let heard = bob.text().await;
+    assert_eq!(heard.sealed.as_deref(), Some(&private));
+    assert!(heard.text.is_empty());
+    let mentioned = bob.text().await;
+    assert_eq!(mentioned.scope, bob_ready.inbox);
+    assert_eq!(mentioned.origin, scope);
+    assert_eq!(mentioned.sealed, heard.sealed);
+    assert_eq!(mentioned.expires_ms, heard.expires_ms);
+    assert!(mentioned.expires_ms as u64 <= private.archive_until_ms);
     assert_eq!((&*heard.scope, &*heard.handle), (scope, "Ann"));
     assert!(heard.number > 0 && heard.expires_ms > 0);
 
     ann.request(subscribe("lobby")).await.unwrap();
+    assert_eq!(
+        ann.request(Body::SealedText(sealed("lobby", &[])))
+            .await
+            .unwrap_err(),
+        "not_allowed"
+    );
     ann.request(text("lobby", "@bob/eve, @bob and @eve, and @Ann, look"))
         .await
         .unwrap();
@@ -1330,7 +1505,10 @@ async fn people_write_to_each_other_and_mention_each_other() {
     bob.request(subscribe(scope)).await.unwrap();
     assert_eq!(history(&mut bob, scope).await, [heard]);
     bob.request(subscribe(&bob_ready.inbox)).await.unwrap();
-    assert_eq!(history(&mut bob, &bob_ready.inbox).await, [copy, next]);
+    assert_eq!(
+        history(&mut bob, &bob_ready.inbox).await,
+        [mentioned, copy, next]
+    );
     assert_eq!(
         bob.request(text(&bob_ready.inbox, "me")).await.unwrap_err(),
         "not_allowed"
@@ -1343,6 +1521,29 @@ async fn people_write_to_each_other_and_mention_each_other() {
     };
     bob.request(Body::KeepPublish(forget)).await.unwrap();
     assert!(history(&mut bob, scope).await.is_empty());
+    assert_eq!(
+        bob.request(Body::SealedText(sealed(scope, &[])))
+            .await
+            .unwrap_err(),
+        "keep_changed"
+    );
+
+    let (mut ann, _) = login(&url, 1, "Ann").await;
+    let (mut eve, _) = login(&url, 3, "Eve").await;
+    bob.send(open(&["Ann", "Eve"])).await;
+    let group = direct(&mut bob).await;
+    acked(&mut bob).await;
+    assert_eq!(group.people.len(), 3);
+    bob.request(subscribe(&group.scope)).await.unwrap();
+    let refused = bob.request(text(&group.scope, "plaintext")).await;
+    assert_eq!(refused.unwrap_err(), "encryption_required");
+    let message = sealed(&group.scope, &[]);
+    bob.request(Body::SealedText(message.clone()))
+        .await
+        .unwrap();
+    let event = ann.text().await;
+    assert_eq!(event.sealed.as_deref(), Some(&message));
+    assert_eq!(event, eve.text().await);
 }
 
 /// An agent that speaks just enough HTTP.
@@ -2113,6 +2314,7 @@ async fn agents_walk_around_in_the_tower() {
             utterance_id: 9,
             text: "hi scout".into(),
             spoken: false,
+            caption: None,
         };
         ann.request(Body::UtterancePublish(utterance))
             .await
@@ -2221,6 +2423,77 @@ fn keep_in(scope: &str) -> Body {
         keep: true,
         seconds: 0,
     })
+}
+
+#[tokio::test]
+async fn a_renewed_name_reaches_the_conversation_and_the_call() {
+    let issuer = Issuer::from_seed([5; 32]);
+    let url = start(with_agents(&issuer, Store::memory().unwrap())).await;
+    let mut bob = Person::arrive(&issuer, &url, 2, "Bob").await;
+    let identity = Identity::generate().unwrap();
+    let expires = SystemTime::now() + Duration::from_secs(60);
+    let pass = |name: &str| {
+        issuer.issue(
+            identity.public_key(),
+            Some(([1; 32], name)),
+            &[&url],
+            expires,
+        )
+    };
+    let mut ann = Client::connect(&url).await;
+    let hello = ann.hello(&identity).await;
+    ann.send(proof_with_pass(&url, &identity, &hello, &pass("Ann")))
+        .await;
+    let Some(Body::SessionReady(ready)) = ann.next().await else {
+        panic!()
+    };
+    ann.request(Body::DirectOpen(pb::DirectOpen {
+        people: vec!["Bob".into()],
+    }))
+    .await
+    .unwrap();
+    let room = bob
+        .client
+        .until(|body| match body {
+            Body::Direct(direct) => Some(direct.scope),
+            _ => None,
+        })
+        .await;
+    ann.request(subscribe(&room)).await.unwrap();
+    bob.client.request(subscribe(&room)).await.unwrap();
+    ann.request(publish_voice(&room, "talk")).await.unwrap();
+    ann.request(Body::PassRenewal(pb::PassRenewal {
+        pass: pass("Anna").into(),
+    }))
+    .await
+    .unwrap();
+    let refreshed = bob
+        .client
+        .until(|body| match body {
+            Body::Direct(direct) if direct.scope == room => Some(direct.people),
+            _ => None,
+        })
+        .await;
+    assert!(
+        refreshed
+            .iter()
+            .any(|it| it.handle == "Anna" && it.user == ready.user)
+    );
+    let presence = bob.client.presence().await;
+    assert_eq!(presence.participant_id, ready.participant_id);
+    assert_eq!(presence.handle, "Anna");
+    let call = bob
+        .client
+        .until(|body| match body {
+            Body::DirectCall(call) => Some(call),
+            _ => None,
+        })
+        .await;
+    assert_eq!(call.talking, ["Anna"]);
+    ann.request(Body::SealedText(sealed(&room, &[])))
+        .await
+        .unwrap();
+    assert_eq!(bob.hears().await.handle, "Anna");
 }
 
 #[tokio::test]
@@ -2337,6 +2610,52 @@ async fn people_erase_report_and_block() {
     assert!(ann.blocks(bob.user, false).await.is_empty());
     assert!(other.block_list().await.is_empty());
     bob.client.request(open("Ann")).await.unwrap();
+    let scope = ann
+        .client
+        .until(|body| match body {
+            Body::Direct(direct) => Some(direct.scope),
+            _ => None,
+        })
+        .await;
+    bob.client.request(subscribe(&scope)).await.unwrap();
+    ann.client.request(subscribe(&scope)).await.unwrap();
+    bob.client
+        .request(Body::SealedText(sealed(&scope, &["Ann"])))
+        .await
+        .unwrap();
+    let original = ann.hears().await;
+    let mention = ann.hears().await;
+    assert_eq!(mention.origin, scope);
+    assert_eq!(mention.event_id, original.event_id);
+    ann.client
+        .request(Body::Report(pb::Report {
+            scope: scope.clone(),
+            number: original.number,
+            text: "selected quote".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    let report = owner
+        .client
+        .until(|body| match body {
+            Body::TextEvent(event) if event.scope == told.scope => Some(event),
+            _ => None,
+        })
+        .await;
+    assert_eq!(
+        report.text,
+        "Report about @Bob in a private conversation\n\nThey said, according to this report:\n\n> selected quote"
+    );
+    bob.client
+        .request(erase(&scope, original.number))
+        .await
+        .unwrap();
+    for expected in [original, mention] {
+        let gone = ann.hears().await;
+        assert_eq!((gone.scope, gone.number), (expected.scope, expected.number));
+        assert!(gone.erased && gone.sealed.is_none());
+    }
 }
 
 #[tokio::test]

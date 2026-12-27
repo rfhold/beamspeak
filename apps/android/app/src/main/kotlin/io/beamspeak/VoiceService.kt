@@ -29,6 +29,10 @@ class VoiceService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (app.screen == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         val phone = app.phone
         val voice = app.screen?.voice
         when (intent?.action) {

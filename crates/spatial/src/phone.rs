@@ -314,6 +314,7 @@ enum Content {
     Chat {
         title: String,
         note: String,
+        tower_voice: bool,
         talk: &'static str,
         version: u64,
     },
@@ -372,14 +373,17 @@ fn content(
             let online = shown.is_some_and(|it| it.is_online());
             Content::Chat {
                 title: direct.map(|it| it.name()).unwrap_or_default(),
+                tower_voice: state.in_voice && shown.is_some_and(|it| it.can_call() || it.in_voice),
                 note: match shown {
-                    Some(it) if in_call => it.voice_summary(),
                     Some(it) if !online => it.status.label().into(),
-                    _ if ringing => "Waiting for you in a call".into(),
-                    _ => String::new(),
+                    Some(it) if in_call => format!("{} · {}", it.voice_summary(), it.privacy()),
+                    Some(it) if ringing => format!("Call · {}", it.privacy()),
+                    Some(it) => it.privacy().into(),
+                    None => String::new(),
                 },
                 talk: match (in_call, ringing) {
                     (true, _) => "Hang up",
+                    _ if !shown.is_some_and(|it| it.can_call()) => "",
                     (false, true) => "Join call",
                     (false, false) => "Call",
                 },
@@ -432,9 +436,27 @@ fn show(
             words(screen, note, SYSTEM, &fonts);
         }
         Content::Chat {
-            title, note, talk, ..
+            title,
+            note,
+            tower_voice,
+            talk,
+            ..
         } => {
-            heading(screen, title, note, Some(talk), &fonts);
+            heading(
+                screen,
+                title,
+                note,
+                (!talk.is_empty()).then_some(talk),
+                &fonts,
+            );
+            if *tower_voice {
+                words(
+                    screen,
+                    "Leave tower voice for a private call.",
+                    SYSTEM,
+                    &fonts,
+                );
+            }
             let View::Chat(scope) = &phone.view else {
                 return;
             };

@@ -12,14 +12,11 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 
 class MainActivity : ComponentActivity() {
-    /** Someone who has to agree to a speech recognition that is online. */
-    private var asking by mutableStateOf<Recognition.Chosen?>(null)
-    private val permission = registerForActivityResult(RequestMultiplePermissions()) { app.phone.joinVoice() }
+    private val permission = registerForActivityResult(RequestMultiplePermissions()) {
+        if (app.screen != null) app.phone.joinVoice()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -28,16 +25,10 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) take(intent)
         setContent {
             Look {
-                val screen = app.screen ?: return@Look
-                if (screen.connected) Conversation(screen, app.log, app.phone, this)
+                val screen = app.screen
+                if (screen == null) LockedProfile { app.openProfile() }
+                else if (screen.connected) Conversation(screen, app.log, app.phone, this)
                 else Welcome(screen, app.phone)
-                asking?.let { chosen ->
-                    Consent(chosen, { asking = null }) {
-                        asking = null
-                        app.speech.trust(chosen)
-                        app.phone.setCaptions(true)
-                    }
-                }
             }
         }
     }
@@ -49,7 +40,7 @@ class MainActivity : ComponentActivity() {
 
     private fun take(intent: Intent?) {
         val address = intent?.data?.toString() ?: return
-        app.phone.signedIn(address)
+        if (app.screen != null) app.phone.signedIn(address)
     }
 
     fun signIn() {
@@ -74,7 +65,6 @@ class MainActivity : ComponentActivity() {
         when {
             !on -> app.phone.setCaptions(false)
             recognition is Recognition.Missing -> tell("No captions: ${recognition.reason}.")
-            app.speech.needsConsent(recognition) -> asking = recognition as Recognition.Chosen
             else -> app.phone.setCaptions(true)
         }
     }
