@@ -4,8 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use beamspeak_core::{
-    Chat, Direct, Entry, Identity, Keep, Limit, Member, OpenInvite, Person, Roster, Session, State,
-    Status, Talk,
+    Channel, ChannelAccess, Chat, Contact, Contacts, Direct, Entry, Identity, Inviting, Keep,
+    Limit, Member, OpenInvite, Person, Preview, Roster, Session, State, Status, Talk,
 };
 use beamspeak_desktop::{Icons, Start, Update};
 use beamspeak_tower::Layout;
@@ -67,34 +67,79 @@ fn main() -> gpui_kit::Result<()> {
         members: Default::default(),
         ..quiet.clone()
     };
-    let person = |user: u8, name: &str, present| Person {
+    let person = |user: u8, name: &str| Person {
         user: [user; 32],
         name: name.into(),
         is_owner: user == 0,
         is_me: user == 0,
-        present,
+        ..Default::default()
     };
     let invite = |code: &str, expires_ms, people| OpenInvite {
         code: code.into(),
         link: format!("https://example.com/#invite={code}"),
         expires_ms,
         people,
+        ..Default::default()
     };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     let week = now.as_millis() as u64 + 7 * 24 * 60 * 60 * 1000;
     let invites = vec![invite("5b1c09d7e2", week, 12), invite("a94f7e03bb", 1, 1)];
     let owner = State {
         can_invite: true,
+        can_manage: true,
+        is_owner: true,
         invite: Some(invites[0].clone()),
         roster: Some(Roster {
-            people: vec![
-                person(0, "Robin", true),
-                person(1, "Ann", true),
-                person(2, "Zoe", false),
-            ],
-            invites,
+            people: vec![person(0, "Robin"), person(1, "Ann"), person(2, "Zoe")],
+            invites: invites.clone(),
+            inviting: Inviting::Selected([[1; 32]].into()),
         }),
         ..state.clone()
+    };
+    let access = State {
+        invite: None,
+        access: Some(ChannelAccess {
+            name: "lobby".into(),
+            private: true,
+            inviting: Inviting::Selected([[2; 32]].into()),
+            people: vec![person(2, "Zoe")],
+            invites: invites[1..].to_vec(),
+        }),
+        ..owner.clone()
+    };
+    let contact = |user: u8, handle: &str, online| Contact {
+        account: [user; 32],
+        handle: handle.into(),
+        online,
+    };
+    let contacts = State {
+        channel: String::new(),
+        accounts: "https://accounts.example.com".into(),
+        contacts: Contacts {
+            known: true,
+            people: vec![contact(1, "Ann", true), contact(2, "Zoe", false)],
+            asking: vec![contact(3, "Zack", false)],
+            asked: vec![contact(4, "Kim", false)],
+            link: "https://accounts.example.com/#contact=0123456789".into(),
+            shares_status: true,
+            ..Default::default()
+        },
+        tip: Some("@Eve is not one of your contacts".into()),
+        ..quiet.clone()
+    };
+    let invited = State {
+        channel: String::new(),
+        channels: Vec::new(),
+        has_directs: false,
+        status: Status::Refused("accept the invite first".into()),
+        preview: Some(Preview {
+            code: "ch-1".into(),
+            channel: "den".into(),
+            history: false,
+            known: false,
+            guest: true,
+        }),
+        ..quiet.clone()
     };
     let there = State {
         server: THERE.into(),
@@ -109,6 +154,9 @@ fn main() -> gpui_kit::Result<()> {
         ("options", 1080., Some(state.clone())),
         ("mentions", 1080., Some(state.clone())),
         ("private", 1080., Some(state.clone())),
+        ("contacts", 1080., Some(contacts)),
+        ("invited", 1080., Some(invited)),
+        ("access", 1080., Some(access)),
         ("offline", 640., Some(offline)),
         ("members", 1080., Some(owner.clone())),
         (
@@ -151,6 +199,18 @@ fn state() -> State {
         status: Status::Online,
         channel: "lobby".into(),
         handle: "Robin".into(),
+        channels: [
+            ("lobby", false),
+            ("general", false),
+            ("music", false),
+            ("den", true),
+        ]
+        .map(|(name, private)| Channel {
+            name: name.into(),
+            private,
+            ..Default::default()
+        })
+        .into(),
         mentioned: ["music".to_string()].into(),
         writers: ["Zoe", "Robin/helper", "Zack"].map(String::from).into(),
         has_directs: true,
@@ -199,7 +259,6 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
         connect: state.is_some(),
         direct_voice: false,
         has_3d: true,
-        channels: ["lobby", "general", "music"].map(Into::into).into(),
     };
     cx.update(|cx| beamspeak_desktop::open(cx, start, commands, receiver));
     cx.run_until_parked();
@@ -288,10 +347,10 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
         })?;
     }
     if managing {
-        let page = if path.ends_with("servers.png") {
-            "servers"
-        } else {
-            "members"
+        let page = match path.file_stem().and_then(|it| it.to_str()) {
+            Some("servers") => "servers",
+            Some("access") => "access",
+            _ => "members",
         };
         cx.run_until_parked();
         cx.update_window(window, |_, window, cx| window.click(page, cx))?;

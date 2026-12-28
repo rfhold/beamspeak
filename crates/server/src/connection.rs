@@ -21,11 +21,12 @@ use tokio_tungstenite::{WebSocketStream, accept_async_with_config};
 use uuid::Uuid;
 
 use crate::Shared;
+use crate::access::Standing;
+use crate::consent;
 use crate::gateway::Tunnel;
 use crate::history::{self, Keep};
 use crate::hub::{Hub, Member, Outbox, Queues, encode};
-use crate::members::Open;
-use crate::people::{People, Principal, is_private};
+use crate::people::{DIRECT, People, Principal, is_private};
 use crate::talk::{Talker, check_text, or_unsaved};
 use crate::trust::Admitted;
 
@@ -234,7 +235,10 @@ async fn login(
         expires,
     } = shared
         .config
-        .admit(&key, &proof.address, &proof.pass, &proof.invite)
+        .trust
+        .admit(&key, &proof.address, &proof.pass)?;
+    let problem = shared
+        .let_in(&user, &proof.invite, proof.accept_invite, outbox)
         .await?;
     let mut handle = String::new();
     let mut renamed = false;
@@ -253,6 +257,12 @@ async fn login(
         false => Principal::person(user).inbox(),
     };
 
+    let discoverable = match &shared.directory {
+        Some(directory) => or_unsaved(directory.is_findable(&user).await)?,
+        None => false,
+    };
+    let standing = shared.standing(&user);
+    let is_owner = standing == Standing::Owner;
     let id = Uuid::new_v4().to_string();
     let voice_id = shared.last_voice_id.fetch_add(1, Ordering::Relaxed) + 1;
     let ready = pb::SessionReady {
@@ -261,26 +271,29 @@ async fn login(
         session_id: Uuid::new_v4().to_string(),
         ice_servers: shared.config.ice_servers.clone(),
         relayed_voices: shared.voices,
-        can_invite: shared.config.members.is_some() && shared.config.is_owner(&user),
         user: user.to_vec().into(),
         handle: handle.clone(),
         inbox,
-        is_owner: shared.config.is_owner(&user),
+        is_owner,
+        can_manage: shared.config.members.is_some() && is_owner,
+        discoverable,
     };
     outbox.send(request_id, Body::SessionReady(ready));
     let mut member = Member::new(id, user, voice_id, outbox.clone());
     member.handle = handle;
-    let is_owner = shared.config.is_owner(&user);
     let talker = Talker { member, shared };
     if renamed {
         talker.refresh_handles().await?;
     }
-    talker
-        .shared
-        .hub
-        .lock()
-        .unwrap()
-        .connect(&talker.member, is_owner);
+    {
+        let mut hub = talker.shared.hub.lock().unwrap();
+        hub.connect(&talker.member, standing);
+        let list = talker.shared.channel_list(&hub, &user);
+        outbox.send(0, Body::ChannelList(list));
+    }
+    if let Some(problem) = problem {
+        outbox.send(0, problem.into());
+    }
     match talker.block_list().await {
         Ok(Some(list)) => outbox.send(0, Body::BlockList(list)),
         Ok(None) => {}
@@ -351,7 +364,8 @@ impl Client {
             let request = tokio::select! {
                 request = inbox.next() => request?,
                 _ = check.tick() => {
-                    if self.talker.shared.config.is_welcome(&self.talker.member.user) {
+                    if self.talker.shared.is_welcome(&self.talker.member.user) {
+                        self.tidy();
                         continue;
                     }
                     return refuse("removed", "you are no longer a member of this server");
@@ -386,8 +400,8 @@ impl Client {
                 self.tunnels.remove(&tunnel);
             }
             Body::PassRenewal(pb::PassRenewal { pass }) => {
-                let config = &self.talker.shared.config;
-                let admitted = config.admit(&self.key, &self.address, &pass, "").await?;
+                let trust = &self.talker.shared.config.trust;
+                let admitted = trust.admit(&self.key, &self.address, &pass)?;
                 if admitted.user != self.talker.member.user {
                     return refuse("other_user", "that pass belongs to another account");
                 }
@@ -409,10 +423,32 @@ impl Client {
                 }
                 self.expires = admitted.expires;
             }
-            Body::InviteCreate(pb::InviteCreate { people }) => self.invite(people).await?,
-            Body::InviteCancel(pb::InviteCancel { code }) => self.cancel_invite(&code).await?,
-            Body::MemberRemove(pb::MemberRemove { user }) => self.remove(&user).await?,
-            Body::MembersRequest(_) => self.list_members()?,
+            Body::InviteCreate(request) => self.talker.invite(request).await?,
+            Body::InviteCancel(pb::InviteCancel { code }) => {
+                self.talker.cancel_invite(&code).await?;
+            }
+            Body::InvitePolicySet(pb::InvitePolicySet { policy }) => {
+                self.talker.set_inviting(policy).await?;
+            }
+            Body::InviteLook(pb::InviteLook { code }) => {
+                let Talker { member, shared } = &self.talker;
+                let preview = shared.preview(&member.user, &code)?;
+                member.outbox.send(0, Body::InvitePreview(preview));
+            }
+            Body::InviteAccept(pb::InviteAccept { code }) => {
+                let Talker { member, shared } = &self.talker;
+                shared.accept_invite(&member.user, &code).await?;
+            }
+            Body::MemberRemove(pb::MemberRemove { user }) => self.talker.remove(&user).await?,
+            Body::MembersRequest(_) => self.talker.list_members().await?,
+            Body::ChannelSet(update) => self.talker.set_channel(update).await?,
+            Body::ChannelAccessRequest(pb::ChannelAccessRequest { name }) => {
+                self.talker.show_channel(&name).await?;
+            }
+            Body::ChannelRevoke(pb::ChannelRevoke { name, user }) => {
+                self.talker.revoke(&name, &user).await?;
+                self.tidy();
+            }
             Body::Profile(profile) => {
                 self.publish(Body::Profile(profile))?;
                 if let Some(members) = &self.talker.shared.config.members {
@@ -432,19 +468,27 @@ impl Client {
             }
             Body::Subscribe(pb::Subscribe { scope, .. }) => self.enter(scope).await?,
             Body::TextPublish(pb::TextPublish { scope, text }) => {
-                if !self.scopes.contains(&scope) {
-                    return refuse("not_in_scope", "subscribe to that scope first");
-                }
+                self.check_there(&scope)?;
                 self.talker.say(&scope, text).await?;
             }
             Body::SealedText(sealed) => {
                 self.check_there(&sealed.scope)?;
                 self.talker.say_sealed(sealed).await?;
             }
-            Body::DirectOpen(pb::DirectOpen { people }) => {
-                let direct = self.talker.open_direct(&people).await?;
+            Body::DirectOpen(pb::DirectOpen { people, consent }) => {
+                let opened = self.talker.open_direct(&people, &consent, &self.address);
+                let direct = opened.await?;
                 self.talker.member.outbox.send(0, Body::Direct(direct));
             }
+            Body::DirectConsent(pb::DirectConsent { scope, consent }) => {
+                let renewed = self.talker.renew_consent(&scope, &consent, &self.address);
+                renewed.await?;
+            }
+            Body::ContactEnd(pb::ContactEnd { user }) => {
+                self.talker.end_contact(&parse_user(&user)?).await?;
+            }
+            Body::Discoverable(pb::Discoverable { on }) => self.talker.set_discoverable(on).await?,
+            Body::PeopleSearch(pb::PeopleSearch { text }) => self.talker.search(&text).await?,
             Body::DirectsRequest(_) => {
                 let directs = self.talker.directs().await?;
                 let hub = self.talker.shared.hub.lock().unwrap();
@@ -518,6 +562,9 @@ impl Client {
                 if !is_finite(&update) {
                     return refuse("invalid_pose", "a pose needs finite numbers");
                 }
+                if is_private(&update.scope) {
+                    return refuse("not_allowed", "there is no tower in there");
+                }
                 hub.update_pose(id, update)?;
                 self.place(hub);
                 Ok(())
@@ -531,6 +578,10 @@ impl Client {
                 check_name(&stream_id)?;
                 if volume.is_some_and(|volume| !(0.0..=1.0).contains(&volume)) {
                     return refuse("invalid_volume", "volume goes from 0 to 1");
+                }
+                if !self.may_talk(&scope) {
+                    let message = "you can only talk to contacts in private";
+                    return refuse("contact_required", message);
                 }
                 hub.start_voice(&scope, id, stream_id, volume, muted)?;
                 let previous = self.voice_scope.replace(scope.clone());
@@ -594,13 +645,14 @@ impl Client {
 /// Channels and what is said there.
 impl Client {
     async fn enter(&mut self, scope: String) -> Result<(), Refusal> {
+        self.tidy();
         if self.scopes.contains(&scope) {
             return Ok(());
         }
         if self.scopes.len() == MAX_SCOPES {
             return refuse("too_many_scopes", "leave another scope first");
         }
-        self.talker.check_entry(&scope).await?;
+        let since = self.talker.entry(&scope).await?;
         if is_private(&scope) {
             let people = self.talker.people(&scope).await?;
             self.people.insert(scope.clone(), people);
@@ -611,16 +663,51 @@ impl Client {
         let shared = &self.talker.shared;
         let is_owner = shared.config.is_owner(&self.talker.member.user);
         let member = self.talker.member.clone();
-        shared.hub.lock().unwrap().join(&scope, member, is_owner);
+        {
+            let mut hub = shared.hub.lock().unwrap();
+            // Or they could slip in while everyone else is shown out.
+            if !is_private(&scope) && shared.since(&member.user, &scope).is_none() {
+                return refuse("not_allowed", "you need an invite to that channel");
+            }
+            hub.join(&scope, member, is_owner);
+        }
         if let Some(history) = &mut history {
-            let event = pb::KeepEvent {
-                writable: is_owner || is_private(&scope),
-                ..describe_keep(&scope, history)
-            };
+            let mut event = describe_keep(&scope, history);
+            event.writable = is_owner || is_private(&scope);
+            if event.newest < since {
+                event.newest = 0;
+            }
             self.talker.member.outbox.send(0, Body::KeepEvent(event));
         }
         self.scopes.insert(scope);
         Ok(())
+    }
+
+    /// Whether everyone in a conversation still accepts the others, if it is one.
+    fn may_talk(&self, scope: &str) -> bool {
+        let consents = &self.talker.shared.consents;
+        let people = self.people.get(scope).filter(|_| scope.starts_with(DIRECT));
+        let accounts = people.map_or(0, |it| consent::accounts(it).len());
+        accounts < 2 || consents.has(scope, now_ms() as u64)
+    }
+
+    /// Notices where they may no longer be.
+    fn tidy(&mut self) {
+        let shared = Arc::clone(&self.talker.shared);
+        let mut hub = shared.hub.lock().unwrap();
+        let id = &self.talker.member.id;
+        let voice_scope = self.voice_scope.clone();
+        if let Some(scope) = voice_scope.as_ref().filter(|it| !self.may_talk(it)) {
+            hub.evict(scope, |it| it.id != *id);
+        }
+        self.scopes.retain(|it| hub.is_in(it, id));
+        let is_out = |scope: &String| !self.scopes.contains(scope);
+        if let Some(scope) = voice_scope.filter(is_out) {
+            self.voice_scope = None;
+            self.tell_call(&hub, &scope);
+            drop(hub);
+            shared.silence(vec![self.talker.member.voice_id]);
+        }
     }
 
     /// Tells the people of a conversation who is in voice there.
@@ -644,8 +731,9 @@ impl Client {
             before,
         } = request;
         self.check_there(&scope)?;
+        let since = self.talker.entry(&scope).await?;
         let (messages, more) = match self.talker.history(&scope).await? {
-            Some(mut history) => or_unsaved(history.page(after, before, now_ms()).await)?,
+            Some(mut history) => or_unsaved(history.page(since, after, before, now_ms()).await)?,
             None => (Vec::new(), false),
         };
         let history = pb::History {
@@ -670,92 +758,18 @@ pub fn describe_keep(scope: &str, history: &mut history::Open) -> pb::KeepEvent 
 }
 
 impl Client {
-    /// The members, for an owner to change.
-    fn members(&self) -> Result<&crate::Members, Refusal> {
-        let config = &self.talker.shared.config;
-        match &config.members {
-            None => refuse("not_allowed", "anyone may join this server"),
-            Some(_) if !config.is_owner(&self.talker.member.user) => {
-                refuse("not_allowed", "only the server's owners may do that")
-            }
-            Some(members) => Ok(members),
-        }
-    }
-
-    /// Their connections end by themselves, at the next check.
-    async fn remove(&self, user: &[u8]) -> Result<(), Refusal> {
-        let members = self.members()?;
-        let user = parse_user(user)?;
-        if self.talker.shared.config.is_owner(&user) {
-            return refuse("not_allowed", "owners cannot be removed");
-        }
-        match members.remove(&user, SystemTime::now()).await {
-            Ok(()) => Ok(()),
-            Err(err) => refuse("not_removed", err.to_string()),
-        }
-    }
-
-    async fn invite(&self, people: u32) -> Result<(), Refusal> {
-        let made = self.members()?.invite(people.max(1), SystemTime::now());
-        match made.await {
-            Ok(invite) => {
-                self.talker
-                    .member
-                    .outbox
-                    .send(0, Body::Invite(describe(invite)));
-                Ok(())
-            }
-            Err(err) => refuse("no_invite", err.to_string()),
-        }
-    }
-
-    async fn cancel_invite(&self, code: &str) -> Result<(), Refusal> {
-        match self.members()?.cancel(code, SystemTime::now()).await {
-            Ok(()) => Ok(()),
-            Err(err) => refuse("not_cancelled", err.to_string()),
-        }
-    }
-
-    fn list_members(&self) -> Result<(), Refusal> {
-        let list = self.members()?;
-        let present = self.talker.shared.hub.lock().unwrap().users();
-        let (members, mut owners) = list.users();
-        for owner in &self.talker.shared.config.owners {
-            owners.entry(*owner).or_default();
-        }
-        let members = members
-            .into_iter()
-            .filter(|(it, _)| !owners.contains_key(it));
-        let members: Vec<_> = members.map(|(user, alias)| (user, alias, false)).collect();
-        let owners = owners.into_iter().map(|(user, alias)| (user, alias, true));
-        let describe_user = |(user, alias, owner): ([u8; 32], String, bool)| {
-            let now = present.get(&user);
-            pb::ServerMember {
-                user: user.to_vec().into(),
-                alias: now.filter(|it| !it.is_empty()).cloned().unwrap_or(alias),
-                owner,
-                present: now.is_some(),
-            }
-        };
-        let list = pb::MemberList {
-            members: owners.chain(members).map(describe_user).collect(),
-            invites: list
-                .invites(SystemTime::now())
-                .into_iter()
-                .map(describe)
-                .collect(),
-        };
-        self.talker.member.outbox.send(0, Body::MemberList(list));
-        Ok(())
-    }
-
     /// Connects to another server for the client.
     fn open_tunnel(&mut self, tunnel: u32, url: &str) {
         self.tunnels.retain(|_, tunnel| tunnel.is_open());
         if self.tunnels.len() == MAX_TUNNELS {
             return self.refuse_tunnel(tunnel, "too many connections to other servers");
         }
-        let gateway = self.talker.shared.gateway.as_ref();
+        let Talker { member, shared } = &self.talker;
+        let is_guest = shared.standing(&member.user) == Standing::Outsider;
+        if is_guest && !shared.config.is_here(url) {
+            return self.refuse_tunnel(tunnel, "guests of a channel cannot go on from here");
+        }
+        let gateway = shared.gateway.as_ref();
         let outbox = self.talker.member.outbox.clone();
         match gateway.and_then(|gateway| gateway.open(tunnel, url, outbox)) {
             Some(opened) => drop(self.tunnels.insert(tunnel, opened)),
@@ -889,17 +903,5 @@ impl RateLimiter {
             self.allowance -= 1.0;
         }
         allowed
-    }
-}
-
-fn describe(invite: Open) -> pb::Invite {
-    let expires = invite
-        .expires
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    pb::Invite {
-        code: invite.code,
-        expires_ms: expires.as_millis() as u64,
-        people: invite.people,
     }
 }

@@ -17,6 +17,7 @@ use tokio::time::{MissedTickBehavior, interval};
 
 use super::place::{Place, describe_time};
 use crate::Shared;
+use crate::access::Standing;
 use crate::agents::{Listening, News, listen};
 use crate::connection::{Refusal, now_ms, refuse};
 use crate::hub::Member;
@@ -199,7 +200,9 @@ impl Bodies {
 
 /// Puts an agent on the lift, unless it is in the tower already.
 pub fn enter(shared: &Arc<Shared>, member: &Member) -> Result<(), Refusal> {
-    let Some(scene) = Scene::new(shared) else {
+    // Guests of a channel do not learn of it.
+    let is_guest = shared.standing(&member.user) == Standing::Outsider;
+    let Some(scene) = Scene::new(shared).filter(|_| !is_guest) else {
         return refuse("no_tower", "this server has no tower");
     };
     let principal = member.principal();
@@ -266,7 +269,8 @@ async fn live(shared: Arc<Shared>, body: Weak<Mutex<Body>>, mut news: broadcast:
         };
         let (ride, id) = {
             let mut body = body.lock().unwrap();
-            if body.used.elapsed() > IDLE || !shared.config.is_welcome(&body.principal.user) {
+            let is_guest = shared.standing(&body.principal.user) == Standing::Outsider;
+            if body.used.elapsed() > IDLE || is_guest {
                 let principal = body.principal.clone();
                 drop(body);
                 return shared.bodies.leave(&principal);
@@ -430,10 +434,12 @@ impl Body {
             let scopes: Vec<_> = visits.keys().map(|it| it.channel.clone()).collect();
             // The new ones first, so that it stays in those that are in both.
             let channels = listen(shared, self.tower.member(), scopes);
-            self.channels = channels.map(|mut channels| {
+            let channels = channels.map(|mut channels| {
                 channels.lingers = false;
+                channels.show(self.channels.as_mut());
                 channels
             });
+            self.channels = channels;
         }
         self.visits = visits;
         if self.told_near.elapsed() < COMINGS {

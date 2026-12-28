@@ -1,8 +1,8 @@
-//! Everyone in the channel.
+//! Everyone to be seen in the channel.
 
 use std::rc::Rc;
 
-use beamspeak_core::{LinkPhase, Member, State, hex};
+use beamspeak_core::{LinkPhase, Member, State};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
@@ -16,6 +16,7 @@ use crate::matter::{Matter, about, dots, options};
 use crate::theme::name_color;
 
 const ROW: Pixels = px(40.);
+const NOBODY: &str = "Nobody is in voice. Those who only read are not shown to anyone.";
 
 pub enum Row {
     Heading(&'static str, usize),
@@ -25,10 +26,17 @@ pub enum Row {
 impl BeamSpeak {
     pub(crate) fn list_people(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (rows, seconds) = (Rc::clone(&self.people), self.seconds());
-        // Whom the user can write to: not themselves, nor whom they write to now.
+        // Whom the user can write to: contacts and their own agents, but not
+        // whom they write to now.
         let open = self.state.as_ref().filter(|it| it.has_directs);
-        let own = open.filter(|_| self.phone.is_none());
-        let own = own.map(|it| it.handle.clone());
+        let open = open.filter(|_| self.phone.is_none()).cloned();
+        let accepts = move |member: &Member| {
+            let handle = &member.handle;
+            open.as_ref().is_some_and(|state| {
+                let is_agent = handle.starts_with(&format!("{}/", state.handle));
+                !handle.is_empty() && (is_agent || state.contacts.find(handle).is_some())
+            })
+        };
         let this = cx.entity();
         // Only the rows in view are drawn, so a crowd costs nothing extra.
         let list = uniform_list("people", rows.len(), move |range, _, cx| {
@@ -39,9 +47,8 @@ impl BeamSpeak {
                         return line;
                     };
                     let handle = member.handle.clone();
-                    let reachable = !handle.is_empty() && !member.blocked;
-                    let write = own.as_ref().filter(|own| reachable && **own != handle);
-                    let write = write.map(|_| {
+                    let reachable = accepts(member) && !member.blocked;
+                    let write = reachable.then(|| {
                         let this = this.clone();
                         Button::new(SharedString::from(format!("write-{handle}")))
                             .ghost()
@@ -74,6 +81,10 @@ impl BeamSpeak {
             .border_l_1()
             .border_color(cx.theme().border)
             .relative()
+            .children(self.people.is_empty().then(|| {
+                let note = div().p_4().text_sm();
+                note.text_color(cx.theme().muted_foreground).child(NOBODY)
+            }))
             .child(
                 list.track_scroll(&self.people_scroll)
                     .size_full()
@@ -85,27 +96,8 @@ impl BeamSpeak {
 }
 
 pub fn rows(state: &State) -> Vec<Row> {
-    let mut groups = state.groups();
-    // Those who are here have their place already.
-    let here = |user: &[u8; 32]| {
-        let mut members = groups.iter().flat_map(|(_, members)| members);
-        members.any(|it| it.user == *user)
-    };
-    let away = state.blocked.iter().filter(|(user, _)| !here(user));
-    let away = away.map(|(user, handle)| Member {
-        name: match handle.is_empty() {
-            true => hex(&user[..4]),
-            false => handle.clone(),
-        },
-        user: *user,
-        blocked: true,
-        ..Default::default()
-    });
-    let away: Vec<_> = away.collect();
-    if !away.is_empty() {
-        groups.push(("Blocked", away));
-    }
-    groups
+    state
+        .groups()
         .into_iter()
         .flat_map(|(name, members)| {
             let heading = Row::Heading(name, members.len());

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use webauthn_rs::prelude::{Passkey, Uuid};
 
+use crate::contacts::Contacts;
 use crate::import;
 
 /// The ones linked first make room for more.
@@ -50,6 +51,8 @@ pub(crate) struct Record {
     pub agents: Vec<Agent>,
     #[serde(default)]
     pub(crate) generation: [u8; 32],
+    #[serde(default)]
+    pub(crate) contacts: Contacts,
 }
 
 /// Something that may act for the account on one server. Several can have the
@@ -268,7 +271,7 @@ impl Store {
     }
 
     /// The account to which this other value leads.
-    async fn follow(&self, key: &str) -> Result<Option<([u8; 32], Record)>> {
+    pub(crate) async fn follow(&self, key: &str) -> Result<Option<([u8; 32], Record)>> {
         let Some(entry) = self.0.get(key).await? else {
             return Ok(None);
         };
@@ -302,7 +305,7 @@ impl Store {
     }
 
     /// Removes a value that leads to this account.
-    async fn unlead(&self, key: &str, account: &[u8; 32]) -> Result<()> {
+    pub(crate) async fn unlead(&self, key: &str, account: &[u8; 32]) -> Result<()> {
         if let Some(entry) = self.0.get(key).await?
             && entry.value == hex(account).as_bytes()
         {
@@ -413,6 +416,10 @@ impl Store {
             leads.extend(name_key(&record.name));
             let recovery = record.recovery.as_ref();
             leads.extend(recovery.and_then(|it| recovery_key(&it.code).ok()));
+            leads.extend(contact_key(&record.contacts.code).ok());
+            for other in record.contacts.others() {
+                self.leave_contact(id, &other, true).await?;
+            }
             for lead in leads {
                 self.unlead(&lead, id).await?;
             }
@@ -695,6 +702,13 @@ impl Store {
 fn recovery_key(code: &str) -> Result<String> {
     ensure!(parse_id(code).is_some(), "that is not a code");
     Ok(format!("recovery.{code}"))
+}
+
+/// As [`recovery_key`], for the links with which people become contacts.
+pub(crate) fn contact_key(code: &str) -> Result<String> {
+    let is_code = parse_hex(code).is_some_and(|it| it.len() == 16);
+    ensure!(is_code, "that is not a code");
+    Ok(format!("contact.{code}"))
 }
 
 #[cfg(test)]

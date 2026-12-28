@@ -374,11 +374,20 @@ async fn relayed_voice_stays_in_its_channel() {
     let mut bob = User::join(server, 1000.0, None).await;
     ann.linked_to(1).await;
     bob.linked_to(1).await;
-    for engine in [&ann.engine, &bob.engine] {
-        engine.update(|session| session.join("elsewhere"));
+    for user in [&mut ann, &mut bob] {
+        user.engine.update(|session| session.join("elsewhere"));
+        user.until(|state| state.channel == "elsewhere").await;
+        let is_talking = user.engine.state.borrow().in_voice;
+        assert!(!is_talking, "voice does not follow by itself");
+        user.engine.update(|session| session.set_voice(true));
     }
     tokio::join!(ann.assert_hears(1000.0), bob.assert_hears(440.0));
-    ann.engine.update(|session| session.join("lobby"));
+    ann.engine.update(|session| {
+        session.join("lobby");
+        session.set_voice(true);
+    });
+    ann.until(|state| state.channel == "lobby" && state.in_voice)
+        .await;
     tokio::join!(ann.assert_hears_nothing(), bob.assert_hears_nothing());
 }
 

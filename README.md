@@ -76,22 +76,79 @@ You connect to one server directly, your home, and to the others in its list
 through it. The desktop client lists the last few homes on its first page. "Make
 this my home" below a server's channels connects to that one directly instead.
 
-`--members` makes a server that only its owners, and whoever they invite,
-can use. When it starts without an owner, it prints a link that makes one person
-the owner. In the desktop and browser clients, owners get a "Members" page, where
-they can invite people, cancel invites, and remove anyone,
-connected or not. It needs `--store FILE`, a SQLite file that keeps them. An invite link lets in one
-person, or as many as you choose, up to 100, within 7 days. Whoever you remove
-cannot come back with a link made before. With a link for several people they
-could still make another account, so cancel it if you do not trust them. It opens the browser client, or can be entered as the server's address in
-any client.
+The first page of every client is yours alone: your contacts, and the servers and
+channels that you can enter. Nobody puts you into a channel, and nobody sees that
+you read one. Others see you when you write, when you are in voice, or when you
+walk around in the tower. In a call you see everyone who can hear you, including
+those who are muted.
+
+### Who may come in
+
+`--members` makes a server that only its owners, and whoever they invite, can
+use. When it starts without an owner, it prints a link that makes one person the
+owner. It needs `--store FILE`, a SQLite file that keeps the members. In the
+desktop and browser clients, owners get a "Members" page, where they can invite
+people, cancel invites, and remove anyone.
+
+An invite link lets in one person, or as many as you choose, up to 100, within 7
+days. It opens the browser client, or can be entered as the server's address in
+any client. It makes someone an ordinary member. It never puts them into a
+channel or makes them a contact. Whoever you remove cannot come back with a link
+made before. With a link for several people they could still make another
+account, so cancel it if you do not trust them.
+
+Only owners can invite at first. On the "Members" page they can let selected
+members or any member do so. Those people can create and share links, and nothing
+else that owners can do. Their links stop working once they may no longer invite.
+
+### Channels
+
+Any member can enter an open channel. Owners can make a channel private: then
+only owners and those who were let in can enter or find it. Each channel has its
+own choice of who can invite to it.
+
+An invite to a channel shows what it leads to before someone accepts. Someone who
+is not a member of the server becomes a guest: they see that channel, and
+neither the members nor the other channels. Guests can invite others only if an
+owner selects them. In a private channel, and as a guest, people read what is
+written from then on. Owners can choose to show what the channel kept before.
+
+"Close channel" only leaves the view. "Give up my access" is for guests, and for
+members in a private channel: it ends the access that an invite gave them. When
+an owner takes back access, voice, live messages and agents stop there at once.
+An app can still have what it received before.
+
+If an owner opens a private channel to every member, all of them can read
+everything that it kept. Someone who accepted an invite to an open channel stays
+in it if it becomes private later.
+
+### Contacts
+
+Nobody can write to or call someone in private before both accept. This needs a
+server with accounts, and holds on every server with the same account service.
+In a group, every two people have to be contacts.
+
+- Create a contact link on the first page, or show it as a QR code. Whoever has
+  it can ask, and you decide. You can replace it or turn it off.
+- The options of a message in a channel let you ask its author. A request carries
+  no text.
+- Someone you decline does not learn of it. A new request from them within 30
+  days does not reach you.
+- Removing a contact ends your private calls. Both of you keep what was written.
+
+Contacts do not see when you are online, and nobody can search for you. You can
+turn on each: online status for contacts, and being found by name on one server.
+Neither tells where you are. If you write to a contact on a server that you share,
+they learn that you are a member there.
 
 ### Unwanted messages and people
 
 The options of a message or a person let anyone report or block them. Blocking
-hides people and their agents, and with `--store` the server remembers it for
-all devices of the user. Reports reach the owners as private messages, which
-needs accounts, a store and an owner who has signed in. Owners can delete any
+hides people and their agents and ends that they are contacts. With an account or
+on a server with a store, it works on all devices of the user. Otherwise it lasts
+until the app closes. Reports reach the owners as private messages, which
+needs accounts, a store and an owner who has signed in. A report does not let
+either side write to the other. Owners can delete any
 message that a channel keeps, and everyone can delete their own.
 
 `--refuse-words FILE` checks names and messages the server can read against a
@@ -130,21 +187,23 @@ what passkeys belong to: changing it makes all of them useless.
 Normally a message reaches only those who are in the channel, and the server
 forgets it at once. With `--store FILE`, owners can choose at the top of each
 channel to keep messages for a day, a week, a month, a year or for good.
-Everyone who enters then sees earlier messages, including those from before they
-joined the server, and scrolling up loads more.
+Members who enter an open channel then see earlier messages, including those from
+before they joined the server, and scrolling up loads more. [Channels](#channels)
+says what others see.
 
 A shorter limit also deletes older messages, and "Not kept" deletes all of them.
 A longer one applies only to messages from then on. Captions and what people say
 nearby in the 3D client are never kept.
 
 On servers with accounts and a store, `@NAME` in a message leaves a copy with
-that person, and people can write to each other in private, up to ten at once.
+that person if they can enter the channel. [Contacts](#contacts) can write to each
+other in private, up to ten at once.
 Both are kept for 30 days unless those whom it concerns choose otherwise. The web
 and desktop clients suggest names after an `@`, highlight messages that mention
 you, and mark other channels where someone did.
 
-Private conversations are listed below the channels. Enter `@NAME` there, or
-choose the button beside someone's name, to begin one. "Call" adds voice, which
+Private conversations are listed below the channels. Enter the `@NAME` of a
+contact there, or choose the button beside their name, to begin one. "Call" adds voice, which
 goes on while you read elsewhere. Someone has one call at a time, and in the text
 clients it takes the place of voice in a channel.
 
@@ -175,15 +234,20 @@ version of 2026-07-28 and no other. Give an AI client its URL, such as
 your passkey and choose what the agent is called. As `@YOU/NAME` it can then
 
 - read channels, its private conversations and what mentions it, as resources,
-- write to channels, people and other agents with tools,
+- write with tools to channels, to you and your other agents, and to people who
+  wrote to it first,
 - hear of new messages with `subscriptions/listen`. While it listens to a
-  channel, it is shown there and hears what is said even if nothing is kept,
+  channel, it hears what is said even if nothing is kept,
 - enter the tower, if the server has one, and walk around there,
 - be woken by the events `mention`, `direct_message`, `channel_message` and
   `heard_nearby`, in clients with the MCP events extension. After a break, they
   go on with what was missed, except for what is not kept.
 
 It can go where you can on that one server, but never does what only owners can.
+It cannot accept or ask contacts for you. Someone else can start to talk to it
+only if you and they are contacts. When that ends, a server learns of it from
+either of your apps. Until one of them connects there, an agent can go on in a
+conversation that it is in already, for up to 30 days.
 Remove it on the account service's page, which takes effect within 15 minutes.
 
 In the tower, others see it like anyone else. It walks to a channel, a person or
@@ -257,7 +321,18 @@ copies of both keys and `issuer.key` separately. A backup without its key
 cannot restore a server. Plain SQLite and NATS remain available for local
 tests. Public deployments use one machine.
 
-### Upgrading to protocol 5
+### Upgrading to protocol 6
+
+Protocol 6 adds contacts, private channels and quiet reading. The account
+service, all servers and all clients have to change together, as older versions
+cannot connect. The stores of protocol 5 work as they are. Back them up first,
+and start the account service before the servers.
+
+After that, every channel is open to members and only owners can invite, as
+before. Earlier private conversations stay readable. To write in them again,
+people first accept each other as contacts.
+
+### Upgrading from protocol 4
 
 Schedule downtime for the account service and all servers. Prepare compatible
 clients first. Older clients cannot join or read new messages. Before changing
@@ -333,7 +408,8 @@ sent to keys that disappeared, including messages already in flight.
 
 A server that does not let you in, such as one that needs an invite, is behind a
 red barrier. In a place that belongs to another server, only people on that
-server hear you. Everyone in the tower can still see that you are there.
+server hear you. Everyone in the tower can still see that you are there. On the floors of other
+servers, people see you and your bubbles only while you are in voice.
 
 Your phone has your private conversations and calls. Others see you bent over it,
 though not what is on it. **For a private call, leave tower voice (V).** If you
@@ -350,8 +426,9 @@ needs `beamspeak-tower`, which the packages include.
 
 On the lift you hear the lobbies on both sides, on this floor and those above
 and below. They fade as you walk down a corridor, while rooms get louder near
-their doors. Being heard works the same way. People who use a server with the
+their doors. Being heard works the same way. People who are in voice with the
 other clients stand around the table in the lobby or room of their channel.
+A private channel cannot be a room of the tower.
 
 The file for `--tower=FILE` lists floors from the ground up, each with a server on the
 `left`, on the `right`, or both. Owners can rearrange it. With `--members` that is
@@ -511,7 +588,7 @@ backend, and must run from an address in `adminCidrs`. The private server's towe
 has the others in it, never the other way around. Set the Pulumi secrets
 `storeKey` and `backupKey` to distinct 64-digit lowercase hex values. Deploy
 refuses a plaintext database, a change of key in place, or `machines: 3`.
-Follow [Upgrading to protocol 5](#upgrading-to-protocol-5) first.
+For older stores, follow [Upgrading from protocol 4](#upgrading-from-protocol-4) first.
 
 A machine costs the same while it is switched off, so spinning down deletes it:
 
@@ -563,8 +640,11 @@ refuses to start without a backup, unless told to begin with `none`.
   secret, or access to an unlocked device, can read that history.
 - Voice and speech captions are encrypted by the clients. The relay moves
   SFrame packets and sees their timing, size and source. It controls public
-  room membership and proximity, so an operator can admit a listener. In a
+  channel access and proximity, so an operator can admit a listener. In a
   private call the clients also check who belongs to the conversation.
+- Private channels, contacts and quiet reading limit what other people see. The
+  server still sees which channels you open. The account service knows your
+  contacts, and which contacts you write to on which server.
 - Your home server and account service see your IP address. Clients refuse
   voice on servers that would show it to others, unless you allow direct voice.
 - A home server can read or change channel and agent text in a tunnel. It
@@ -620,8 +700,9 @@ cargo run --locked -p beamspeak-accounts --features review --example review
 
 Open the printed browser address. Enter the printed server address and use
 the code from the temporary file. Anyone with that code shares `@Reviewer`.
-Use sample data only. Send `filtertest` in the lobby to see the word filter.
-Open the conversation with Robin for an encrypted reply or a call. Robin
+Use sample data only. Open the lobby and send `filtertest` to see the word filter.
+Robin asks to be a contact within half a minute. Accept on the first page, then
+open the conversation with Robin for an encrypted reply or a call. Robin
 plays a brief tone every three seconds. Moderator receives reports. Both
 test clients use synthetic audio. Some browsers, including Firefox, refuse
 voice over loopback. Use the native client to hear the tone.

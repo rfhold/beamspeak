@@ -9,18 +9,36 @@ struct ConversationView: View {
         let screen = model.screen
         VStack(spacing: 0) {
             TroubleView()
-            // Each place has its own, so that nothing gets to another one.
-            MessagesView().id(screen.place)
+            if let tip = screen.tip {
+                Text(tip).foregroundStyle(Color.system).padding(.horizontal, 16).padding(.vertical, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading).background(Color.plate)
+            }
+            if let preview = screen.preview {
+                InvitedView(invitation: preview)
+            } else if screen.atHome {
+                HomeView(opened: opened)
+            } else {
+                // Each place has its own, so that nothing gets to another one.
+                MessagesView().id(screen.place)
+            }
             CaptionsView()
             VoiceBar()
-            Composer(place: screen.place).id(screen.place)
+            if screen.inConversation {
+                if let closed = screen.place.closed {
+                    Text(closed).foregroundStyle(Color.muted).padding(16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .overlay(alignment: .top) { Color.edge.frame(height: 1) }
+                } else {
+                    Composer(place: screen.place).id(screen.place)
+                }
+            }
         }
         .background(Color.black)
         .navigationTitle(screen.place.title).navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
                 HStack(spacing: 6) {
-                    Sign(screen.place.isPrivate ? .message : .hash, size: 18).foregroundStyle(Color.muted)
+                    Sign(glyph, size: 18).foregroundStyle(Color.muted)
                     VStack(spacing: 1) {
                         Text(screen.place.title).font(.ours(17, "Medium")).foregroundStyle(Color.bright).lineLimit(1)
                         if !screen.place.privacy.isEmpty {
@@ -32,17 +50,26 @@ struct ConversationView: View {
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if screen.place.isPrivate && (screen.place.canCall || screen.voice.here) { call }
-                Button { people = true } label: { Sign(.people) }.accessibilityLabel("People: \(screen.headCount)")
+                if screen.inConversation {
+                    Button { people = true } label: { Sign(.people) }.accessibilityLabel("People: \(screen.voiceCount)")
+                }
             }
         }
         .toolbarBackground(Color.black, for: .navigationBar)
+        .onChange(of: screen.place) { people = false }
         .sheet(isPresented: $people) {
             PeopleView {
                 people = false
-                model.phone.writeTo(people: $0)
                 opened()
             }
         }
+    }
+
+    private var glyph: Glyph {
+        let screen = model.screen
+        if screen.atHome { return .user }
+        if screen.place.isPrivate { return .message }
+        return screen.room?.private == true ? .lock : .hash
     }
 
     @ViewBuilder private var call: some View {
@@ -79,7 +106,7 @@ private struct TroubleView: View {
 
     private func use() {
         let link = link.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !link.isEmpty { model.phone.useInvite(link: link) }
+        if !link.isEmpty { model.phone.openLink(link: link) }
     }
 }
 
@@ -159,8 +186,7 @@ private struct MessageView: View {
             .contextMenu {
                 Button("Copy text") { UIPasteboard.general.string = line.text }
                 if !line.author.isEmpty {
-                    Button("Report", role: .destructive) { ask(matter(.report)) }
-                    Button("Block \(line.name)", role: .destructive) { ask(matter(.block)) }
+                    AboutView(relation: line.relation, user: line.author, name: line.name) { ask(matter($0)) }
                 }
                 if line.mayErase { Button("Delete", role: .destructive) { ask(matter(.delete)) } }
             }
@@ -199,7 +225,8 @@ private struct VoiceBar: View {
     var body: some View {
         let screen = model.screen, voice = screen.voice
         // A private conversation has its call button at the top.
-        if voice.on || !screen.place.isPrivate {
+        let canJoin = !screen.place.isPrivate && screen.inConversation
+        if voice.on || canJoin {
             HStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 0) {
                     if voice.on {
@@ -210,7 +237,7 @@ private struct VoiceBar: View {
                 }
                 Spacer(minLength: 8)
                 if voice.on {
-                    if !voice.here && !screen.place.isPrivate {
+                    if !voice.here && canJoin {
                         Button("Talk here") { model.joinVoice() }.padding(.horizontal, 8)
                     }
                     GlyphButton(

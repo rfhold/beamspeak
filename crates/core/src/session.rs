@@ -9,16 +9,22 @@ use crate::accounts::{self, Grant, PassProblem};
 use crate::identity::{self, Identity};
 use crate::letters::{self, Audience};
 use crate::state::{
-    Direct, Earlier, Keep, Limit, Link, LinkPhase, Member, OpenInvite, Person, Remark, Roster,
-    State, Status, is_direct,
+    Channel, ChannelAccess, Contact, Contacts, Direct, Earlier, Inviting, Keep, Limit, Link,
+    LinkPhase, Member, OpenInvite, Person, Preview, Relation, Remark, Roster, State, Status,
+    is_direct,
 };
 
 mod voice_keys;
 
 /// How often to call [`Session::tick`].
 pub const TICK: Duration = Duration::from_millis(50);
-/// How often the list of members can change, at most.
-const ROSTER_TICKS: u64 = 10;
+/// In ticks: every 5 seconds, for owners who look at who has access.
+const ROSTER_TICKS: u64 = 100;
+/// In ticks: every minute. Consent lasts for three.
+const CONSENT_RENEWAL: u64 = 1200;
+const CONSENT_RETRY: u64 = 400;
+/// In ticks: 8 seconds.
+const TIP: u64 = 160;
 /// Enough to complete the mention of anyone who takes part.
 const MAX_WRITERS: usize = 200;
 /// In ticks: 20 seconds to connect, and 2 before trying again.
@@ -98,6 +104,15 @@ pub enum Output {
         id: [u8; 32],
         request: Vec<u8>,
     },
+    /// Ask the account service about contacts, for
+    /// [`crate::Client::got_contacts`].
+    Contacts {
+        accounts: String,
+        id: [u8; 32],
+        request: Vec<u8>,
+    },
+    /// Connect anew at once, although the server had turned the user away.
+    Reconnect,
 }
 
 /// What a voice link leads to, and who begins.
@@ -134,11 +149,24 @@ pub enum Erase {
     },
     /// Everything from this user, wherever it is.
     Author([u8; 32]),
+    /// Everything in a channel that the user may no longer enter.
+    Channel {
+        /// The URL of the server.
+        server: String,
+        channel: String,
+    },
 }
 
 impl Erase {
     /// Whether this is about an entry in the history of a channel.
     pub fn covers(&self, server: &str, channel: &str, entry: &Entry) -> bool {
+        if let Self::Channel {
+            server: at,
+            channel: gone,
+        } = self
+        {
+            return (server, channel) == (at, gone);
+        }
         let Entry::Message { number, user, .. } = entry else {
             return false;
         };
@@ -149,6 +177,7 @@ impl Erase {
                 number: erased,
             } => (server, channel, number) == (at, within, erased),
             Self::Author(author) => user == author,
+            Self::Channel { .. } => false,
         }
     }
 }
@@ -312,10 +341,32 @@ pub struct Session {
     account: String,
     /// Lets the user in if the server does not know them yet.
     invite: String,
+    /// Whether they accept what the preview of that invite says.
+    accepts: bool,
+    /// The channel of an invite that was just accepted.
+    entering: Option<String>,
+    /// The number of the request to enter the channel.
+    entry: u64,
     /// Whether to keep the list of members up to date.
     watching: bool,
-    /// Whether that list may have changed.
-    stale: bool,
+    /// The channel whose access to keep up to date.
+    watched: Option<String>,
+    /// Whether this conversation is open to the user, as far as they know, and
+    /// the number of the request that said so.
+    consented: Option<u64>,
+    /// Requests whose refusal the user has to see wherever they look.
+    managed: BTreeSet<u64>,
+    /// The tick at which to get the next consent. `None` while that happens.
+    consent_due: Option<u64>,
+    /// What waits for the first one, since this tick.
+    unsent: (u64, Vec<String>),
+    /// Whom the server knows not to be contacts any more.
+    ended: BTreeSet<[u8; 32]>,
+    /// The last question about contacts before each of them was seen in a
+    /// conversation. Its answer may be from before they were accepted.
+    met: HashMap<[u8; 32], u64>,
+    /// The tick at which the tip goes away.
+    tip_until: u64,
     /// Whether to show what was said before the user came.
     remembers: bool,
     /// By channel.
@@ -370,8 +421,19 @@ impl Session {
             accounts: String::new(),
             blocked: BTreeMap::new(),
             can_invite: false,
+            can_manage: false,
+            is_guest: false,
+            discoverable: false,
+            channels: Vec::new(),
+            preview: None,
+            access: None,
+            found: None,
+            contacts: Contacts::default(),
+            closed: None,
+            tip: None,
             invite: None,
             roster: None,
+            made: Vec::new(),
             channel: String::new(),
             keep: None,
             earlier: Earlier::Nothing,
@@ -402,8 +464,18 @@ impl Session {
             chosen: String::new(),
             account: String::new(),
             invite: String::new(),
+            accepts: false,
+            entering: None,
+            entry: 0,
             watching: false,
-            stale: false,
+            watched: None,
+            consented: None,
+            managed: BTreeSet::new(),
+            consent_due: Some(0),
+            unsent: (0, Vec::new()),
+            ended: BTreeSet::new(),
+            met: HashMap::new(),
+            tip_until: 0,
             remembers: true,
             pasts: HashMap::new(),
             ask: None,
@@ -480,9 +552,18 @@ impl Session {
         }
     }
 
+    /// Looks at this channel, or at none if it is empty. That ends voice in the
+    /// one before, so that nobody in the next learns who reads along.
     pub fn join(&mut self, channel: &str) {
         if self.state.channel == channel {
             return;
+        }
+        if self.state.in_voice && !self.state.channel.is_empty() {
+            let title = self.state.title();
+            self.set_voice(false);
+            if !channel.is_empty() {
+                self.notice(&format!("you left voice in #{title}"));
+            }
         }
         let scope = std::mem::replace(&mut self.state.channel, channel.into());
         if self.state.is_online() {
@@ -500,7 +581,25 @@ impl Session {
             return self.notice("not sent: no connection");
         }
         let scope = self.state.channel.clone();
+        if scope.is_empty() {
+            return;
+        }
         if is_direct(&scope) {
+            if let Some(why) = &self.state.closed {
+                return self.notice(&format!("not sent: {why}"));
+            }
+            if self.needs_consent().is_some() && self.consented.is_none() {
+                let (since, unsent) = &mut self.unsent;
+                if unsent.is_empty() {
+                    *since = self.ticks;
+                }
+                if unsent.len() < 32 {
+                    unsent.push(text.into());
+                } else {
+                    self.notice("not sent: still waiting for the account service");
+                }
+                return;
+            }
             let direct = self.state.directs.get(&scope);
             match direct.and_then(|it| it.audience(&scope, &self.user, &self.state.handle)) {
                 Some(Audience::People(people)) => return self.private(text, people),
@@ -588,7 +687,127 @@ impl Session {
     }
 
     pub(crate) fn sending(&self) -> bool {
-        self.waiting.is_some() || !self.unconfirmed.is_empty()
+        self.waiting.is_some() || !self.unconfirmed.is_empty() || !self.unsent.1.is_empty()
+    }
+
+    /// The accounts in this conversation, if they have to accept each other.
+    fn needs_consent(&self) -> Option<Vec<[u8; 32]>> {
+        if self.accounts.is_empty() {
+            return None;
+        }
+        let direct = self.state.directs.get(&self.state.channel)?;
+        let accounts: BTreeSet<_> = direct.participants.iter().map(|it| it.0).collect();
+        (accounts.len() > 1).then(|| accounts.into_iter().collect())
+    }
+
+    /// For whom and for which server to get a consent now. Answer with
+    /// [`Self::got_consent`].
+    pub(crate) fn ask_consent(&mut self) -> Option<(Vec<[u8; 32]>, String)> {
+        if !self.state.is_online() || self.consent_due.is_none_or(|due| due > self.ticks) {
+            return None;
+        }
+        let accounts = self.needs_consent()?;
+        self.consent_due = None;
+        Some((accounts, self.address.clone()))
+    }
+
+    pub(crate) fn got_consent(&mut self, consent: Result<Vec<u8>, String>) {
+        self.consent_due = Some(self.ticks + CONSENT_RETRY);
+        if !self.state.is_online() {
+            return;
+        }
+        match consent {
+            Ok(consent) => {
+                self.consent_due = Some(self.ticks + CONSENT_RENEWAL);
+                self.send(Body::DirectConsent(pb::DirectConsent {
+                    scope: self.state.channel.clone(),
+                    consent: consent.into(),
+                }));
+                self.state.closed = None;
+                if self.consented.replace(self.last_id).is_some() {
+                    return;
+                }
+                if self.state.in_voice {
+                    self.publish_voice();
+                }
+                for text in std::mem::take(&mut self.unsent.1) {
+                    self.say(&text);
+                }
+            }
+            // It lasts longer than one failure.
+            Err(why) if self.consented.is_none() => self.close_direct(&why),
+            Err(_) => {}
+        }
+    }
+
+    /// Lets the user only read here from now on.
+    fn close_direct(&mut self, why: &str) {
+        self.consented = None;
+        self.state.closed = Some(why.into());
+        self.set_voice(false);
+        if !std::mem::take(&mut self.unsent.1).is_empty() {
+            self.delivery_failed(&format!("not sent: {why}"));
+        }
+    }
+
+    /// Shows the user's contacts, and does what follows from them.
+    pub(crate) fn set_contacts(&mut self, contacts: &Contacts) {
+        if self.state.contacts == *contacts {
+            return;
+        }
+        self.state.contacts.clone_from(contacts);
+        if !contacts.known {
+            return;
+        }
+        let Some(accounts) = self.needs_consent() else {
+            return;
+        };
+        let is_known =
+            |id: &&[u8; 32]| **id == self.user || contacts.relation(id) == Relation::Contact;
+        if let Some(stranger) = accounts.iter().find(|id| !is_known(id)) {
+            let direct = &self.state.directs[&self.state.channel];
+            let mut names = direct.participants.iter();
+            let name = names.find(|(id, _)| id == stranger);
+            let name = name.map_or("", |(_, it)| it.split('/').next().unwrap_or_default());
+            let why = format!("you and @{name} have to accept each other as contacts first");
+            self.close_direct(&why);
+        } else if self.state.closed.is_some() && self.consent_due.is_some() {
+            self.consent_due = Some(0);
+        }
+    }
+
+    /// Tells the server who of those in conversations is no contact any more,
+    /// even if that ended elsewhere. `asked` and `answered` number the latest
+    /// questions about contacts. Returns whether to ask again for this.
+    pub(crate) fn end_strangers(&mut self, asked: u64, answered: u64) -> bool {
+        if !self.state.is_online() || !self.state.contacts.known {
+            return false;
+        }
+        let directs = self.state.directs.values().chain(self.hidden.values());
+        let people: BTreeSet<_> = directs
+            .flat_map(|it| &it.participants)
+            .map(|it| it.0)
+            .collect();
+        let contacts = &self.state.contacts;
+        let is_contact = |id: &[u8; 32]| contacts.relation(id) == Relation::Contact;
+        self.ended.retain(|id| !is_contact(id));
+        let strangers = people.into_iter();
+        let strangers = strangers.filter(|id| *id != self.user && !is_contact(id));
+        let new: Vec<_> = strangers.filter(|id| !self.ended.contains(id)).collect();
+        let mut unsure = false;
+        for user in new {
+            let met = *self.met.entry(user).or_insert_with(|| {
+                unsure = true;
+                asked
+            });
+            if answered <= met {
+                continue;
+            }
+            self.ended.insert(user);
+            let user = user.to_vec().into();
+            self.send(Body::ContactEnd(pb::ContactEnd { user }));
+        }
+        unsure
     }
 
     fn delivery_failed(&mut self, why: &str) {
@@ -649,7 +868,7 @@ impl Session {
 
     /// Asks for the private conversation with these people, by handle. See
     /// [`Self::take_opened`].
-    pub(crate) fn open_direct(&mut self, people: &[String]) {
+    pub(crate) fn open_direct(&mut self, people: &[String], consent: Vec<u8>) {
         if !self.state.is_online() {
             return;
         }
@@ -661,7 +880,8 @@ impl Session {
             .collect();
         if !people.is_empty() {
             self.wanted = Some(people.iter().map(|it| it.to_lowercase()).collect());
-            self.send(Body::DirectOpen(pb::DirectOpen { people }));
+            let consent = consent.into();
+            self.send(Body::DirectOpen(pb::DirectOpen { people, consent }));
         }
     }
 
@@ -915,6 +1135,9 @@ impl Session {
         if in_voice && self.is_exposed() {
             return self.explain_exposure();
         }
+        if in_voice && (self.state.closed.is_some() || self.state.channel.is_empty()) {
+            return;
+        }
         self.state.in_voice = in_voice;
         if in_voice {
             self.room.restart_distribution();
@@ -1041,15 +1264,112 @@ impl Session {
         }
     }
 
-    /// Uses the code of an invite to log in. Set it before connecting.
+    /// Uses the code of an invite to log in. Set it before connecting. If it is
+    /// for a channel, [`State::preview`] shows first what it leads to.
     pub fn set_invite(&mut self, code: String) {
         self.invite = code;
+        self.accepts = false;
+        self.state.preview = None;
+    }
+
+    /// Accepts what [`State::preview`] says. Returns whether to connect again
+    /// for that.
+    pub(crate) fn accept_invite(&mut self) -> bool {
+        let Some(preview) = self.state.preview.clone() else {
+            return false;
+        };
+        self.entering = Some(preview.channel);
+        if self.state.is_online() {
+            let code = preview.code;
+            self.send(Body::InviteAccept(pb::InviteAccept { code }));
+            self.managed.insert(self.last_id);
+            self.set_invite(String::new());
+            return false;
+        }
+        self.accepts = true;
+        true
+    }
+
+    /// Looks at what an invite to a channel leads to, while online.
+    pub(crate) fn look_invite(&mut self, code: &str) {
+        let code = code.into();
+        self.send(Body::InviteLook(pb::InviteLook { code }));
+        self.managed.insert(self.last_id);
+    }
+
+    pub(crate) fn decline_invite(&mut self) {
+        self.set_invite(String::new());
+        self.entering = None;
     }
 
     /// Asks the server for an invite for so many people, which then appears in
-    /// the state.
-    pub fn create_invite(&mut self, people: u32) {
-        self.manage(Body::InviteCreate(pb::InviteCreate { people }));
+    /// the state: into this channel only, or into the whole server if that is
+    /// empty. Owners can let them see the `history` of the channel.
+    pub fn create_invite(&mut self, people: u32, channel: &str, history: bool) {
+        self.manage(Body::InviteCreate(pb::InviteCreate {
+            people,
+            channel: channel.into(),
+            history,
+        }));
+    }
+
+    /// Decides who can invite others to the whole server, for owners.
+    pub fn set_inviting(&mut self, inviting: &Inviting) {
+        let policy = Some(write_policy(inviting));
+        self.manage(Body::InvitePolicySet(pb::InvitePolicySet { policy }));
+    }
+
+    /// Makes a channel, or decides who may enter it and invite others.
+    pub fn set_channel(&mut self, name: &str, private: bool, inviting: &Inviting) {
+        self.manage(Body::ChannelSet(pb::ChannelSet {
+            name: name.into(),
+            private,
+            inviting: Some(write_policy(inviting)),
+            remove: false,
+        }));
+    }
+
+    /// Deletes a channel with everything in it, for owners.
+    pub fn remove_channel(&mut self, name: &str) {
+        self.watched.take_if(|it| it == name);
+        self.state.access = None;
+        self.manage(Body::ChannelSet(pb::ChannelSet {
+            name: name.into(),
+            remove: true,
+            ..Default::default()
+        }));
+    }
+
+    /// Takes back access to a channel. `None` for the user's own.
+    pub fn revoke(&mut self, name: &str, user: Option<[u8; 32]>) {
+        self.manage(Body::ChannelRevoke(pb::ChannelRevoke {
+            name: name.into(),
+            user: user.map_or_else(Vec::new, |it| it.to_vec()).into(),
+        }));
+    }
+
+    /// Keeps [`State::access`] for this channel, for owners.
+    pub fn watch_channel(&mut self, name: Option<&str>) {
+        self.watched = name.map(Into::into);
+        self.state.access = None;
+        self.list_members();
+    }
+
+    /// Whether others on this server can find the user by name.
+    pub fn set_discoverable(&mut self, on: bool) {
+        if self.state.is_online() {
+            self.state.discoverable = on;
+            self.send(Body::Discoverable(pb::Discoverable { on }));
+        }
+    }
+
+    /// Looks for people who let others find them. Empty to end that.
+    pub fn search_people(&mut self, text: &str) {
+        self.state.found = None;
+        if self.state.is_online() && !text.trim().is_empty() {
+            let text = text.trim().into();
+            self.send(Body::PeopleSearch(pb::PeopleSearch { text }));
+        }
     }
 
     /// Takes back someone's membership, for owners.
@@ -1058,9 +1378,10 @@ impl Session {
         self.manage(Body::MemberRemove(pb::MemberRemove { user }));
     }
 
-    /// Makes an invite worthless, for owners.
+    /// Makes an invite worthless, for owners and whoever made it.
     pub fn cancel_invite(&mut self, code: &str) {
         let code = code.into();
+        self.state.invite.take_if(|it| it.code == code);
         self.manage(Body::InviteCancel(pb::InviteCancel { code }));
     }
 
@@ -1071,18 +1392,26 @@ impl Session {
         self.list_members();
     }
 
-    /// Asks for a change to the members, and to see the result.
+    /// Asks for a change to who has access, and to see the result.
     fn manage(&mut self, change: Body) {
-        if self.state.is_online() && self.state.can_invite {
+        if self.state.is_online() {
             self.send(change);
+            self.managed.insert(self.last_id);
             self.list_members();
         }
     }
 
     fn list_members(&mut self) {
-        self.stale = false;
-        if self.watching && self.state.is_online() && self.state.can_invite {
+        if !self.state.is_online() {
+            return;
+        }
+        if self.watching && self.state.can_manage {
             self.send(Body::MembersRequest(pb::MembersRequest {}));
+        }
+        if let Some(name) = self.watched.clone().filter(|_| self.state.is_owner) {
+            self.send(Body::ChannelAccessRequest(pb::ChannelAccessRequest {
+                name,
+            }));
         }
     }
 
@@ -1146,6 +1475,7 @@ impl Session {
             gateway: self.gateway.clone(),
             pass: pass.into(),
             invite: self.invite.clone(),
+            accept_invite: self.accepts,
         }));
     }
 
@@ -1160,12 +1490,22 @@ impl Session {
             self.unconfirmed.clear();
             self.delivery_failed("lost the connection before delivery was confirmed");
         }
+        self.consented = None;
+        self.consent_due = Some(self.ticks);
+        self.ended.clear();
+        self.met.clear();
+        if !std::mem::take(&mut self.unsent.1).is_empty() {
+            self.delivery_failed("not sent: lost the connection");
+        }
         self.clear_members();
         self.leave_past();
         self.state.roster = None;
+        self.state.access = None;
+        self.state.found = None;
         self.close_relay();
         self.state.id.clear();
         self.challenge = None;
+        self.managed.clear();
         if let Status::Refused(_) | Status::SignIn(_) = self.state.status {
             return None;
         }
@@ -1208,7 +1548,8 @@ impl Session {
                 self.state.status = Status::Online;
                 self.state.id = ready.participant_id;
                 self.state.handle = ready.handle;
-                self.state.can_invite = ready.can_invite;
+                self.state.can_manage = ready.can_manage;
+                self.state.discoverable = ready.discoverable;
                 if let Ok(user) = ready.user.as_ref().try_into() {
                     self.user = user;
                     self.state.user = user;
@@ -1231,8 +1572,61 @@ impl Session {
                 if !self.state.alias.is_empty() {
                     self.introduce();
                 }
+                let code = std::mem::take(&mut self.invite);
+                if code.starts_with(pb::CHANNEL_CODE) && !self.accepts {
+                    self.look_invite(&code);
+                } else {
+                    self.state.preview = None;
+                }
+                self.accepts = false;
                 self.enter_channel();
                 self.list_members();
+            }
+            Body::ChannelList(list) => self.list_channels(list),
+            Body::ChannelAccess(access) if self.watched.as_ref() == Some(&access.name) => {
+                let people = self.describe_people(access.people);
+                let invites = self.open_invites(access.invites);
+                self.follow_invite(&access.name, &invites);
+                self.state.access = Some(ChannelAccess {
+                    name: access.name,
+                    private: access.private,
+                    inviting: read_policy(access.inviting),
+                    people,
+                    invites,
+                });
+            }
+            Body::ChannelGone(gone) => self.gone(&gone.scope),
+            Body::InvitePreview(preview) => {
+                let mut channels = self.state.channels.iter();
+                self.state.preview = Some(Preview {
+                    known: channels.any(|it| it.name == preview.channel),
+                    code: preview.code,
+                    channel: printable(&preview.channel),
+                    history: preview.history,
+                    guest: preview.guest,
+                });
+            }
+            Body::PeopleFound(found) => {
+                let people = found.people.into_iter().filter_map(|it| {
+                    Some(Contact {
+                        account: it.user.as_ref().try_into().ok()?,
+                        handle: shown_alias(&it.handle, ""),
+                        online: false,
+                    })
+                });
+                self.state.found = Some(people.collect());
+            }
+            Body::Error(error) if self.state.is_online() && self.consented == Some(request_id) => {
+                self.close_direct(&error.message);
+            }
+            Body::Error(error) if self.state.is_online() && self.entry == request_id => {
+                let channel = self.state.channel.clone();
+                self.leave_view();
+                // They may have lost it while they were away.
+                if error.code == "not_allowed" && !is_direct(&channel) {
+                    self.forget_channel(&channel);
+                }
+                self.tell(&error.message);
             }
             Body::BlockList(list) => {
                 let people = list.people.into_iter().filter_map(|it| {
@@ -1247,10 +1641,7 @@ impl Session {
             }
             Body::Ack(_) if self.report == Some(request_id) => {
                 self.report = None;
-                self.notice(
-                    "Reported to the owners of this server. They see who reported it, \
-                     and can answer you in private.",
-                );
+                self.notice("Reported to the owners of this server. They see who reported it.");
             }
             Body::MemberList(list) if self.watching => self.listed(list),
             Body::Invite(invite) => {
@@ -1259,13 +1650,15 @@ impl Session {
             Body::Error(error) if self.ask.as_ref().is_some_and(|it| it.id == request_id) => {
                 self.history_failed(&error.message);
             }
+            Body::Ack(_) if self.managed.remove(&request_id) => {}
+            Body::Error(error) if self.managed.remove(&request_id) => self.tell(&error.message),
             Body::Error(error) if self.state.is_online() => self.notice(&error.message),
             // Worth another try, because a new pass may be on its way.
             Body::Error(error) if error.code == "pass_expired" => {}
             Body::Error(error) => {
-                // Directly, they would have to connect again.
-                self.state.needs_invite = !self.gateway.is_empty()
-                    && matches!(&*error.code, "invite_required" | "invalid_invite");
+                self.accepts = false;
+                self.state.needs_invite =
+                    matches!(&*error.code, "invite_required" | "invalid_invite");
                 self.state.status = Status::Refused(error.message);
             }
             Body::PresenceEvent(event) if event.scope == *channel => self.presence(event),
@@ -1331,30 +1724,51 @@ impl Session {
         }
     }
 
-    fn listed(&mut self, list: pb::MemberList) {
-        let known = list.members.into_iter().filter_map(|it| {
+    fn describe_people(&self, people: Vec<pb::ServerMember>) -> Vec<Person> {
+        let known = people.into_iter().filter_map(|it| {
             let user = <[u8; 32]>::try_from(it.user.as_ref()).ok()?;
-            Some((user, clean_alias(&it.alias), it.owner, it.present))
+            let handle = shown_alias(&it.handle, "");
+            let alias = Some(clean_alias(&it.alias)).filter(|it| !it.is_empty());
+            Some((user, alias.unwrap_or_else(|| handle.clone()), handle, it))
         });
         let known: Vec<_> = known.collect();
         let names = Names::new(known.iter().map(|(user, alias, ..)| (alias.as_str(), user)));
-        let people = known.iter().map(|(user, alias, is_owner, present)| Person {
+        let people = known.iter().map(|(user, alias, handle, it)| Person {
             user: *user,
             name: names.show(alias, user),
-            is_owner: *is_owner,
+            is_owner: it.owner,
             is_me: *user == self.user,
-            present: *present,
+            is_guest: it.guest,
+            handle: handle.clone(),
         });
         let mut people: Vec<_> = people.collect();
-        people.sort_by_key(|it| (!it.is_owner, it.name.to_lowercase(), it.user));
-        let invites = list.invites.into_iter().map(|it| self.open_invite(it));
+        people.sort_by_key(|it| (!it.is_owner, it.is_guest, it.name.to_lowercase(), it.user));
+        people
+    }
+
+    fn open_invites(&self, invites: Vec<pb::Invite>) -> Vec<OpenInvite> {
+        let invites = invites.into_iter().map(|it| self.open_invite(it));
         let mut invites: Vec<_> = invites.collect();
         invites.sort_by(|a, b| (b.expires_ms, &b.code).cmp(&(a.expires_ms, &a.code)));
+        invites
+    }
+
+    fn listed(&mut self, list: pb::MemberList) {
+        let invites = self.open_invites(list.invites);
         // Nobody should send a link that no longer works.
-        let shown = self.state.invite.take();
-        self.state.invite =
-            shown.and_then(|shown| invites.iter().find(|it| it.code == shown.code).cloned());
-        self.state.roster = Some(Roster { people, invites });
+        self.follow_invite("", &invites);
+        self.state.roster = Some(Roster {
+            people: self.describe_people(list.members),
+            invites,
+            inviting: read_policy(list.inviting),
+        });
+    }
+
+    /// Keeps the shown invite as it is among those to a channel, or to the server.
+    fn follow_invite(&mut self, channel: &str, open: &[OpenInvite]) {
+        if let Some(shown) = self.state.invite.take_if(|it| it.channel == channel) {
+            self.state.invite = open.iter().find(|it| it.code == shown.code).cloned();
+        }
     }
 
     fn open_invite(&self, invite: pb::Invite) -> OpenInvite {
@@ -1362,13 +1776,88 @@ impl Session {
             link: invite_link(&self.state.server, &invite.code),
             code: invite.code,
             expires_ms: invite.expires_ms,
-            // Older servers do not say.
             people: invite.people.max(1),
+            channel: invite.channel,
+            history: invite.history,
         }
     }
 
+    fn list_channels(&mut self, list: pb::ChannelList) {
+        let channels = list.channels.into_iter().map(|it| Channel {
+            name: it.name,
+            private: it.private,
+            can_invite: it.can_invite,
+            granted: it.granted,
+        });
+        let before = std::mem::replace(&mut self.state.channels, channels.collect());
+        self.state.can_invite = list.can_invite;
+        self.state.is_guest = list.is_guest;
+        self.state.made = self.open_invites(list.invites);
+        if !self.state.is_owner
+            && let Some(shown) = self.state.invite.take()
+        {
+            let mut made = self.state.made.iter();
+            self.state.invite = made.find(|it| it.code == shown.code).cloned();
+        }
+        let mut gone = before;
+        gone.retain(|it| {
+            let mut channels = self.state.channels.iter();
+            // The server says by itself when they have to leave the one in view.
+            it.name != self.state.channel && channels.all(|known| known.name != it.name)
+        });
+        for channel in gone {
+            self.forget_channel(&channel.name);
+        }
+        let entering = self.entering.take_if(|it| {
+            let mut channels = self.state.channels.iter();
+            channels.any(|channel| channel.name == *it)
+        });
+        if let Some(channel) = entering {
+            self.state.preview = None;
+            self.join(&channel);
+        }
+    }
+
+    /// Shows nothing more of a channel that the user may not enter any more.
+    fn forget_channel(&mut self, channel: &str) {
+        self.pasts.remove(channel);
+        self.state.mentioned.remove(channel);
+        self.outputs.push_back(Output::Erase(Erase::Channel {
+            server: self.state.server.clone(),
+            channel: channel.into(),
+        }));
+    }
+
+    /// The server has them out of here.
+    fn gone(&mut self, scope: &str) {
+        if self.state.channel != scope {
+            return;
+        }
+        if is_direct(scope) {
+            // The call is over, but they can still read.
+            self.set_voice(false);
+            self.clear_members();
+            self.consented = None;
+            self.consent_due = Some(self.ticks);
+            self.enter_channel();
+            return self.notice("the call has ended");
+        }
+        self.leave_view();
+        self.forget_channel(scope);
+        self.tell(&format!("You can no longer enter #{scope}."));
+    }
+
+    /// Goes home without asking the server, which has them out already.
+    fn leave_view(&mut self) {
+        self.set_voice(false);
+        self.clear_members();
+        self.leave_past();
+        self.state.channel.clear();
+        self.state.keep = None;
+        self.state.writers.clear();
+    }
+
     fn presence(&mut self, event: pb::PresenceEvent) {
-        self.stale = true;
         if event.present {
             if self
                 .state
@@ -1792,6 +2281,7 @@ impl Session {
         self.state.writers.clear();
         self.state.mentioned.remove(&self.state.channel);
         if self.state.channel.is_empty() {
+            self.state.keep = None;
             return;
         }
         self.sent_pose = None;
@@ -1799,16 +2289,18 @@ impl Session {
             scope: self.state.channel.clone(),
             kinds: Vec::new(),
         }));
+        self.entry = self.last_id;
         self.advertise_key();
         if self.state.in_voice {
             self.publish_voice();
         }
-        if !is_direct(&self.state.channel) {
-            self.notice(&format!("joined #{}", self.state.channel));
-        }
     }
 
     fn publish_voice(&mut self) {
+        // Otherwise the server would refuse it.
+        if self.needs_consent().is_some() && self.consented.is_none() {
+            return;
+        }
         if self.state.is_online() && !self.state.channel.is_empty() {
             self.send(Body::VoicePublish(pb::VoicePublish {
                 scope: self.state.channel.clone(),
@@ -1859,7 +2351,16 @@ impl Session {
     }
 
     pub(crate) fn notice(&mut self, text: &str) {
+        if self.state.channel.is_empty() {
+            return self.tell(text);
+        }
         self.add(Entry::Notice(printable(text)), false);
+    }
+
+    /// As [`Self::notice`], also for those who look at no channel.
+    fn tell(&mut self, text: &str) {
+        self.state.tip = Some(printable(text));
+        self.tip_until = self.ticks + TIP;
     }
 
     fn add(&mut self, entry: Entry, earlier: bool) {
@@ -1962,9 +2463,15 @@ impl Session {
                 "delivery not confirmed: check the conversation before trying again",
             );
         }
-        // Not for each of many who come at once.
-        if self.stale && ticks.is_multiple_of(ROSTER_TICKS) {
+        if !self.unsent.1.is_empty() && ticks - self.unsent.0 > LINK_TIMEOUT {
+            self.unsent.1.clear();
+            self.delivery_failed("not sent: the account service did not answer");
+        }
+        if ticks.is_multiple_of(ROSTER_TICKS) {
             self.list_members();
+        }
+        if ticks > self.tip_until {
+            self.state.tip = None;
         }
         if let Some(ask) = &mut self.ask
             && ask.retry.is_some_and(|retry| retry <= ticks)
@@ -2004,6 +2511,8 @@ impl Session {
         if pose != self.sent_pose
             && let Some((pose, on_phone)) = pose
             && self.state.is_online()
+            && !self.state.channel.is_empty()
+            && !is_direct(&self.state.channel)
         {
             self.sent_pose = Some((pose, on_phone));
             let sequence = self.next_id();
@@ -2125,6 +2634,35 @@ fn printable(text: &str) -> String {
     text.replace(|c: char| c.is_control() && c != '\n', " ")
 }
 
+fn write_policy(inviting: &Inviting) -> pb::InvitePolicy {
+    let (who, selected) = match inviting {
+        Inviting::Owners => (pb::Inviting::Unspecified, None),
+        Inviting::Selected(people) => (pb::Inviting::Selected, Some(people)),
+        Inviting::Anyone => (pb::Inviting::Anyone, None),
+    };
+    let selected = selected.into_iter().flatten();
+    pb::InvitePolicy {
+        who: who.into(),
+        selected: selected.map(|it| it.to_vec().into()).collect(),
+    }
+}
+
+fn read_policy(policy: Option<pb::InvitePolicy>) -> Inviting {
+    let policy = policy.unwrap_or_default();
+    match policy.who() {
+        pb::Inviting::Unspecified => Inviting::Owners,
+        pb::Inviting::Anyone => Inviting::Anyone,
+        pb::Inviting::Selected => {
+            let people = policy.selected.iter();
+            Inviting::Selected(
+                people
+                    .filter_map(|it| it.as_ref().try_into().ok())
+                    .collect(),
+            )
+        }
+    }
+}
+
 fn write_pose(pose: &Pose, scope: &str, sequence: u64) -> pb::SpatialUpdate {
     let [x, y, z] = pose.position;
     let position = pb::Vector3 { x, y, z };
@@ -2221,7 +2759,7 @@ mod tests {
         };
         session.watch_members(true);
         assert_eq!(asks(&mut session), 0, "only owners may ask");
-        session.state.can_invite = true;
+        session.state.can_manage = true;
         session.watch_members(true);
         assert_eq!(asks(&mut session), 1);
 
@@ -2230,13 +2768,14 @@ mod tests {
             user: user.to_vec().into(),
             alias: alias.into(),
             owner,
-            present: owner,
+            ..Default::default()
         };
         let list = |codes: &[&str]| {
             let invite = |code: &&str| pb::Invite {
                 code: code.to_string(),
                 expires_ms: 1,
                 people: 4,
+                ..Default::default()
             };
             Body::MemberList(pb::MemberList {
                 members: vec![
@@ -2246,6 +2785,7 @@ mod tests {
                     member(own, "", true),
                 ],
                 invites: codes.iter().map(invite).collect(),
+                inviting: None,
             })
         };
         let invite = |code: &str| {
@@ -2254,6 +2794,7 @@ mod tests {
                 code,
                 expires_ms: 1,
                 people: 5,
+                ..Default::default()
             })
         };
         receive(&mut session, invite("a"));
@@ -2273,11 +2814,8 @@ mod tests {
         receive(&mut session, list(&["b"]));
         assert_eq!(session.state().invite, None);
 
-        for peer in ["p", "q"] {
-            enters(&mut session, peer);
-        }
         (0..ROSTER_TICKS * 3).for_each(|_| session.tick());
-        assert_eq!(asks(&mut session), 1, "once for everyone who came");
+        assert_eq!(asks(&mut session), 3, "nobody says who came");
         session.watch_members(false);
         receive(&mut session, list(&[]));
         assert_eq!(session.state().roster, None);
@@ -2436,15 +2974,21 @@ mod tests {
     }
 
     #[test]
-    fn the_relay_link_survives_channels_but_not_failure() {
+    fn voice_ends_with_the_channel_and_comes_back_after_failure() {
         let mut session = relayed(None);
+        session.set_voice(true);
+        let before = session.state().relay.unwrap().id;
+        session.link_connected(before);
+        drain(&mut session);
+        session.join("music");
+        assert!(!session.state().in_voice, "nobody there expects them");
+        let closed = Output::Close { link: before };
+        assert_eq!(link_outputs(&mut session), [closed]);
+
         session.set_voice(true);
         let first = session.state().relay.unwrap().id;
         session.link_connected(first);
         drain(&mut session);
-        session.join("music");
-        assert_eq!(link_outputs(&mut session), []);
-
         session.link_failed(first);
         wait(&mut session, LINK_RETRY);
         let second = session.state().relay.unwrap().id;
@@ -3051,5 +3595,254 @@ mod tests {
         assert_eq!(session.state().name, "Ann");
         session.presence(present("d", 0xdd, "", true));
         assert_eq!(session.state().members["d"].name, "dddddddd");
+    }
+
+    fn list(names: &[&str]) -> Body {
+        let channels = names.iter().map(|name| pb::Channel {
+            name: name.to_string(),
+            ..Default::default()
+        });
+        Body::ChannelList(pb::ChannelList {
+            channels: channels.collect(),
+            ..Default::default()
+        })
+    }
+
+    fn erased(session: &mut Session) -> Vec<String> {
+        let outputs = drain(session).into_iter();
+        let erased = outputs.filter_map(|output| match output {
+            Output::Erase(Erase::Channel { channel, .. }) => Some(channel),
+            _ => None,
+        });
+        erased.collect()
+    }
+
+    #[test]
+    fn nobody_enters_a_channel_or_voice_by_connecting() {
+        let mut session = Session::new(Identity::from_seed([7; 32]), None);
+        login_with(&mut session, 8);
+        receive(&mut session, list(&["lobby"]));
+        session.set_voice(true);
+        assert!(!session.state().in_voice);
+        let entered = |sent: &[Body]| {
+            let enters = |it: &Body| matches!(it, Body::Subscribe(_) | Body::VoicePublish(_));
+            sent.iter().any(enters)
+        };
+        assert!(!entered(&sent(&mut session)));
+        session.join("lobby");
+        assert!(entered(&sent(&mut session)));
+        // They can also leave the last one, and stay.
+        session.join("");
+        let left = |it: &Body| matches!(it, Body::Unsubscribe(it) if it.scope == "lobby");
+        assert!(sent(&mut session).iter().any(left));
+        assert!(session.state().is_online());
+        assert_eq!(session.state().channel, "");
+    }
+
+    #[test]
+    fn nothing_stays_of_channels_that_are_gone() {
+        let mut session = relayed(None);
+        receive(&mut session, list(&["lobby", "den", "attic"]));
+        session.set_voice(true);
+        drain(&mut session);
+        receive(&mut session, list(&["lobby", "attic"]));
+        assert_eq!(erased(&mut session), ["den"]);
+        let gone = |scope: &str| {
+            let scope = scope.into();
+            Body::ChannelGone(pb::ChannelGone { scope })
+        };
+        receive(&mut session, gone("attic"));
+        assert_eq!(session.state().channel, "lobby", "not in view");
+        receive(&mut session, gone("lobby"));
+        let state = session.state();
+        assert!(state.channel.is_empty() && !state.in_voice && state.members.is_empty());
+        assert!(state.tip.as_ref().unwrap().contains("#lobby"));
+        assert_eq!(erased(&mut session), ["lobby"]);
+        wait(&mut session, TIP + 1);
+        assert_eq!(session.state().tip, None);
+
+        // They lost it while they were away.
+        session.join("attic");
+        let requests = drain(&mut session).into_iter();
+        let mut requests = requests.filter_map(|output| match output {
+            Output::Send(bytes) => Envelope::decode(bytes.as_slice()).ok(),
+            _ => None,
+        });
+        let entry = requests.find(|it| matches!(it.body, Some(Body::Subscribe(_))));
+        let refused = pb::Error {
+            code: "not_allowed".into(),
+            ..Default::default()
+        };
+        let answer = Envelope::new(entry.unwrap().request_id, Body::Error(refused));
+        session.received(&answer.encode_to_vec());
+        assert!(session.state().channel.is_empty());
+        assert_eq!(erased(&mut session), ["attic"]);
+    }
+
+    #[test]
+    fn whoever_invites_others_can_see_which_invites_are_open() {
+        let mut session = relayed(None);
+        let invite = |code: &str, channel: &str| pb::Invite {
+            code: code.into(),
+            channel: channel.into(),
+            people: 1,
+            ..Default::default()
+        };
+        let made = |invites: Vec<pb::Invite>| {
+            Body::ChannelList(pb::ChannelList {
+                invites,
+                ..Default::default()
+            })
+        };
+        receive(&mut session, Body::Invite(invite("ch-1", "den")));
+        receive(
+            &mut session,
+            made(vec![invite("ch-1", "den"), invite("a", "")]),
+        );
+        let codes = |session: &Session, channel: &str| {
+            let open = session.state().open_invites(channel).into_iter();
+            open.map(|it| it.code).collect::<Vec<_>>()
+        };
+        assert_eq!(codes(&session, "den"), ["ch-1"]);
+        assert_eq!(codes(&session, ""), ["a"]);
+        assert!(session.state().invite.is_some());
+        receive(&mut session, made(vec![invite("a", "")]));
+        assert_eq!(session.state().invite, None, "it was used");
+    }
+
+    #[test]
+    fn an_invite_to_a_channel_shows_what_it_leads_to_first() {
+        let preview = || {
+            Body::InvitePreview(pb::InvitePreview {
+                code: "ch-1".into(),
+                channel: "den".into(),
+                guest: true,
+                ..Default::default()
+            })
+        };
+        let hello = || Body::ServerHello(pb::ServerHello::default());
+        let accepts = |session: &mut Session| {
+            let proofs = sent(session).into_iter();
+            let mut proofs = proofs.filter_map(|body| match body {
+                Body::AuthProof(proof) => Some((proof.invite, proof.accept_invite)),
+                _ => None,
+            });
+            proofs.next().unwrap()
+        };
+        // Someone new to the server.
+        let mut session = Session::new(Identity::from_seed([7; 32]), None);
+        session.set_invite("ch-1".into());
+        session.opened("ws://localhost:8080");
+        receive(&mut session, hello());
+        assert_eq!(accepts(&mut session), ("ch-1".into(), false));
+        receive(&mut session, preview());
+        let error = pb::Error {
+            code: "confirm_invite".into(),
+            ..Default::default()
+        };
+        receive(&mut session, Body::Error(error));
+        assert_eq!(session.state().preview.as_ref().unwrap().channel, "den");
+        assert!(!session.state().is_online());
+        assert!(session.accept_invite(), "that takes another login");
+        session.opened("ws://localhost:8080");
+        receive(&mut session, hello());
+        assert_eq!(accepts(&mut session), ("ch-1".into(), true));
+        login(&mut session);
+        receive(&mut session, list(&["den"]));
+        assert_eq!(session.state().channel, "den");
+        assert_eq!(session.state().preview, None);
+
+        // Someone who is there already.
+        let mut session = Session::new(Identity::from_seed([7; 32]), None);
+        session.set_invite("ch-1".into());
+        login(&mut session);
+        let looks = |it: &Body| matches!(it, Body::InviteLook(it) if it.code == "ch-1");
+        assert!(sent(&mut session).iter().any(looks));
+        receive(&mut session, preview());
+        receive(&mut session, list(&["den"]));
+        assert_eq!(session.state().channel, "", "not before they accept");
+        assert!(!session.accept_invite());
+        let accepted = |it: &Body| matches!(it, Body::InviteAccept(it) if it.code == "ch-1");
+        assert!(sent(&mut session).iter().any(accepted));
+        receive(&mut session, list(&["den"]));
+        assert_eq!(session.state().channel, "den");
+    }
+
+    #[test]
+    fn a_conversation_waits_for_consent_and_closes_without() {
+        use sha2::{Digest, Sha256};
+
+        let (me, bob) = ([1; 32], [2; 32]);
+        let mut session = Session::new(Identity::from_seed([7; 32]), None);
+        session.accounts = "https://accounts.example".into();
+        session.opened("ws://localhost:8080");
+        let ready = pb::SessionReady {
+            participant_id: ME.into(),
+            user: me.to_vec().into(),
+            handle: "Ann".into(),
+            relayed_voices: 8,
+            ..Default::default()
+        };
+        receive(&mut session, Body::SessionReady(ready));
+        let person = |user: [u8; 32], handle: &str| pb::Person {
+            user: user.to_vec().into(),
+            handle: handle.into(),
+        };
+        // An agent takes part, so nothing is encrypted for people alone.
+        let names = format!("{} {}-helper", "01".repeat(32), "02".repeat(32));
+        let scope = format!("direct/{}", crate::hex(&Sha256::digest(names)));
+        let direct = pb::Direct {
+            scope: scope.clone(),
+            people: vec![person(me, "Ann"), person(bob, "Bob/helper")],
+            ..Default::default()
+        };
+        receive(&mut session, Body::Direct(direct));
+        session.join(&scope);
+        let (accounts, server) = session.ask_consent().unwrap();
+        assert_eq!((accounts, &*server), (vec![me, bob], "localhost:8080"));
+        assert!(session.ask_consent().is_none(), "one at a time");
+        session.say("hi");
+        session.set_voice(true);
+        let writes = |it: &Body| matches!(it, Body::TextPublish(_));
+        let talks = |it: &Body| matches!(it, Body::VoicePublish(_));
+        let early = sent(&mut session);
+        assert!(!early.iter().any(|it| writes(it) || talks(it)), "{early:?}");
+        session.got_consent(Ok(vec![9]));
+        let sent_now = sent(&mut session);
+        let consent = sent_now
+            .iter()
+            .position(|it| matches!(it, Body::DirectConsent(_)));
+        let first = sent_now.iter().position(|it| writes(it) || talks(it));
+        assert!(consent.unwrap() < first.unwrap());
+        assert!(
+            sent_now.iter().any(writes) && sent_now.iter().any(talks),
+            "{sent_now:?}"
+        );
+
+        wait(&mut session, CONSENT_RENEWAL);
+        assert!(session.ask_consent().is_some());
+        session.got_consent(Err("offline".into()));
+        assert_eq!(session.state().closed, None, "the last one still holds");
+
+        // Once they are no contacts, the user can only read.
+        let mut contacts = Contacts {
+            known: true,
+            ..Default::default()
+        };
+        session.set_contacts(&contacts);
+        let why = session.state().closed.clone().unwrap();
+        assert!(why.contains("@Bob") && !session.state().in_voice, "{why}");
+        drain(&mut session);
+        session.say("still there?");
+        assert!(!sent(&mut session).iter().any(writes));
+        contacts.people.push(Contact {
+            account: bob,
+            handle: "Bob".into(),
+            online: false,
+        });
+        session.set_contacts(&contacts);
+        assert!(session.ask_consent().is_some());
+        session.got_consent(Ok(vec![9]));
+        assert_eq!(session.state().closed, None);
     }
 }

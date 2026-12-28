@@ -87,12 +87,15 @@ try {
   await page.keys(url(HOME));
   await page.click("#visit");
   await until("tower", () => page.eval(`document.getElementById("problem")?.hidden && !!document.getElementById("tower")`), 60);
-  await until("arrival", () => /^joined/m.test(mate.log) && /^joined/m.test(guest.log), 60);
+  await until("arrival", () => /^joined/m.test(mate.log), 60);
   assert.equal(await page.eval(`localStorage.getItem("beamspeak.identity").startsWith("protected-v1:")`), true);
-  step("the 3D client arrives, and visits a server on the next floor");
+  await sleep(3000);
+  assert.doesNotMatch(guest.log, /^joined/m, "nobody is seen on another server before they talk");
+  step("the 3D client arrives");
 
   await page.click("#tower");
   await page.keys("v");
+  await until("visit", () => /^joined/m.test(guest.log), 60);
   await hears(mate, "microphone in the tower");
   await hears(guest, "microphone at the far server");
   await until("tone", async () =>
@@ -200,9 +203,10 @@ try {
     "webgl.force-enabled": true,
   });
   page = await firefox.page(`http://127.0.0.1:${LOFT_WEB}/tower.html?server=${encodeURIComponent(url(LOFT))}`);
-  await until("arrival", () => /^joined/m.test(spy.log) && /^joined/m.test(member.log), 60);
+  await until("arrival", () => /^joined/m.test(spy.log), 60);
   await page.click("#tower");
   await page.keys("v");
+  await until("visit", () => /^joined/m.test(member.log), 60);
   await hears(spy, "microphone on the lift");
   await page.hold("a");
   await sleep(1800);

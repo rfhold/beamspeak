@@ -13,7 +13,7 @@ use crate::hex;
 use crate::trust::parse_key;
 
 const KEY: &str = "members";
-const LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+pub(crate) const LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Open ones at the same time.
 const MAX_INVITES: usize = 200;
 
@@ -136,22 +136,26 @@ impl Members {
             Ok(())
         })
         .await?;
-        Ok(Some(self.add_invite(true, 1, now).await?.code))
+        Ok(Some(self.add_invite(new_code()?, true, 1, now).await?.code))
     }
 
-    /// Makes an invite for so many people.
-    pub(crate) async fn invite(&self, people: u32, now: SystemTime) -> Result<Open> {
+    /// Makes an invite for so many people, with a [`new_code`].
+    pub(crate) async fn invite(&self, code: String, people: u32, now: SystemTime) -> Result<Open> {
         ensure!(
             (1..=MAX_INVITED).contains(&people),
             "an invite is for 1 to {MAX_INVITED} people"
         );
-        self.add_invite(false, people, now).await
+        self.add_invite(code, false, people, now).await
     }
 
-    async fn add_invite(&self, owner: bool, people: u32, now: SystemTime) -> Result<Open> {
-        let mut code = [0; 16];
-        getrandom::fill(&mut code)?;
-        let (code, expires) = (hex(&code), now + LIFETIME);
+    async fn add_invite(
+        &self,
+        code: String,
+        owner: bool,
+        people: u32,
+        now: SystemTime,
+    ) -> Result<Open> {
+        let expires = now + LIFETIME;
         self.change(now, |list| {
             ensure!(list.invites.len() < MAX_INVITES, "too many open invites");
             let invite = Invite {
@@ -171,9 +175,10 @@ impl Members {
         })
     }
 
+    /// Also keeps out someone who is no member, but holds an earlier invite.
     pub(crate) async fn remove(&self, user: &[u8; 32], now: SystemTime) -> Result<()> {
         self.change(now, |list| {
-            ensure!(list.members.remove(user).is_some(), "that is not a member");
+            list.members.remove(user);
             for invite in list.invites.values_mut().filter(|it| !it.owner) {
                 invite.barred.insert(*user);
             }
@@ -200,6 +205,15 @@ impl Members {
             let invite = list.invites.remove(code);
             let is_open = invite.is_some_and(|invite| !invite.owner);
             ensure!(is_open, "that invite was already used or has expired");
+            Ok(())
+        })
+        .await
+    }
+
+    /// As [`Self::cancel`], if it is still there.
+    pub(crate) async fn withdraw(&self, code: &str, now: SystemTime) -> Result<()> {
+        self.change(now, |list| {
+            list.invites.remove(code);
             Ok(())
         })
         .await
@@ -254,6 +268,12 @@ impl Members {
         }
         Err(broken(anyhow!("it keeps changing")))
     }
+}
+
+pub(crate) fn new_code() -> Result<String> {
+    let mut code = [0; 16];
+    getrandom::fill(&mut code)?;
+    Ok(hex(&code))
 }
 
 /// With the revision.
@@ -347,7 +367,7 @@ impl Display for List {
     }
 }
 
-fn seconds(time: SystemTime) -> u64 {
+pub(crate) fn seconds(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
@@ -365,8 +385,12 @@ mod tests {
         let (ann, bob) = ([1; 32], [2; 32]);
 
         let members = open("").await.unwrap();
-        let Open { code, expires, .. } = members.invite(1, now).await.unwrap();
-        let late = members.invite(1, now).await.unwrap().code;
+        let Open { code, expires, .. } = members.invite(new_code().unwrap(), 1, now).await.unwrap();
+        let late = members
+            .invite(new_code().unwrap(), 1, now)
+            .await
+            .unwrap()
+            .code;
         assert!(members.redeem("", &ann, now).await.is_err());
 
         let members = open("").await.unwrap();
@@ -379,7 +403,11 @@ mod tests {
         let members = open("").await.unwrap();
         assert!(members.contains(&ann) && !members.contains(&bob));
         assert_eq!(members.users().0, [(ann, "Ann B".into())].into());
-        let code = members.invite(1, now).await.unwrap().code;
+        let code = members
+            .invite(new_code().unwrap(), 1, now)
+            .await
+            .unwrap()
+            .code;
         assert!(members.invites(now).iter().any(|it| it.code == code));
         members.cancel(&code, now).await.unwrap();
         assert!(members.invites(now).iter().all(|it| it.code != code));
@@ -400,7 +428,11 @@ mod tests {
 
         // Someone else changed it.
         let other = open("").await.unwrap();
-        let code = other.invite(1, now).await.unwrap().code;
+        let code = other
+            .invite(new_code().unwrap(), 1, now)
+            .await
+            .unwrap()
+            .code;
         members.redeem(&code, &bob, now).await.unwrap();
         assert!(members.contains(&ann) && members.contains(&bob));
 
@@ -419,15 +451,27 @@ mod tests {
         let (ann, bob, eve) = ([1; 32], [2; 32], [3; 32]);
 
         let members = open().await.unwrap();
-        assert!(members.invite(0, now).await.is_err());
-        assert!(members.invite(MAX_INVITED + 1, now).await.is_err());
-        let code = members.invite(3, now).await.unwrap().code;
+        assert!(members.invite(new_code().unwrap(), 0, now).await.is_err());
+        assert!(
+            members
+                .invite(new_code().unwrap(), MAX_INVITED + 1, now)
+                .await
+                .is_err()
+        );
+        let code = members
+            .invite(new_code().unwrap(), 3, now)
+            .await
+            .unwrap()
+            .code;
         members.redeem(&code, &ann, now).await.unwrap();
         members.redeem(&code, &ann, now).await.unwrap();
         assert_eq!(members.invites(now)[0].people, 2, "Ann counts once");
 
-        // Whoever is removed does not come back with it.
+        // Whoever is removed does not come back with it, even if they were a
+        // guest of a channel and no member.
         members.remove(&ann, now).await.unwrap();
+        members.remove(&[4; 32], now).await.unwrap();
+        assert!(members.redeem(&code, &[4; 32], now).await.is_err());
         let members = open().await.unwrap();
         assert!(members.redeem(&code, &ann, now).await.is_err());
         assert_eq!(members.invites(now)[0].people, 2);
@@ -439,7 +483,11 @@ mod tests {
         assert!(members.invites(now).is_empty());
         assert!(members.redeem(&code, &[4; 32], now).await.is_err());
 
-        let code = members.invite(1, now).await.unwrap().code;
+        let code = members
+            .invite(new_code().unwrap(), 1, now)
+            .await
+            .unwrap()
+            .code;
         members.redeem(&code, &ann, now).await.unwrap();
         assert!(members.contains(&ann), "a new invite is a new chance");
     }

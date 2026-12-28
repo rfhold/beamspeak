@@ -103,6 +103,7 @@ pub async fn start(
         .route("/api/delete", post(delete))
         .route("/api/deleted", get(crate::deleted))
         .route("/api/keys", post(crate::keys::request))
+        .route("/api/contacts", post(crate::contacts::request))
         .route("/api/pass", post(crate::pass))
         .layer(Extension(login))
         .layer(DefaultBodyLimit::max(crate::MAX_BODY))

@@ -4,20 +4,19 @@ use std::collections::BTreeMap;
 use std::time::{Duration, UNIX_EPOCH};
 
 use beamspeak_protocol as pb;
-use beamspeak_tower::{CHANNEL, LAYOUT, Layout};
+use beamspeak_tower::{CHANNEL, LAYOUT};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::{Value, json};
 
 use super::{Agent, Failure, bodies, invalid};
+use crate::access::Standing;
 use crate::connection::now_ms;
 use crate::history::Keep;
 use crate::hub::Member;
 use crate::people::{DIRECT, is_private, parse_user};
-use crate::talk::or_unsaved;
+use crate::talk::{Talker, or_unsaved};
 
 const SCHEME: &str = "beamspeak://";
-/// Where everyone is if nothing else says so.
-const LOBBY: &str = "lobby";
 const PLAIN: AsciiSet = NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
@@ -30,8 +29,8 @@ pub const TEMPLATES: [(&str, &str, &str, &str); 3] = [
         "beamspeak://channels/{channel}{?before}",
         "channel",
         "Channel",
-        "What was said in a channel, latest page first, who is there, and how long messages are \
-         kept. `before` is the number of a message, for older ones. Any name is a channel.",
+        "What was said in a channel, latest page first, who can be seen there, and how long \
+         messages are kept. `before` is the number of a message, for older ones.",
     ),
     (
         "beamspeak://directs/{conversation}{?before}",
@@ -142,6 +141,9 @@ impl Agent {
         if *place == Place::Channel(CHANNEL.into()) && self.has_tower() {
             return Ok(false);
         }
+        if matches!(place, Place::Tower | Place::Surroundings) {
+            return Ok(self.has_tower());
+        }
         match place.scope(&self.0.member) {
             None => Ok(true),
             Some(scope) => Ok(match self.0.check_entry(&scope).await {
@@ -153,8 +155,11 @@ impl Agent {
     }
 
     pub fn has_tower(&self) -> bool {
-        let hub = self.0.shared.hub.lock().unwrap();
-        hub.object(CHANNEL, LAYOUT).is_some()
+        let Talker { member, shared } = &self.0;
+        let hub = shared.hub.lock().unwrap();
+        // Guests of a channel see nothing else.
+        let is_guest = shared.standing(&member.user) == Standing::Outsider;
+        !is_guest && hub.object(CHANNEL, LAYOUT).is_some()
     }
 
     pub async fn resources(&self) -> Result<Vec<Value>, Failure> {
@@ -184,13 +189,14 @@ impl Agent {
                 Place::People,
                 "people",
                 "People",
-                "Who is in the channels right now, by handle.",
+                "Who is in voice in the channels, or near them in the tower. Nobody sees who \
+                 else reads along.",
             ),
             (
                 Place::Channels,
                 "channels",
                 "Channels",
-                "The channels of this server.",
+                "The channels of this server that you may enter.",
             ),
             (
                 Place::Directs,
@@ -237,24 +243,26 @@ impl Agent {
         Ok(resources)
     }
 
-    /// Those that the tower shows. Others exist as soon as someone names them,
-    /// which is for that person to tell.
+    /// Those that its person may enter.
     fn channels(&self) -> Vec<String> {
-        let shared = &self.0.shared;
+        let Talker { member, shared } = &self.0;
         let hub = shared.hub.lock().unwrap();
-        let layout = hub.object(CHANNEL, LAYOUT);
-        let layout = layout.and_then(|it| Layout::parse(&it.value).ok());
-        let mut channels = Vec::new();
-        for (_, site) in layout.iter().flat_map(Layout::sites) {
-            if shared.config.is_here(&site.url) {
-                channels.push(site.lobby.clone());
-                channels.extend(site.rooms.iter().cloned());
+        let list = shared.channel_list(&hub, &member.user);
+        list.channels.into_iter().map(|it| it.name).collect()
+    }
+
+    /// Whether it may still listen at these places.
+    pub fn may_stay<'a>(&self, mut places: impl Iterator<Item = &'a Place>) -> bool {
+        let Talker { member, shared } = &self.0;
+        let may_stay = |place: &Place| match place {
+            // One that was deleted is gone, even if anyone may make it again.
+            Place::Channel(name) => {
+                shared.since(&member.user, name).is_some()
+                    && shared.agents.listens(&member.principal(), name)
             }
-        }
-        if channels.is_empty() {
-            channels.push(LOBBY.into());
-        }
-        channels
+            _ => true,
+        };
+        shared.is_welcome(&member.user) && places.all(may_stay)
     }
 
     /// Everyone in a conversation but this agent.
@@ -338,9 +346,12 @@ impl Agent {
         let mut keep = Keep::default();
         let mut messages = Vec::new();
         let mut more = false;
+        let since = self.0.entry(&scope).await?;
         if let Some(mut history) = self.0.history(&scope).await? {
             keep = history.keep();
-            let page = history.page(0, before.unwrap_or_default(), now_ms()).await;
+            let page = history
+                .page(since, 0, before.unwrap_or_default(), now_ms())
+                .await;
             (messages, more) = or_unsaved(page)?;
         }
         let older = messages.first().filter(|_| more).map(|it| it.number);

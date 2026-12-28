@@ -55,17 +55,18 @@
       <button id="leave" class="quiet" title="Leave this server" aria-label="Leave this server"><i class="icon leave"></i></button>
     </header>
     <nav id="places" aria-label="Channels">
+      <ul><li><button id="home"><i class="icon user"></i><span>Contacts</span><i id="asking" class="pip" title="Someone wants to be your contact" hidden></i></button></li></ul>
       <ul id="channels"></ul>
       <form id="new-channel">
         <i class="icon plus"></i>
-        <input id="channel" placeholder="Join a channel" aria-label="Join a channel" maxlength="64" autocapitalize="off" autocomplete="off">
+        <input id="channel" placeholder="Open a channel" aria-label="Open a channel by name" maxlength="64" autocapitalize="off" autocomplete="off">
       </form>
       <section id="private" aria-label="Private messages" hidden>
         <h2>Private</h2>
         <ul id="directs"></ul>
         <form id="new-direct">
           <i class="icon plus"></i>
-          <input id="person" placeholder="Write to @name" aria-label="Write to someone in private, by name" autocapitalize="off" autocomplete="off" spellcheck="false">
+          <input id="person" placeholder="Write to @contact" aria-label="Write to a contact in private, by name" autocapitalize="off" autocomplete="off" spellcheck="false">
         </form>
       </section>
     </nav>
@@ -95,6 +96,17 @@
     </section>
   </div>
 
+  <div id="stage">
+    <p id="tip" role="status" hidden></p>
+    <div id="notice" hidden>
+      <p id="trouble" role="alert"></p>
+      <button id="sign-in" class="primary">Sign in</button>
+      <form id="redeem" hidden>
+        <input id="invite-link" placeholder="Paste your invite link" aria-label="Invite link" autocapitalize="off" autocomplete="off" spellcheck="false">
+        <button class="primary">Use invite</button>
+      </form>
+    </div>
+
   <main id="chat">
     <header>
       <i id="kind" class="icon hash"></i>
@@ -106,15 +118,9 @@
         <ul role="listbox" aria-label="How long messages are kept" hidden></ul>
       </div>
       <button id="call" hidden></button>
+      <button id="access" class="quiet" title="Access and invites" aria-label="Access and invites" hidden><i class="icon users"></i></button>
+      <button id="close-channel" class="quiet" title="Close this channel" aria-label="Close this channel"><i class="icon close"></i></button>
     </header>
-    <div id="notice" hidden>
-      <p id="trouble" role="alert"></p>
-      <button id="sign-in" class="primary">Sign in</button>
-      <form id="redeem" hidden>
-        <input id="invite-link" placeholder="Paste your invite link" aria-label="Invite link" autocapitalize="off" autocomplete="off" spellcheck="false">
-        <button class="primary">Use invite</button>
-      </form>
-    </div>
     <div class="messages">
       <div id="logs"></div>
       <button id="latest" title="Jump to latest" aria-label="Jump to latest" hidden><i class="icon down"></i></button>
@@ -128,18 +134,84 @@
     </form>
   </main>
 
+  <main id="contacts" class="managed" tabindex="-1" hidden>
+    <header>
+      <i class="icon user"></i>
+      <h1>Contacts</h1>
+    </header>
+    <div class="scroller">
+      <section id="no-contacts" aria-label="About contacts">
+        <p>Choose a channel to read and talk. Nobody sees that you are here until you write or join voice.</p>
+      </section>
+      <div id="book">
+        <div id="contact-lists"></div>
+        <h2>Add a contact</h2>
+        <section aria-label="Add a contact" class="plate">
+          <p>You can write to and call each other once both of you accept. In a channel, the options of a message also let you ask its author.</p>
+          <form id="look-up" class="line">
+            <input id="their-link" placeholder="Paste their contact link" aria-label="Contact link" autocapitalize="off" autocomplete="off" spellcheck="false" required>
+            <button>Open link</button>
+          </form>
+          <div id="invited-by" class="line" hidden>
+            <strong id="link-owner"></strong>
+            <button id="ask-owner" class="primary">Ask to be a contact</button>
+            <button id="dismiss-owner">Not now</button>
+          </div>
+          <div class="line">
+            <button id="show-link">Create my contact link</button>
+            <input id="my-link" aria-label="Your contact link" readonly>
+            <button id="copy-mine" class="primary">Copy link</button>
+            <button id="new-link" title="The old one stops working">New link</button>
+            <button id="end-link" class="danger">Turn off</button>
+          </div>
+          <p id="link-hint" class="hint">Whoever has your link can ask to be your contact. You decide who is.</p>
+          <p id="contact-problem" role="alert"></p>
+        </section>
+        <h2>What others can see</h2>
+        <section aria-label="What others can see" class="plate">
+          <label class="choice"><input id="share-status" type="checkbox" autocomplete="off">Show my contacts when I am online, but not where</label>
+        </section>
+      </div>
+      <section id="finding" aria-label="People on this server" class="plate">
+        <label class="choice"><input id="discoverable" type="checkbox" autocomplete="off">Let members of this server find me by name</label>
+        <form id="search" class="line">
+          <input id="wanted" placeholder="Find a member by name" aria-label="Find a member by name" autocapitalize="off" autocomplete="off" spellcheck="false" minlength="2" required>
+          <button>Find</button>
+        </form>
+        <div id="found"></div>
+      </section>
+    </div>
+  </main>
+
+  <main id="preview" class="managed" tabindex="-1" hidden>
+    <header>
+      <i class="icon hash"></i>
+      <h1 id="preview-title"></h1>
+    </header>
+    <div class="scroller">
+      <section aria-label="Invite">
+        <p id="preview-text"></p>
+        <div class="line">
+          <button id="accept" class="primary">Accept invite</button>
+          <button id="decline">Not now</button>
+        </div>
+      </section>
+    </div>
+  </main>
+
   <main id="roster" class="managed" tabindex="-1" hidden>
     <header>
-      <i class="icon users"></i>
-      <h1>Members</h1>
+      <i id="roster-kind" class="icon users"></i>
+      <h1 id="roster-title">Members</h1>
       <button id="close-members">Close</button>
     </header>
     <div class="scroller">
       <section aria-label="Invite">
-        <p>Only the people listed here can enter this server.</p>
+        <p id="roster-note"></p>
         <form id="new-invite">
           <label for="invited">People</label>
           <input id="invited" type="number" min="1" max="100" value="1" required>
+          <label id="with-past" class="choice"><input id="past" type="checkbox" autocomplete="off">Show what was kept before</label>
           <button id="invite" class="primary"><i class="icon plus"></i>Create invite link</button>
         </form>
         <div id="invitation" class="plate" hidden>
@@ -148,11 +220,33 @@
           <div class="buttons">
             <button id="copy" class="primary">Copy link</button>
             <button id="dismiss">Done</button>
+            <button id="cancel" class="danger">Cancel invite</button>
           </div>
         </div>
       </section>
+      <div id="rules">
+        <h2>Rules</h2>
+        <ul class="plate">
+          <li id="entry-rule"><div><strong>Who can enter</strong></div>
+            <div id="entry" class="menu">
+              <button type="button" aria-label="Who can enter" aria-haspopup="listbox" aria-expanded="false"><span></span></button>
+              <ul role="listbox" aria-label="Who can enter" hidden></ul>
+            </div>
+          </li>
+          <li><div><strong>Who can invite others</strong><small id="inviting-note"></small></div>
+            <div id="inviting" class="menu">
+              <button type="button" aria-label="Who can invite others" aria-haspopup="listbox" aria-expanded="false"><span></span></button>
+              <ul role="listbox" aria-label="Who can invite others" hidden></ul>
+            </div>
+          </li>
+        </ul>
+      </div>
       <p id="roster-status" role="status"></p>
       <div id="roster-lists"></div>
+      <div id="endings" class="line">
+        <button id="give-up" class="danger">Give up my access</button>
+        <button id="delete-channel" class="danger">Delete channel</button>
+      </div>
     </div>
   </main>
 
@@ -175,6 +269,8 @@
       <div id="server-list"></div>
     </div>
   </main>
+
+  </div>
 
   <aside id="people" aria-label="People"></aside>
 </div>

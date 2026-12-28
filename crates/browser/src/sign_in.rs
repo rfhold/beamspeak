@@ -110,12 +110,13 @@ pub(crate) async fn get_pass(
         .ok_or_else(|| PassProblem::Failed(text("error").unwrap_or("no pass came back".into())))
 }
 
-pub(crate) async fn keys(accounts: &str, request: &[u8]) -> Result<Vec<u8>, String> {
+/// Sends what a device signed to one of the service's addresses for that.
+pub(crate) async fn ask(accounts: &str, about: &str, request: &[u8]) -> Result<Vec<u8>, String> {
     let options = RequestInit::new();
     options.set_method("POST");
     options.set_redirect(web_sys::RequestRedirect::Error);
     options.set_body(&beamspeak_core::hex(request).into());
-    let sent = window().fetch_with_str_and_init(&format!("{accounts}/api/keys"), &options);
+    let sent = window().fetch_with_str_and_init(&format!("{accounts}/api/{about}"), &options);
     let response: Response = JsFuture::from(sent)
         .await
         .map_err(describe)?
@@ -125,7 +126,7 @@ pub(crate) async fn keys(accounts: &str, request: &[u8]) -> Result<Vec<u8>, Stri
         .map_err(describe)?;
     let text = |name: &str| Reflect::get(&answer, &name.into()).ok()?.as_string();
     text("answer")
-        .filter(|it| it.len() <= 128 * 1024)
+        .filter(|it| it.len() <= 1024 * 1024)
         .and_then(|it| beamspeak_core::parse_hex(&it))
-        .ok_or_else(|| text("error").unwrap_or("no keys came back".into()))
+        .ok_or_else(|| text("error").unwrap_or("the account service did not answer".into()))
 }

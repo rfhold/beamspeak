@@ -220,6 +220,29 @@ impl Identity {
         self.key_request(grant, account, claim, false)
     }
 
+    /// Asks the account service about contacts. With the name of the request.
+    pub(crate) fn contact_request(
+        &self,
+        grant: &Grant,
+        account: &[u8; 32],
+        action: Option<pb::contact_request::Action>,
+    ) -> Option<([u8; 32], Vec<u8>)> {
+        let nonce = random::<32>()?;
+        let mut request = pb::ContactRequest {
+            device: self.public_key().to_vec().into(),
+            account: account.to_vec().into(),
+            issuer: grant.issuer.to_vec().into(),
+            time_ms: now(),
+            nonce: nonce.to_vec().into(),
+            signature: Default::default(),
+            action,
+        };
+        request.signature = self
+            .signature(&pb::contact_request_payload(&request))
+            .into();
+        Some((nonce, request.encode_to_vec()))
+    }
+
     fn key_request(
         &self,
         grant: &Grant,

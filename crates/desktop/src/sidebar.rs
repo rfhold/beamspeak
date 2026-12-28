@@ -12,6 +12,7 @@ use gpui_kit::{
 
 use crate::app::{BeamSpeak, View};
 use crate::assets::Glyph;
+use crate::contacts::home;
 use crate::dots::{activity, levels};
 use crate::mention::mark;
 use crate::people::avatar;
@@ -74,7 +75,7 @@ impl BeamSpeak {
                             .children(state.is_waiting().then(|| activity(8, self.seconds()))),
                     ),
             )
-            .when(self.has_3d, |row| {
+            .when(self.has_3d && !state.is_guest, |row| {
                 row.child(
                     Button::new("visit-3d")
                         .ghost()
@@ -101,17 +102,34 @@ impl BeamSpeak {
     fn channel_list(&self, state: &State, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let channels = self.channels_of(&state.server);
+        let channels = self.channels_of(state);
+        let shows_channel = self.page() == View::Chat && self.phone.is_none();
+        let is_private = |name: &str| {
+            let mut listed = state.channels.iter();
+            listed.any(|it| it.private && it.name == name)
+        };
         let channels = channels.iter().enumerate().map(|(index, name)| {
-            let shown = self.view == View::Chat && self.phone.is_none();
-            let current = *name == state.channel && shown;
+            let current = *name == state.channel && shows_channel;
+            let glyph = match is_private(name) {
+                true => Glyph::Lock,
+                false => Glyph::Hash,
+            };
             let target = name.clone();
             let called = state.mentioned.contains(name);
-            place(("channel", index), Glyph::Hash, name, current, cx)
+            place(("channel", index), glyph, name, current, cx)
                 .when(called, |row| row.child(div().flex_1()).child(mark()))
                 .on_click(cx.listener(move |this, _, _, cx| this.join(&target, cx)))
                 .test_support()
         });
+        let is_home = self.page() == View::Contacts;
+        let contacts = place("contacts", Glyph::User, home(state), is_home, cx)
+            .when(!state.contacts.asking.is_empty(), |row| {
+                let pip = div().flex_none().size(px(8.)).rounded_full().bg(system());
+                row.text_color(bright()).child(div().flex_1()).child(pip)
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.turn_to(View::Contacts, cx)))
+            .test_support();
+        let may_enter = state.is_admitted() && !state.is_guest;
         v_flex()
             .flex_1()
             .min_h_0()
@@ -120,13 +138,14 @@ impl BeamSpeak {
             // Room for the scrollbar.
             .pr(px(14.))
             .gap_0p5()
+            .child(contacts)
             .children(channels)
-            .child(
+            .children(may_enter.then(|| {
                 Input::new(&self.new_channel)
                     .aria_label("Join a channel")
                     .appearance(false)
-                    .prefix(Icon::new(Glyph::Plus).small().text_color(muted)),
-            )
+                    .prefix(Icon::new(Glyph::Plus).small().text_color(muted))
+            }))
             .children(self.direct_list(state, cx))
     }
 
@@ -136,7 +155,7 @@ impl BeamSpeak {
             return None;
         }
         let muted = cx.theme().muted_foreground;
-        let shown = self.phone.as_ref().filter(|_| self.view == View::Chat);
+        let shown = self.phone.as_ref().filter(|_| self.page() == View::Chat);
         let directs = state.listed_directs().into_iter().enumerate();
         let directs = directs.map(|(index, (scope, direct))| {
             let name = direct.name();
@@ -177,12 +196,16 @@ impl BeamSpeak {
     /// Leads owners to what they manage.
     fn managing(&self, state: &State, cx: &mut Context<Self>) -> Option<Div> {
         let at_home = state.server == self.home;
+        let members = match state.can_manage {
+            true => "Members",
+            false => "Invite people",
+        };
         let links = [
             (
-                state.can_invite,
+                state.can_invite || state.can_manage,
                 "members",
                 Glyph::Users,
-                "Members",
+                members,
                 View::Members,
             ),
             (
@@ -307,7 +330,7 @@ impl BeamSpeak {
             );
         if !voice.in_voice {
             // A conversation has its own button.
-            if self.phone.is_some() {
+            if self.phone.is_some() || state.channel.is_empty() {
                 return panel.child(myself);
             }
             return panel.child(myself).child(
@@ -346,13 +369,15 @@ impl BeamSpeak {
                         .tooltip("Go there")
                         .on_click(cx.listener(|this, _, _, cx| this.go_to_voice(cx))),
                 )
-                .children(self.phone.is_none().then(|| {
-                    Button::new("talk-here")
-                        .label("Talk here")
-                        .tooltip("Moves your voice to this server")
-                        .disabled(!state.is_online())
-                        .on_click(cx.listener(|this, _, _, _| this.talk_here()))
-                }))
+                .children(
+                    (self.phone.is_none() && !state.channel.is_empty()).then(|| {
+                        Button::new("talk-here")
+                            .label("Talk here")
+                            .tooltip("Moves your voice to this server")
+                            .disabled(!state.is_online())
+                            .on_click(cx.listener(|this, _, _, _| this.talk_here()))
+                    }),
+                )
         });
         panel.child(myself).children(elsewhere).child(
             h_flex()

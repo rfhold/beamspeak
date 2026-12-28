@@ -7,13 +7,18 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use beamspeak_accounts::review;
-use beamspeak_core::{Entry, Identity, Talk, connection_address, is_direct};
+use beamspeak_core::{
+    ContactAction, Entry, Identity, Limit, Relation, Talk, connection_address, is_direct,
+};
 use beamspeak_native::{Audio, Engine, Microphone, Speaker};
 use beamspeak_server::{Config, Server, Trust, gateway};
 use beamspeak_voice::{FRAME, MonoFrame, StereoFrame, tone};
 use clap::Parser;
 use tokio::net::TcpListener;
 use tower_http::services::ServeDir;
+
+const WELCOME: &str = "Welcome! I’m a test client. Accept my contact request under Contacts, \
+                       then message me privately or call to hear a short tone.";
 
 #[derive(Parser)]
 struct Options {
@@ -115,8 +120,15 @@ async fn serve(
                 .await?;
             moderator
                 .state
-                .wait_for(|s| s.is_online() && s.is_owner)
+                .wait_for(|s| s.is_online() && s.is_owner && s.keep.is_some_and(|it| it.settled))
                 .await?;
+            // Whoever comes can read the welcome.
+            moderator.update(|c| c.set_keep(Limit::Forever));
+            robin
+                .state
+                .wait_for(|s| s.keep.is_some_and(|it| it.limit == Limit::Forever))
+                .await?;
+            robin.update(|c| c.say(WELCOME));
             anyhow::Ok(())
         })
         .await
@@ -186,6 +198,7 @@ async fn participate(
 ) -> Result<()> {
     let mut reviewer = None;
     let mut scope = String::new();
+    let mut has_opened = false;
     loop {
         tokio::select! {
             changed = current.changed() => changed?,
@@ -221,25 +234,27 @@ async fn participate(
         }
         let state = robin.state.borrow();
         ensure!(state.is_online(), "Robin disconnected");
-        // A deleted account's other devices can stay in the lobby until their passes expire.
+        // A deleted account's other devices can stay until their passes expire.
         let active = *current.borrow_and_update();
         if reviewer.is_some() && active != reviewer {
             reviewer = None;
+            has_opened = false;
             scope.clear();
             robin.update(|c| {
                 c.set_call(false);
                 c.close_direct();
             });
         }
-        if let Some(id) = active
-            && reviewer.is_none()
-            && state.members.values().any(|m| m.user == id)
-        {
+        let Some(id) = active else {
+            continue;
+        };
+        if reviewer.is_none() {
             reviewer = Some(id);
-            robin.update(|c| {
-                c.say("Welcome! I’m a test client. Message me privately or call to hear a short tone.");
-                c.open_direct(&["Reviewer".into()]);
-            });
+            robin.update(move |c| c.contact(ContactAction::Ask(id)));
+        }
+        if !has_opened && state.contacts.relation(&id) == Relation::Contact {
+            has_opened = true;
+            robin.update(|c| c.open_direct(&["Reviewer".into()]));
         }
     }
 }

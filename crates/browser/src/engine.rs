@@ -252,9 +252,25 @@ impl Handle {
                 } => {
                     let handle = self.clone();
                     spawn_local(async move {
-                        let keys = sign_in::keys(&accounts, &request).await.ok();
+                        let keys = sign_in::ask(&accounts, "keys", &request).await.ok();
                         handle.update(|driver| driver.client.got_keys(id, keys));
                     });
+                }
+                Output::Contacts {
+                    accounts,
+                    id,
+                    request,
+                } => {
+                    let handle = self.clone();
+                    spawn_local(async move {
+                        let answer = sign_in::ask(&accounts, "contacts", &request).await;
+                        handle.update(|driver| driver.client.got_contacts(id, answer));
+                    });
+                }
+                Output::Reconnect => {
+                    driver.socket = None;
+                    driver.client.closed("accepting the invite");
+                    self.redial(driver.connection, Duration::ZERO);
                 }
             }
         }
@@ -271,7 +287,8 @@ impl Handle {
                 use beamspeak_core::PassProblem::Failed;
                 let grant = sign_in::get_pass(&accounts, &key, code).await?;
                 if let Some(request) = identity.refill(&grant).map_err(Failed)? {
-                    let answer = sign_in::keys(&accounts, &request).await.map_err(Failed)?;
+                    let answer = sign_in::ask(&accounts, "keys", &request).await;
+                    let answer = answer.map_err(Failed)?;
                     identity.refilled(&request, &answer).map_err(Failed)?;
                 }
                 Ok(grant)

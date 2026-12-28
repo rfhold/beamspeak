@@ -36,8 +36,8 @@ extension Font {
 
 /// Outlines from Lucide, as in the other clients.
 enum Glyph: String {
-    case mic, micOff = "mic-off", call = "phone", hangUp = "phone-off", captions, people = "users", send
-    case hash, message = "message-circle", leave = "log-out", server, more = "ellipsis", voice = "audio-lines"
+    case mic, micOff = "mic-off", call = "phone", hangUp = "phone-off", captions, user, people = "users", send
+    case hash, lock, message = "message-circle", leave = "log-out", server, more = "ellipsis", voice = "audio-lines"
 }
 
 struct Sign: View {
@@ -102,6 +102,20 @@ struct Dots: View {
 /// Something is new here.
 struct Pip: View {
     var body: some View { Circle().fill(Color.system).frame(width: 7, height: 7).accessibilityLabel("New") }
+}
+
+/// What comes next in a list or on a page.
+struct Section: View {
+    let title: String
+    var unread = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(title).font(.ours(14, "Medium")).foregroundStyle(Color.muted)
+            if unread { Pip() }
+        }
+        .padding(.top, 18).padding(.bottom, 4).padding(.leading, 4).accessibilityAddTraits(.isHeader)
+    }
 }
 
 /// The one thing to do next.

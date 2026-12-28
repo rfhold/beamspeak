@@ -25,10 +25,6 @@ struct Args {
     #[command(flatten)]
     client: ClientArgs,
 
-    /// Channels to list. The first is joined on connecting.
-    #[arg(long, value_delimiter = ',', default_value = "lobby,general,music")]
-    channels: Vec<String>,
-
     /// Print your public key, for a server's allowlist, and exit.
     #[arg(long)]
     show_key: bool,
@@ -60,7 +56,6 @@ fn main() -> Result<()> {
         }),
         recent,
         has_3d: client_in_3d().is_some(),
-        channels: args.channels,
     };
     let app = gpui_kit::application().with_assets(Icons);
     app.run(move |cx| {
@@ -126,7 +121,6 @@ impl Client {
         match command {
             Command::Connect {
                 server,
-                channel,
                 alias,
                 direct_voice,
             } => {
@@ -141,7 +135,7 @@ impl Client {
                     direct_voice,
                     ..self.args.clone()
                 };
-                self.connect(args, channel);
+                self.connect(args);
             }
             Command::Disconnect => self.engine = None,
             Command::Show { server, channel } => {
@@ -162,9 +156,17 @@ impl Client {
                 client.close_direct();
                 client.join(&channel);
             }),
+            Command::AcceptInvite => self.update(|client| client.accept_invite()),
+            Command::DeclineInvite => self.update(|client| client.decline_invite()),
+            Command::Contact(action) => self.update(move |client| client.contact(action)),
+            Command::SetDiscoverable(on) => {
+                self.update(move |client| client.set_discoverable(on));
+            }
+            Command::Search(text) => self.update(move |client| client.search_people(&text)),
+            Command::CloseDirect => self.update(|client| client.close_direct()),
             Command::ShowDirect(scope) => self.update(move |client| client.show_direct(&scope)),
             Command::WriteTo(people) => self.update(move |client| {
-                // The channel is where it says if there is no such person.
+                // Otherwise the last one would say why this is not possible.
                 client.close_direct();
                 client.open_direct(&people);
             }),
@@ -210,7 +212,28 @@ impl Client {
             Command::Erase { channel, number } => {
                 self.update(move |client| client.erase(&channel, number));
             }
-            Command::Invite(people) => self.update(move |session| session.create_invite(people)),
+            Command::WatchChannel(channel) => {
+                self.update(move |client| client.watch_channel(channel.as_deref()));
+            }
+            Command::Invite {
+                people,
+                channel,
+                history,
+            } => self.update(move |client| client.create_invite(people, &channel, history)),
+            Command::SetInviting(inviting) => {
+                self.update(move |client| client.set_inviting(&inviting));
+            }
+            Command::SetChannel {
+                name,
+                private,
+                inviting,
+            } => self.update(move |client| client.set_channel(&name, private, &inviting)),
+            Command::RemoveChannel(name) => {
+                self.update(move |client| client.remove_channel(&name));
+            }
+            Command::Revoke { channel, user } => {
+                self.update(move |client| client.revoke(&channel, user));
+            }
             Command::DismissInvite => self.update(|session| session.dismiss_invite()),
             Command::SetCaptions(on) => {
                 // Also after connecting again.
@@ -258,13 +281,12 @@ impl Client {
         Ok(())
     }
 
-    fn connect(&mut self, args: ClientArgs, channel: String) {
+    fn connect(&mut self, args: ClientArgs) {
         self.sign_in = true;
         // Lets go of the sound devices before they are opened again.
         self.engine = None;
         match Engine::start(args.config(self.identity.clone(), None)) {
             Ok(engine) => {
-                engine.update(move |session| session.join(&channel));
                 self.report(state(&engine));
                 self.engine = Some(engine);
             }

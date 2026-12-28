@@ -78,11 +78,20 @@ fn ask(url: &str) -> Result<Vec<[u8; 32]>> {
 
 /// Doing this again finishes what was interrupted.
 async fn forget(shared: &Shared, gone: &[[u8; 32]]) -> Result<()> {
-    if let Some(members) = &shared.config.members {
-        for user in gone {
-            members.forget(user, SystemTime::now()).await?;
+    for user in gone {
+        if let Some(members) = &shared.config.members {
+            let now = SystemTime::now();
+            for code in shared.access.made(user) {
+                // Without a maker it would count as an owner's.
+                members.withdraw(&code, now).await?;
+            }
+            members.forget(user, now).await?;
+        }
+        if shared.access.knows(user) {
+            shared.access.forget(user).await?;
         }
     }
+    shared.enforce();
     if let Some(histories) = &shared.histories {
         for scope in histories.scopes().await? {
             let mut history = histories.open(&scope, now_ms()).await?;
@@ -91,7 +100,7 @@ async fn forget(shared: &Shared, gone: &[[u8; 32]]) -> Result<()> {
                 .and_then(parse_user)
                 .is_some_and(|it| gone.contains(&it))
             {
-                history.clear().await?;
+                drop(history.clear().await?);
                 continue;
             }
             let is_theirs = |user: &[u8]| gone.iter().any(|it| it == user);

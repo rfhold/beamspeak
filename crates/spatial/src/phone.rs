@@ -1,8 +1,8 @@
 //! The user's phone, for private conversations and calls.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-use beamspeak_core::{Entry, Talk, is_direct};
+use beamspeak_core::{ContactAction, Entry, Relation, Talk, is_direct};
 use bevy::prelude::*;
 
 use crate::hud::{Action, button, panel, show_face};
@@ -10,8 +10,10 @@ use crate::look::{Fonts, LINE, MUTED, PANEL, SYSTEM, TEXT, name_color};
 use crate::touch::TouchScreen;
 use crate::world::{Client, Person, Player, Typing};
 
-const CONVERSATIONS_LISTED: usize = 7;
-const NEARBY_LISTED: usize = 4;
+const REQUESTS_LISTED: usize = 2;
+const CONVERSATIONS_LISTED: usize = 6;
+const CONTACTS_LISTED: usize = 4;
+const NEARBY_LISTED: usize = 3;
 /// The text client shows more.
 const MESSAGES_KEPT: usize = 24;
 const LETTERS_SHOWN: usize = 600;
@@ -38,9 +40,12 @@ pub struct Phone {
     messages: HashMap<String, VecDeque<Entry>>,
     /// Counts changes of these.
     version: u64,
-    /// What the rows of the list stand for: scopes, and handles of people nearby.
+    /// What the rows of the list stand for: scopes, handles of contacts, and the
+    /// accounts of people nearby and of those who ask to be contacts.
     listed: Vec<String>,
-    nearby: Vec<String>,
+    contacts: Vec<String>,
+    nearby: Vec<[u8; 32]>,
+    asking: Vec<[u8; 32]>,
 }
 
 impl Phone {
@@ -91,9 +96,28 @@ impl Phone {
         }
     }
 
-    pub fn write_to_nearby(&mut self, index: usize, client: &Client) {
-        if let Some(handle) = self.nearby.get(index).cloned() {
+    pub fn write_to_contact(&mut self, index: usize, client: &Client) {
+        if let Some(handle) = self.contacts.get(index).cloned() {
             self.write_to(&handle, client);
+        }
+    }
+
+    /// Asks someone nearby to be a contact.
+    pub fn ask_nearby(&self, index: usize, client: &Client) {
+        if let Some(account) = self.nearby.get(index).copied() {
+            let action = ContactAction::Ask(account);
+            client.0.update(move |client| client.contact(action));
+        }
+    }
+
+    /// Accepts or declines someone who asked to be a contact.
+    pub fn answer(&self, index: usize, accepts: bool, client: &Client) {
+        if let Some(account) = self.asking.get(index).copied() {
+            let action = match accepts {
+                true => ContactAction::Ask(account),
+                false => ContactAction::Decline(account),
+            };
+            client.0.update(move |client| client.contact(action));
         }
     }
 
@@ -119,11 +143,20 @@ impl Phone {
         });
     }
 
+    /// Whether the user can only read the conversation in view.
+    pub fn is_closed(&self, client: &Client) -> bool {
+        let phone = client.0.phone.borrow();
+        matches!(self.view, View::Chat(_)) && phone.as_ref().is_some_and(|it| it.closed.is_some())
+    }
+
     /// Whether what the user has typed can be sent.
     pub fn is_ready(&self, client: &Client) -> bool {
         match &self.view {
-            View::Chat(scope) => (client.0.phone.borrow().as_ref())
-                .is_some_and(|phone| phone.channel == *scope && phone.is_online()),
+            View::Chat(scope) => {
+                (client.0.phone.borrow().as_ref())
+                    .is_some_and(|phone| phone.channel == *scope && phone.is_online())
+                    && !self.is_closed(client)
+            }
             _ => client.0.state.borrow().is_online(),
         }
     }
@@ -149,7 +182,7 @@ impl Phone {
     pub fn purpose(&self, client: &Client) -> String {
         match self.view {
             View::Away => "say something nearby".into(),
-            View::List => "write to someone by @name".into(),
+            View::List => "write to a contact by @name".into(),
             View::Chat(_) => {
                 let phone = client.0.phone.borrow();
                 let name = phone.as_ref().map(|it| it.title()).unwrap_or_default();
@@ -170,6 +203,8 @@ impl Phone {
             ("Someone is calling (P)", true)
         } else if others.any(|it| it.is_unread()) {
             ("New message (P)", true)
+        } else if !state.contacts.asking.is_empty() {
+            ("Contact request (P)", true)
         } else {
             ("Phone (P)", false)
         }
@@ -304,10 +339,15 @@ enum Content {
     #[default]
     Nothing,
     List {
+        /// Who asks to be a contact.
+        asking: Vec<String>,
         /// Each with what is new there.
         directs: Vec<(String, &'static str)>,
         more: usize,
-        nearby: Vec<String>,
+        /// Those without a conversation, and what is known about them.
+        contacts: Vec<(String, &'static str)>,
+        /// Others in the tower, and what they are to the user.
+        nearby: Vec<(String, &'static str)>,
         /// What came of writing to someone.
         note: String,
     },
@@ -344,22 +384,45 @@ fn content(
             });
             let directs = directs.collect();
             let known = |handle: &str| all.iter().any(|(_, it)| it.people == [handle]);
-            // People on other servers may be unknown here.
-            let here = people.iter().filter(|it| it.guest_of.is_none());
-            let handles = here.map(|it| it.member.handle.clone());
-            let handles: BTreeSet<_> = handles
-                .filter(|it| !it.is_empty() && *it != state.handle && !known(it))
+            let friends = state.contacts.people.iter();
+            let friends = friends.filter(|it| !known(&it.handle));
+            let friends = friends.take(CONTACTS_LISTED);
+            let contacts: Vec<_> = friends
+                .map(|it| (it.handle.clone(), if it.online { "online" } else { "" }))
                 .collect();
-            let nearby: Vec<_> = handles.into_iter().take(NEARBY_LISTED).collect();
+            // Only an account can be asked, not one of its agents.
+            let strangers = people.iter().filter_map(|it| {
+                let member = &it.member;
+                let owner = member.handle.split('/').next()?;
+                let relation = state.contacts.relation(&member.user);
+                let is_one = !owner.is_empty()
+                    && owner != state.handle
+                    && matches!(relation, Relation::Stranger | Relation::Asked);
+                let note = match relation {
+                    Relation::Asked => "asked",
+                    _ => "add contact",
+                };
+                is_one.then(|| (member.user, (owner.to_string(), note)))
+            });
+            let strangers: BTreeMap<_, _> = strangers.collect();
+            let strangers = strangers.into_iter().take(NEARBY_LISTED);
+            let asking = state.contacts.asking.iter().take(REQUESTS_LISTED);
+            let problem = [Some(&phone.problem), state.contacts.problem.as_ref()];
+            let mut problem = problem.into_iter().flatten().filter(|it| !it.is_empty());
             let note = match &phone.wanted {
                 Some(_) => "Looking for them".into(),
-                None => phone.problem.clone(),
+                None => problem.next().cloned().unwrap_or_default(),
             };
             phone.listed = shown.iter().map(|(scope, _)| scope.to_string()).collect();
-            phone.nearby.clone_from(&nearby);
+            phone.contacts = contacts.iter().map(|(handle, _)| handle.clone()).collect();
+            phone.asking = asking.clone().map(|it| it.account).collect();
+            let (accounts, nearby) = strangers.unzip();
+            phone.nearby = accounts;
             Content::List {
+                asking: asking.map(|it| it.handle.clone()).collect(),
                 directs,
                 more,
+                contacts,
                 nearby,
                 note,
             }
@@ -376,6 +439,7 @@ fn content(
                 tower_voice: state.in_voice && shown.is_some_and(|it| it.can_call() || it.in_voice),
                 note: match shown {
                     Some(it) if !online => it.status.label().into(),
+                    Some(it) if it.closed.is_some() => it.closed.clone().unwrap_or_default(),
                     Some(it) if in_call => format!("{} · {}", it.voice_summary(), it.privacy()),
                     Some(it) if ringing => format!("Call · {}", it.privacy()),
                     Some(it) => it.privacy().into(),
@@ -411,12 +475,20 @@ fn show(
     screen.with_children(|screen| match &now {
         Content::Nothing => {}
         Content::List {
+            asking,
             directs,
             more,
+            contacts,
             nearby,
             note,
         } => {
-            heading(screen, "Private", "", None, &fonts);
+            heading(screen, "Private", note, None, &fonts);
+            if !asking.is_empty() {
+                words(screen, "Would like to be your contact", MUTED, &fonts);
+            }
+            for (index, name) in asking.iter().enumerate() {
+                request(screen, index, name, &fonts);
+            }
             for (index, (name, news)) in directs.iter().enumerate() {
                 let color = if news.is_empty() { MUTED } else { TEXT };
                 person(screen, Action::Direct(index), name, news, color, &fonts);
@@ -424,16 +496,22 @@ fn show(
             if *more > 0 {
                 words(screen, &format!("and {more} more"), MUTED, &fonts);
             }
+            if !contacts.is_empty() {
+                words(screen, "Contacts", MUTED, &fonts);
+            }
+            for (index, (name, news)) in contacts.iter().enumerate() {
+                person(screen, Action::WriteTo(index), name, news, MUTED, &fonts);
+            }
             if !nearby.is_empty() {
                 words(screen, "In the tower", MUTED, &fonts);
             }
-            for (index, name) in nearby.iter().enumerate() {
-                person(screen, Action::WriteTo(index), name, "", MUTED, &fonts);
+            for (index, (name, news)) in nearby.iter().enumerate() {
+                person(screen, Action::Ask(index), name, news, MUTED, &fonts);
             }
-            if directs.is_empty() && nearby.is_empty() {
-                words(screen, "Nobody has written yet.", MUTED, &fonts);
+            if directs.is_empty() && contacts.is_empty() {
+                let hint = "Only your contacts can write to you or call you, and you them.";
+                words(screen, hint, MUTED, &fonts);
             }
-            words(screen, note, SYSTEM, &fonts);
         }
         Content::Chat {
             title,
@@ -545,6 +623,31 @@ fn heading(
         }
     });
     words(parent, note, SYSTEM, fonts);
+}
+
+/// Someone who asks to be a contact, and the answers.
+fn request(parent: &mut ChildSpawnerCommands, index: usize, name: &str, fonts: &Fonts) {
+    let row = Node {
+        align_items: AlignItems::Center,
+        column_gap: px(8),
+        padding: UiRect::left(px(10)),
+        flex_shrink: 0.0,
+        ..default()
+    };
+    parent.spawn(row).with_children(|row| {
+        show_face(row, name);
+        let space = Node {
+            flex_grow: 1.0,
+            flex_basis: px(0),
+            min_width: px(0),
+            overflow: Overflow::clip(),
+            ..default()
+        };
+        let words = (Text::new(name), fonts.regular(15.0), TextColor(TEXT));
+        row.spawn(space).with_child(words);
+        key(row, Action::Accept(index), "Accept", fonts);
+        key(row, Action::Decline(index), "Decline", fonts);
+    });
 }
 
 fn person(

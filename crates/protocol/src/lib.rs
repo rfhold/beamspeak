@@ -15,7 +15,7 @@ pub use prost::Message;
 pub use envelope::Body;
 pub use rtc_signal::Signal;
 
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 pub const MAX_PREKEYS: usize = 100;
 pub const SHARE_BATCH: usize = 16;
 /// Private history and unused public prekeys each last thirty days.
@@ -26,6 +26,32 @@ pub fn key_request_payload(request: &KeyRequest) -> Vec<u8> {
     unsigned.signature = Default::default();
     [b"beamspeak-keys-v1\0".as_slice(), &unsigned.encode_to_vec()].concat()
 }
+
+pub fn contact_request_payload(request: &ContactRequest) -> Vec<u8> {
+    let mut unsigned = request.clone();
+    unsigned.signature = Default::default();
+    [
+        b"beamspeak-contacts-v1\0".as_slice(),
+        &unsigned.encode_to_vec(),
+    ]
+    .concat()
+}
+
+/// The purpose for which the account service seals a [`Consent`].
+pub const CONSENT: &str = "consent";
+
+/// Comes before the code in the link that asks someone to be a contact.
+pub const CONTACT_MARK: &str = "#contact=";
+
+/// What to send someone who may ask to be a contact. The page behind it belongs
+/// to the account service.
+pub fn contact_link(accounts: &str, code: &str) -> String {
+    format!("{}/{CONTACT_MARK}{code}", accounts.trim_end_matches('/'))
+}
+
+/// How the codes of invites to a single channel begin.
+pub const CHANNEL_CODE: &str = "ch-";
+
 /// The longest message a server accepts.
 pub const MAX_TEXT_BYTES: usize = 4096;
 pub const MAX_ALIAS_CHARS: usize = 32;

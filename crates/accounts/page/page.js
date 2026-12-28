@@ -5,6 +5,7 @@ history.replaceState(null, "", location.pathname);
 const recovery = wanted.get("recover") ?? undefined;
 const linking = wanted.has("key");
 const request = wanted.get("agent");
+let contact = wanted.get("contact");
 let leaving = wanted.has("delete");
 let session;
 // Whether the account has a name that is only theirs.
@@ -91,6 +92,7 @@ async function goOn() {
   if (!named) return chooseName("");
   if (request) return askConsent();
   if (leaving) return askDeletion();
+  if (contact) return show("befriend");
   if (!linking) return showAccount();
   const { go } = await call("approve", {
     session,
@@ -128,6 +130,36 @@ async function askConsent() {
   show("consent");
 }
 
+// Whose link it is that led here.
+const owner = contact && call("contacts/visit", { code: contact });
+owner?.then(
+  ({ name }) => {
+    for (const place of document.querySelectorAll(".contact")) place.textContent = `@${name}`;
+    get("purpose").textContent = `Sign in to become a contact of @${name}.`;
+  },
+  (error) => {
+    contact = undefined;
+    get("problem").textContent = error.message;
+  },
+);
+
+function draw(place, picture) {
+  const svg = new DOMParser().parseFromString(picture, "image/svg+xml").documentElement;
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "The link as a QR code");
+  get(place).replaceChildren(svg);
+}
+
+// Makes a new link if `on`, and ends the last one if not.
+async function showContact(on) {
+  const { link, picture } = await call("contacts/link", { session, on });
+  get("contact").hidden = !link;
+  get("show-contact").hidden = !!link;
+  if (!link) return;
+  draw("contact-picture", picture);
+  get("contact-link").value = link;
+}
+
 function chooseName(current) {
   get("new-name").value = current;
   show("naming");
@@ -157,6 +189,7 @@ async function showAccount() {
     row.append(link);
     return row;
   }));
+  await showContact();
   show("account");
   registering.ask();
 }
@@ -284,14 +317,29 @@ listen(get("add"), "click", async () => {
 });
 listen(get("add-device"), "click", async () => {
   const { link, picture } = await call("devices/add", { session });
-  const svg = new DOMParser().parseFromString(picture, "image/svg+xml").documentElement;
-  svg.setAttribute("role", "img");
-  svg.setAttribute("aria-label", "The link as a QR code");
-  get("picture").replaceChildren(svg);
+  draw("picture", picture);
   get("link").value = link;
   get("addition").hidden = false;
 });
-listen(get("link"), "focus", () => get("link").select());
+for (const id of ["link", "contact-link"]) listen(get(id), "focus", () => get(id).select());
+listen(get("show-contact"), "click", () => showContact(true));
+listen(get("new-contact"), "click", async () => {
+  if (confirm("The link that you have now stops working.")) await showContact(true);
+});
+listen(get("end-contact"), "click", async () => {
+  if (confirm("The link that you have now stops working.")) await showContact(false);
+});
+listen(get("ask"), "click", async () => {
+  await call("contacts/visit", { session, code: contact });
+  contact = undefined;
+  show("asked");
+});
+for (const id of ["ignore", "to-account"]) {
+  listen(get(id), "click", async () => {
+    contact = undefined;
+    await showAccount();
+  });
+}
 
 if (linking) {
   const device = wanted.get("device") || "this device";

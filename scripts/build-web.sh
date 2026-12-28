@@ -12,6 +12,12 @@ for client in beamspeak_web beamspeak-spatial beamspeak_media; do
         "target/wasm32-unknown-unknown/web/$client.wasm"
 done
 cp -r crates/web/static/. crates/desktop/fonts crates/desktop/icons target/web/
+# Firefox may use a style sheet from before for the same address, even after an update.
+style=$(sha256sum <target/web/style.css | cut -c1-16)
+for page in index tower; do
+    sed -i "s|href=\"style.css\"|href=\"style.css?$style\"|" "target/web/$page.html"
+    grep -q "style.css?$style" "target/web/$page.html"
+done
 # The service worker keeps these, by what is in them.
 files=$(cd target/web && find . -type f ! -name sw.js ! -name '*LICENSE' ! -name OFL.txt ! -name '.*' -printf '%P\n' | LC_ALL=C sort |
     while read -r path; do

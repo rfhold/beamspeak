@@ -3,8 +3,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use beamspeak_core::{
-    Earlier, Entry, Limit, LinkPhase, MAX_INVITED, MAX_TEXT_BYTES, Member, State, Talk, is_direct,
-    parse_server, put_first,
+    ContactAction, Earlier, Entry, Erase, Inviting, Limit, LinkPhase, MAX_INVITED, MAX_TEXT_BYTES,
+    Member, State, Talk, is_direct, parse_server, put_first,
 };
 use beamspeak_tower::{Layout, Site};
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -52,8 +52,6 @@ pub struct BeamSpeak {
     pub(crate) connected: bool,
     /// Why connecting did not work.
     pub(crate) problem: Option<String>,
-    /// To begin with at the server that the user connects to.
-    channels: Vec<String>,
     /// What else the user entered, by server.
     added: HashMap<String, Vec<String>>,
     /// The URL of the server that the user connected to.
@@ -84,6 +82,14 @@ pub struct BeamSpeak {
     pub(crate) invite_link: Entity<InputState>,
     /// For how many people the next invite is.
     pub(crate) invited: Entity<InputState>,
+    /// Whether that shows what was said before.
+    pub(crate) past: bool,
+    /// Whose access the user looks at, in [`View::Channel`].
+    pub(crate) managed: String,
+    /// From someone who wants to be a contact.
+    pub(crate) contact_link: Entity<InputState>,
+    /// Whom to look for on the server in view.
+    pub(crate) wanted: Entity<InputState>,
     pub(crate) new_name: Entity<InputState>,
     pub(crate) new_server: Entity<InputState>,
     /// The new name of the server that is being renamed.
@@ -104,13 +110,19 @@ pub struct BeamSpeak {
     /// For what moves by itself.
     started: Instant,
     ticking: Option<Task<()>>,
-    _subscriptions: [Subscription; 9],
+    _subscriptions: [Subscription; 11],
 }
 
 /// What the user looks at.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
+    /// The contacts take its place where there is no channel.
     Chat,
+    Contacts,
+    /// What an invite leads to. Shown whenever there is one.
+    Preview,
+    /// Who has access to the channel in view.
+    Channel,
     Members,
     Servers,
 }
@@ -118,10 +130,20 @@ pub enum View {
 #[derive(Clone, PartialEq)]
 pub enum Removal {
     Member([u8; 32]),
+    /// From the channel whose access is in view.
+    Guest([u8; 32]),
+    /// The user's own access to that.
+    Access,
+    /// All of it.
+    Channel,
     /// By its URL.
     Server(String),
     /// Those in the channel in view that this limit leaves no room for.
     Messages(Limit),
+    /// Of the channel whose access is in view, and so of all that it kept.
+    Privacy,
+    /// The user's contact link, for a new one if this is set.
+    Link(bool),
 }
 
 impl BeamSpeak {
@@ -146,6 +168,8 @@ impl BeamSpeak {
         let new_channel = cx.new(|cx| InputState::new(window, cx).placeholder("Join a channel"));
         let mut input = |hint| cx.new(|cx| InputState::new(window, cx).placeholder(hint));
         let invite_link = input("Paste your invite link");
+        let contact_link = input("Paste their contact link");
+        let wanted = input("Find a member by name");
         let (new_name, new_server) = (input("Name"), input("wss://host"));
         let other_name = input("Name");
         let new_person = input("Write to @name");
@@ -187,6 +211,16 @@ impl BeamSpeak {
         let subscriptions = [
             cx.subscribe_in(&server, window, move |this, _, event, window, cx| {
                 connect(this, event, window, cx)
+            }),
+            cx.subscribe_in(&contact_link, window, |this, _, event, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.look_up(window, cx);
+                }
+            }),
+            cx.subscribe_in(&wanted, window, |this, _, event, _, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.search(cx);
+                }
             }),
             cx.subscribe_in(&invite_link, window, move |this, _, event, window, cx| {
                 redeem(this, event, window, cx)
@@ -235,7 +269,6 @@ impl BeamSpeak {
             people: Rc::default(),
             connected: false,
             problem: None,
-            channels: start.channels,
             added: HashMap::new(),
             home: String::new(),
             recent: start.recent,
@@ -257,6 +290,10 @@ impl BeamSpeak {
             new_person,
             invite_link,
             invited,
+            past: false,
+            managed: String::new(),
+            contact_link,
+            wanted,
             new_name,
             new_server,
             other_name,
@@ -293,7 +330,7 @@ impl BeamSpeak {
                     put_first(&mut self.recent, &self.home);
                 }
                 for channel in state.mentioned.iter().chain([&state.channel]) {
-                    if !self.channels_of(&state.server).contains(channel) {
+                    if !channel.is_empty() && !self.channels_of(&state).contains(channel) {
                         self.list_channel(&state.server, channel);
                     }
                 }
@@ -308,6 +345,11 @@ impl BeamSpeak {
                 self.arrive(before, window, cx);
             }
             Update::Talk(Talk::Erase(erase)) => {
+                if let Erase::Channel { server, channel } = &erase
+                    && let Some(added) = self.added.get_mut(server)
+                {
+                    added.retain(|it| it != channel);
+                }
                 for ((server, channel), log) in &mut self.logs {
                     log.erase(|entry| erase.covers(server, channel, entry), cx);
                 }
@@ -359,6 +401,10 @@ impl BeamSpeak {
         cx: &mut Context<Self>,
     ) {
         self.people = self.in_view().map(rows).unwrap_or_default().into();
+        let is_there = |it: &State| it.channel == self.managed;
+        if self.view == View::Channel && !self.state.as_ref().is_some_and(is_there) {
+            self.turn_to(View::Chat, cx);
+        }
         let now = self.place();
         if before == now {
             return;
@@ -368,7 +414,7 @@ impl BeamSpeak {
         }
         self.asking = None;
         self.completion = Completion::default();
-        if let Some((server, channel, title)) = now {
+        if let Some((server, channel, title)) = now.filter(|it| !it.1.is_empty()) {
             self.log((server, channel), cx);
             let mark = if self.phone.is_some() { "" } else { "#" };
             self.message.update(cx, |message, cx| {
@@ -393,7 +439,7 @@ impl BeamSpeak {
                 || state.speaking
                 || state.members.values().any(moves)
                 || calls(state)
-                || self.view == View::Members && state.is_online() && state.roster.is_none()
+                || self.is_loading(state)
         }) || (self.voice.as_ref()).is_some_and(|it| it.speaking || it.is_voice_waiting())
     }
 
@@ -421,17 +467,22 @@ impl BeamSpeak {
         self.sites.iter().find(|site| site.url == server)
     }
 
+    /// What there is to look at.
+    pub(crate) fn page(&self) -> View {
+        if self.state.as_ref().is_some_and(|it| it.preview.is_some()) {
+            return View::Preview;
+        }
+        let is_empty = self.in_view().is_none_or(|it| it.channel.is_empty());
+        match self.view {
+            View::Chat if is_empty => View::Contacts,
+            view => view,
+        }
+    }
+
     /// What to list for this server.
-    pub(crate) fn channels_of(&self, server: &str) -> Vec<String> {
-        let is_home = server == self.home;
-        let given = self.channels.iter().filter(|_| is_home);
-        // Until there is a layout, home has only what was asked for.
-        let site = self.site(server);
-        let site = site.filter(|_| !is_home || !self.layout.floors.is_empty());
-        let known = site.into_iter().flat_map(Site::channels);
-        let added = self.added.get(server).into_iter().flatten();
-        let mut channels: Vec<String> = Vec::new();
-        for channel in given.chain(known).chain(added) {
+    pub(crate) fn channels_of(&self, state: &State) -> Vec<String> {
+        let mut channels: Vec<_> = state.channels.iter().map(|it| it.name.clone()).collect();
+        for channel in self.added.get(&state.server).into_iter().flatten() {
             if !channels.contains(channel) {
                 channels.push(channel.clone());
             }
@@ -467,7 +518,6 @@ impl BeamSpeak {
         self.writable = false;
         self.send(Command::Connect {
             server,
-            channel: self.channels[0].clone(),
             alias: self.alias.read(cx).value().trim().to_string(),
             direct_voice: self.direct_voice,
         });
@@ -509,6 +559,15 @@ impl BeamSpeak {
     pub(crate) fn join(&mut self, channel: &str, cx: &mut Context<Self>) {
         self.turn_to(View::Chat, cx);
         self.send(Command::Join(channel.into()));
+    }
+
+    /// Closes what is in view, but stays on the server.
+    pub(crate) fn close(&mut self, cx: &mut Context<Self>) {
+        self.turn_to(View::Chat, cx);
+        self.send(match self.phone {
+            Some(_) => Command::CloseDirect,
+            None => Command::Join(String::new()),
+        });
     }
 
     /// Goes to the private conversation with this scope.
@@ -558,15 +617,13 @@ impl BeamSpeak {
         self.show_direct(&channel, cx);
     }
 
-    /// Goes to the server at this URL.
+    /// Goes to the server at this URL, wherever the user was there.
     pub(crate) fn show(&mut self, server: &str, cx: &mut Context<Self>) {
         self.turn_to(View::Chat, cx);
-        if let Some(site) = self.site(server) {
-            self.send(Command::Show {
-                server: site.url.clone(),
-                channel: site.lobby.clone(),
-            });
-        }
+        self.send(Command::Show {
+            server: server.into(),
+            channel: String::new(),
+        });
     }
 
     /// Joins the channel typed below the list, adding it to the list.
@@ -576,9 +633,10 @@ impl BeamSpeak {
         if name.is_empty() {
             return;
         }
-        if let Some(server) = self.state.as_ref().map(|state| state.server.clone())
-            && !self.channels_of(&server).contains(&name)
+        if let Some(state) = &self.state
+            && !self.channels_of(state).contains(&name)
         {
+            let server = state.server.clone();
             self.list_channel(&server, &name);
         }
         self.join(&name, cx);
@@ -590,7 +648,8 @@ impl BeamSpeak {
 
     pub(crate) fn say(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.message.read(cx).value().trim().to_string();
-        let online = self.in_view().is_some_and(State::is_online);
+        let is_open = |it: &State| it.is_online() && it.closed.is_none();
+        let online = self.in_view().is_some_and(is_open);
         // What cannot be sent stays, so that it can be sent later.
         if text.is_empty() || text.len() > MAX_TEXT_BYTES || !online {
             return;
@@ -650,10 +709,25 @@ impl BeamSpeak {
             return;
         }
         for (other, on) in [(self.view, false), (view, true)] {
-            if other == View::Members {
+            if matches!(other, View::Members | View::Channel) {
                 self.send(Command::WatchMembers(on));
             }
+            if other == View::Channel {
+                let channel = self.state.as_ref().map(|it| it.channel.clone());
+                self.managed = channel.filter(|_| on).unwrap_or_default();
+                let channel = on.then(|| self.managed.clone());
+                self.send(Command::WatchChannel(channel));
+            }
         }
+        if let Some(state) = &self.state {
+            if state.invite.is_some() {
+                self.send(Command::DismissInvite);
+            }
+            if state.found.is_some() {
+                self.send(Command::Search(String::new()));
+            }
+        }
+        self.past = false;
         self.view = view;
         self.removing = None;
         self.asking = None;
@@ -669,10 +743,29 @@ impl BeamSpeak {
         } else {
             match what {
                 Removal::Member(user) => self.send(Command::RemoveMember(user)),
+                Removal::Guest(user) => self.send(Command::Revoke {
+                    channel: self.managed.clone(),
+                    user: Some(user),
+                }),
+                Removal::Access => {
+                    self.send(Command::Revoke {
+                        channel: self.managed.clone(),
+                        user: None,
+                    });
+                    self.turn_to(View::Chat, cx);
+                }
+                Removal::Channel => {
+                    self.send(Command::RemoveChannel(self.managed.clone()));
+                    self.turn_to(View::Chat, cx);
+                }
                 Removal::Server(url) => {
                     self.change_servers(|layout, _| layout.remove(&url));
                 }
                 Removal::Messages(limit) => self.send_keep(limit),
+                Removal::Privacy => self.change_rules(|rules| rules.0 = false),
+                Removal::Link(renew) => {
+                    self.send(Command::Contact(ContactAction::Link(renew)));
+                }
             }
         }
         cx.notify();
@@ -723,9 +816,79 @@ impl BeamSpeak {
 
     pub(crate) fn invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let people = self.invited.read(cx).value().trim().parse().unwrap_or(1);
-        self.send(Command::Invite(people.clamp(1, MAX_INVITED)));
+        self.send(Command::Invite {
+            people: people.clamp(1, MAX_INVITED),
+            channel: self.managed.clone(),
+            history: self.past,
+        });
         self.invited
             .update(cx, |input, cx| input.set_value("1", window, cx));
+    }
+
+    /// Leaves the server if there is nothing else for the user.
+    pub(crate) fn decline_invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send(Command::DeclineInvite);
+        let state = self.state.as_ref();
+        if state.is_none_or(State::is_admitted) {
+            return;
+        }
+        if state.is_some_and(|it| it.server == self.home) {
+            self.disconnect(window, cx);
+        } else {
+            let home = self.home.clone();
+            self.show(&home, cx);
+        }
+    }
+
+    /// Finds out whose contact link that is.
+    pub(crate) fn look_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let link = self.contact_link.read(cx).value().trim().to_string();
+        if !link.is_empty() {
+            self.send(Command::Contact(ContactAction::Look(link)));
+            self.contact_link
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+    }
+
+    pub(crate) fn search(&mut self, cx: &mut Context<Self>) {
+        let text = self.wanted.read(cx).value().trim().to_string();
+        self.send(Command::Search(text));
+    }
+
+    /// Whether only those who were let in may enter the channel whose access is in
+    /// view, and who can let others in there or into the server. For owners.
+    pub(crate) fn rules(&self, state: &State) -> Option<(bool, Inviting)> {
+        if self.managed.is_empty() {
+            return Some((false, state.roster.as_ref()?.inviting.clone()));
+        }
+        let access = state.access.as_ref()?;
+        Some((access.private, access.inviting.clone()))
+    }
+
+    pub(crate) fn change_rules(&self, change: impl FnOnce(&mut (bool, Inviting))) {
+        let Some(mut rules) = self.state.as_ref().and_then(|it| self.rules(it)) else {
+            return;
+        };
+        change(&mut rules);
+        let (private, inviting) = rules;
+        self.send(match self.managed.is_empty() {
+            true => Command::SetInviting(inviting),
+            false => Command::SetChannel {
+                name: self.managed.clone(),
+                private,
+                inviting,
+            },
+        });
+    }
+
+    /// Whether the owner waits for who has access.
+    pub(crate) fn is_loading(&self, state: &State) -> bool {
+        let is_missing = match self.view {
+            View::Members => state.can_manage && state.roster.is_none(),
+            View::Channel => state.is_owner && state.access.is_none(),
+            _ => false,
+        };
+        is_missing && state.is_online()
     }
 
     pub(crate) fn cancel_invite(&mut self, code: &str) {
@@ -810,19 +973,35 @@ impl Render for BeamSpeak {
         let (Some(state), Some(voice)) = (&self.state, &self.voice) else {
             return page.child(self.welcome(cx));
         };
+        let view = self.page();
         let wide = window.viewport_size().width >= px(ROOM_FOR_PEOPLE);
+        // Without the server, there is no conversation either.
+        let troubled = match (state.status.trouble(), &self.phone) {
+            (None, Some(phone)) if view == View::Chat => phone,
+            _ => state,
+        };
+        let stage = v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .children(self.tip(state, cx))
+            .children(self.trouble(troubled, cx));
         page.child(
             h_flex()
                 .size_full()
                 .items_stretch()
                 .children(self.strip(state, voice, cx))
                 .child(self.sidebar(state, voice, cx))
-                .map(|row| match self.view {
-                    View::Chat => row.child(self.chat(state, voice, cx)),
-                    View::Members => row.child(self.members(state, cx)),
-                    View::Servers => row.child(self.servers(cx)),
+                .child(match (view, &state.preview) {
+                    (View::Preview, Some(preview)) => stage.child(self.preview(state, preview, cx)),
+                    (View::Chat, _) => stage.child(self.chat(state, voice, cx)),
+                    (View::Members | View::Channel, _) => stage.child(self.members(state, cx)),
+                    (View::Servers, _) => stage.child(self.servers(cx)),
+                    _ => stage.child(self.contacts(state, cx)),
                 })
-                .when(wide, |row| row.child(self.list_people(cx))),
+                .when(wide && view == View::Chat, |row| {
+                    row.child(self.list_people(cx))
+                }),
         )
     }
 }

@@ -58,6 +58,21 @@ message Envelope {
     VoiceKey voice_key = 58;
     VoiceShare voice_share = 59;
     VoiceShares voice_shares = 60;
+    ChannelList channel_list = 61;
+    ChannelSet channel_set = 62;
+    ChannelAccessRequest channel_access_request = 63;
+    ChannelAccess channel_access = 64;
+    ChannelRevoke channel_revoke = 65;
+    ChannelGone channel_gone = 66;
+    InviteLook invite_look = 67;
+    InvitePreview invite_preview = 68;
+    InviteAccept invite_accept = 69;
+    InvitePolicySet invite_policy_set = 70;
+    DirectConsent direct_consent = 71;
+    ContactEnd contact_end = 72;
+    Discoverable discoverable = 73;
+    PeopleSearch people_search = 74;
+    PeopleFound people_found = 75;
   }
 }
 
@@ -104,6 +119,9 @@ message AuthProof {
   string gateway = 4;
   // The code of an Invite, for servers that do not know the user yet.
   string invite = 5;
+  // Whether the user has seen the InvitePreview of an invite to one channel.
+  // Without this, such a login ends with that and the error "confirm_invite".
+  bool accept_invite = 6;
 }
 
 // Permission to use some servers, from a service that they trust.
@@ -158,9 +176,8 @@ message SessionReady {
   // it has no relay, so that voice would have to go directly between
   // participants and show them each other's IP addresses.
   uint32 relayed_voices = 4;
-  // Whether this user may manage the members, with InviteCreate, InviteCancel,
-  // MemberRemove and MembersRequest.
-  bool can_invite = 5;
+  reserved 5;
+  reserved "can_invite";
   // Who the server takes the recipient for, as in PresenceEvent.
   bytes user = 6;
   // As in Person. Empty for those who cannot be mentioned or written to.
@@ -171,6 +188,11 @@ message SessionReady {
   // Whether this user may erase what others wrote in channels.
   bool is_owner = 9;
   uint32 voice_id = 10;
+  // Whether this user may manage the members, with InviteCancel, MemberRemove,
+  // MembersRequest and InvitePolicySet.
+  bool can_manage = 11;
+  // As in Discoverable.
+  bool discoverable = 12;
 }
 
 // Someone who can be mentioned as "@" and their handle.
@@ -186,6 +208,51 @@ message Person {
 // is one for each set of people. Answered with a Direct.
 message DirectOpen {
   repeated string people = 1;
+  // As in DirectConsent. Not needed among one's own agents.
+  bytes consent = 2;
+}
+
+// Shows that everyone in a conversation accepts everyone else. Nobody can write
+// or talk there without this, unless all of it belongs to one account. Send a
+// new one before it expires.
+message DirectConsent {
+  string scope = 1;
+  // An encoded Consent, sealed by the account service.
+  bytes consent = 2;
+}
+
+// Issued by the account service for contacts.
+message Consent {
+  // As in Pass, in order. Every two of them are contacts.
+  repeated bytes accounts = 1;
+  // The only server that it is for, as in AuthProof.
+  string server = 2;
+  // Unix time in milliseconds.
+  uint64 issued_ms = 3;
+  uint64 expires_ms = 4;
+}
+
+// The sender no longer accepts this user. Ends their private calls, and any
+// consent from before.
+message ContactEnd {
+  // As in PresenceEvent.
+  bytes user = 1;
+}
+
+// Whether others on this server can find the sender by name. Off until they
+// turn it on.
+message Discoverable {
+  bool on = 1;
+}
+
+// Asks for people whose handle begins like this. Answered with PeopleFound.
+message PeopleSearch {
+  string text = 1;
+}
+
+// Only those who turned Discoverable on. Says nothing about where they are.
+message PeopleFound {
+  repeated Person people = 1;
 }
 
 // A conversation that only these people can enter, read and change. Messages
@@ -233,6 +300,110 @@ message Profile {
 message InviteCreate {
   // How many, up to 100. 0 is the same as 1.
   uint32 people = 1;
+  // Only into this channel. Empty for the whole server, which does not put
+  // anyone into a channel or let them into private ones.
+  string channel = 2;
+  // Whether they see what the channel kept from before. For owners.
+  bool history = 3;
+}
+
+// Who else can let people in, apart from the owners.
+enum Inviting {
+  // Nobody.
+  INVITING_UNSPECIFIED = 0;
+  INVITING_SELECTED = 1;
+  // Anyone with access, other than guests for the whole server.
+  INVITING_ANYONE = 2;
+}
+
+message InvitePolicy {
+  Inviting who = 1;
+  // Users as in PresenceEvent, for INVITING_SELECTED.
+  repeated bytes selected = 2;
+}
+
+// Decides who can let people into the server, for owners.
+message InvitePolicySet {
+  InvitePolicy policy = 1;
+}
+
+// Asks what a channel's invite is for. Answered with an InvitePreview.
+message InviteLook {
+  string code = 1;
+}
+
+message InvitePreview {
+  string code = 1;
+  string channel = 2;
+  // Whether it shows what was said before.
+  bool history = 3;
+  uint64 expires_ms = 4;
+  // Whether the user will have access to nothing else here.
+  bool guest = 5;
+}
+
+// Enters into what the InvitePreview said. A new ChannelList follows.
+message InviteAccept {
+  string code = 1;
+}
+
+// The channels that the recipient may enter, as far as the server lists them.
+// Sent after SessionReady and after changes. Ordinary members can also enter
+// channels by a name that is not in use.
+message ChannelList {
+  repeated Channel channels = 1;
+  // Whether the recipient may let others into the whole server.
+  bool can_invite = 2;
+  // Whether they were only let into some channels.
+  bool is_guest = 3;
+  // The open ones that the recipient made, to the server and to channels. Owners
+  // find them in MemberList and ChannelAccess instead.
+  repeated Invite invites = 4;
+}
+
+message Channel {
+  string name = 1;
+  bool private = 2;
+  // Whether the recipient may let others in.
+  bool can_invite = 3;
+  // Whether they can enter only because they were let in, which they can give up.
+  bool granted = 4;
+}
+
+// Decides who may enter a channel and invite others, for owners. Whoever was let
+// in stays.
+message ChannelSet {
+  string name = 1;
+  bool private = 2;
+  InvitePolicy inviting = 3;
+  // Deletes the channel instead, with everything that it kept.
+  bool remove = 4;
+}
+
+// Asks for a ChannelAccess, for owners.
+message ChannelAccessRequest {
+  string name = 1;
+}
+
+message ChannelAccess {
+  string name = 1;
+  bool private = 2;
+  InvitePolicy inviting = 3;
+  // Those who were let into this channel.
+  repeated ServerMember people = 4;
+  repeated Invite invites = 5;
+}
+
+// Takes back access to a channel. Anyone can give up their own.
+message ChannelRevoke {
+  string name = 1;
+  // As in PresenceEvent. Empty for the sender.
+  bytes user = 2;
+}
+
+// The recipient may no longer be in this scope and is out of it.
+message ChannelGone {
+  string scope = 1;
 }
 
 message Invite {
@@ -243,6 +414,9 @@ message Invite {
   uint64 expires_ms = 2;
   // How many it still admits. 0 is the same as 1.
   uint32 people = 3;
+  // As in InviteCreate.
+  string channel = 4;
+  bool history = 5;
 }
 
 // Takes back what an Invite gave.
@@ -263,17 +437,22 @@ message MemberList {
   repeated ServerMember members = 1;
   // Those that still work.
   repeated Invite invites = 2;
+  InvitePolicy inviting = 3;
 }
 
-// Someone who may use the server, whether or not they are there.
+// Someone who may use the server. Whether they are there is their business.
 message ServerMember {
   // As in PresenceEvent.
   bytes user = 1;
   // The last one they used here. Empty if there was none.
   string alias = 2;
   bool owner = 3;
-  // Whether they are in a scope now.
-  bool present = 4;
+  reserved 4;
+  reserved "present";
+  // As in ChannelList.
+  bool guest = 5;
+  // As in Person. Empty for none.
+  string handle = 6;
 }
 
 message IceServer {
@@ -328,6 +507,69 @@ message KeyOwner {
   bytes account = 1;
   string handle = 2;
   repeated Prekey keys = 3;
+}
+
+// Signed by device. Sent to the account service alone. Answered with a
+// ContactAnswer.
+message ContactRequest {
+  bytes device = 1;
+  bytes account = 2;
+  bytes issuer = 3;
+  uint64 time_ms = 4;
+  bytes nonce = 5;
+  bytes signature = 6;
+  // Only asks for the lists if none is set. Others are named by account.
+  oneof action {
+    // Asks someone to be a contact, or accepts what they asked.
+    bytes ask = 10;
+    // The same with the code from their link.
+    string ask_link = 11;
+    // Whose link that is.
+    string look = 12;
+    // They do not learn of it.
+    bytes decline = 13;
+    // Also takes back a request.
+    bytes remove = 14;
+    // Also removes them.
+    bytes block = 15;
+    bytes unblock = 16;
+    // Makes a new link if true. Any earlier one stops working.
+    bool link = 17;
+    // Whether contacts can see when the sender is online.
+    bool share_status = 18;
+    // Asks for a Consent.
+    ConsentRequest consent = 19;
+  }
+}
+
+message ConsentRequest {
+  // Including the sender.
+  repeated bytes accounts = 1;
+  string server = 2;
+}
+
+message Contact {
+  bytes account = 1;
+  string handle = 2;
+  // Only if they share it. Says nothing about where they are.
+  bool online = 3;
+}
+
+message ContactAnswer {
+  // Both accept each other.
+  repeated Contact contacts = 1;
+  // Waiting for the sender's answer.
+  repeated Contact asking = 2;
+  // Waiting for theirs.
+  repeated Contact asked = 3;
+  repeated Contact blocked = 4;
+  // The code of the sender's link. Empty for none.
+  string link = 5;
+  bool shares_status = 6;
+  // Whose link it is that the sender looked at.
+  Contact owner = 7;
+  // As in DirectConsent.
+  bytes consent = 8;
 }
 
 message KeyAnswer {
@@ -577,8 +819,9 @@ message IceCandidate {
   optional string username_fragment = 4;
 }
 
-// A participant entered or left a scope the recipient is in, or changed their
-// alias there.
+// A participant can be seen in a scope that the recipient is in, or not any
+// more, or changed their alias there. Only those in voice or with a position can
+// be seen. Nobody learns who else reads along.
 message PresenceEvent {
   string scope = 1;
   string participant_id = 2;
@@ -639,7 +882,8 @@ message ObjectEvent {
 }
 
 // Something said that nobody needs to keep: typed, or transcribed from speech
-// by the sender's client. Reaches those who would hear the sender's voice.
+// by the sender's client. Reaches those who would hear the sender's voice, and
+// whom the sender can see.
 message UtterancePublish {
   string scope = 1;
   // Chosen by the sender. Sending it again replaces the text, so that a

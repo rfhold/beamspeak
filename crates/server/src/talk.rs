@@ -8,12 +8,11 @@ use uuid::Uuid;
 
 use crate::Shared;
 use crate::connection::{Refusal, check_name, describe_keep, now_ms, parse_user, refuse};
+use crate::contacts::MAX_PEOPLE;
 use crate::history::{self, Keep};
 use crate::hub::Member;
 use crate::people::{DIRECT, Directory, People, Principal, is_inbox, is_private};
 
-/// In one conversation.
-const MAX_PEOPLE: usize = 10;
 /// How many people one message can mention.
 const MAX_MENTIONS: usize = 20;
 /// How much of a message, and of the reason, goes into a report.
@@ -94,6 +93,11 @@ impl Talker {
             true => Some(self.people(scope).await?),
             false => None,
         };
+        if let Some(people) = &people
+            && !matches!(content, Content::Report(_))
+        {
+            self.check_contact(scope, people).await?;
+        }
         let human_direct = scope.starts_with(DIRECT)
             && people
                 .as_ref()
@@ -112,6 +116,8 @@ impl Talker {
             Content::Sealed(sealed) => (String::new(), Some(sealed)),
         };
         let mut history = self.history(scope).await?;
+        // The channel may be gone by now.
+        self.check_entry(scope).await?;
         let Member {
             id,
             user,
@@ -201,7 +207,7 @@ impl Talker {
                 };
                 let may_read = match &people {
                     Some(people) => people.contains(&principal),
-                    None => self.shared.config.is_welcome(&principal.user),
+                    None => self.shared.since(&principal.user, &event.scope).is_some(),
                 };
                 if !may_read || principal == self.principal() || told.contains(&principal) {
                     return Ok(());
@@ -260,8 +266,10 @@ impl Talker {
 
     /// Erases a message, and the copies that those have whom it mentions.
     pub async fn erase(&self, scope: &str, number: u64) -> Result<(), Refusal> {
-        self.check_entry(scope).await?;
         let gone = || refuse("unknown_message", "that message is not there any more");
+        if number < self.entry(scope).await? {
+            return gone();
+        }
         let (Some(histories), Some(mut history)) =
             (&self.shared.histories, self.history(scope).await?)
         else {
@@ -312,6 +320,9 @@ impl Talker {
             let hub = self.shared.hub.lock().unwrap();
             hub.tell_user(me, Body::BlockList(list));
         }
+        if blocked {
+            self.end_contact(&user).await?;
+        }
         Ok(())
     }
 
@@ -346,12 +357,13 @@ impl Talker {
         let Some(directory) = &self.shared.directory else {
             return nobody();
         };
-        self.check_entry(&report.scope).await?;
+        let since = self.entry(&report.scope).await?;
         let mut said = None;
         if report.number > 0
             && let Some(mut history) = self.history(&report.scope).await?
         {
             said = or_unsaved(history.get(report.number, now_ms()).await)?;
+            said = said.filter(|it| it.number >= since);
             if said.is_none() {
                 return refuse("unknown_message", "that message is not there any more");
             }
@@ -409,7 +421,7 @@ impl Talker {
     }
 
     /// Opens the conversation of these people, and tells them if it is new.
-    async fn begin(
+    pub async fn begin(
         &self,
         directory: &Directory,
         people: Vec<Principal>,
@@ -442,42 +454,23 @@ impl Talker {
         or_unsaved(self.directory()?.people(scope).await)
     }
 
-    /// Whether they may be in this scope.
-    pub async fn check_entry(&self, scope: &str) -> Result<(), Refusal> {
+    /// The first message that they may read in a scope, if they may be there.
+    pub async fn entry(&self, scope: &str) -> Result<u64, Refusal> {
         check_name(scope)?;
-        if is_private(scope) && !self.people(scope).await?.contains(&self.principal()) {
-            return refuse("not_allowed", "that is private");
+        if !is_private(scope) {
+            return match self.shared.since(&self.member.user, scope) {
+                Some(since) => Ok(since),
+                None => refuse("not_allowed", "you need an invite to that channel"),
+            };
         }
-        Ok(())
+        match self.people(scope).await?.contains(&self.principal()) {
+            true => Ok(0),
+            false => refuse("not_allowed", "that is private"),
+        }
     }
 
-    /// The conversation with these people, which may be new.
-    pub async fn open_direct(&self, handles: &[String]) -> Result<pb::Direct, Refusal> {
-        let directory = self.directory()?;
-        if handles.len() >= MAX_PEOPLE {
-            let message = format!("a conversation has room for {MAX_PEOPLE} people");
-            return refuse("too_many_people", message);
-        }
-        let mut people = vec![self.principal()];
-        for handle in handles {
-            let found = or_unsaved(directory.find(handle).await)?;
-            let mut found = found.filter(|it| self.shared.config.is_welcome(&it.user));
-            if let Some(it) = &found
-                && or_unsaved(self.is_blocked_by(directory, &it.user).await)?
-            {
-                // Nobody learns that they are blocked.
-                found = None;
-            }
-            let Some(found) = found else {
-                let message = format!("nobody here goes by @{handle}");
-                return refuse("unknown_person", message);
-            };
-            people.push(found);
-        }
-        if people.iter().all(|it| *it == people[0]) {
-            return refuse("nobody_else", "name someone to write to");
-        }
-        self.begin(directory, people).await
+    pub async fn check_entry(&self, scope: &str) -> Result<(), Refusal> {
+        self.entry(scope).await.map(drop)
     }
 
     pub async fn describe_direct(&self, scope: &str) -> Result<pb::Direct, Refusal> {

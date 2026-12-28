@@ -4,17 +4,17 @@ use beamspeak_core::{Member, State};
 use beamspeak_tower::Site;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, Div, FontWeight, TestSupportExt, div, px};
+use gpui_kit::{Context, Div, TestSupportExt, div, px};
 
 use crate::app::{BeamSpeak, Removal, View};
 use crate::assets::Glyph;
+use crate::contacts::{content, page, section};
 use crate::members::{plate, row, words};
 use crate::people::avatar;
-use crate::theme::{bright, system, you};
+use crate::theme::{system, you};
 
 const ABOUT: &str = "Everyone here sees these servers and reaches them through this one, so the \
                      others never learn anyone's IP address. Whoever runs a server decides who \
@@ -93,27 +93,6 @@ impl BeamSpeak {
     pub(crate) fn servers(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let (muted, danger) = (theme.muted_foreground, theme.danger);
-        let heading = h_flex()
-            .h(px(60.))
-            .flex_none()
-            .px_5()
-            .gap_2()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(Icon::new(Glyph::Server).text_color(muted))
-            .child(
-                div()
-                    .flex_1()
-                    .text_lg()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(bright())
-                    .child("Servers"),
-            )
-            .child(
-                Button::new("close-servers")
-                    .label("Close")
-                    .on_click(cx.listener(|this, _, _, cx| this.turn_to(View::Chat, cx))),
-            );
         let form = h_flex()
             .p_3()
             .gap_2()
@@ -139,31 +118,16 @@ impl BeamSpeak {
         for (index, site) in self.sites.iter().enumerate() {
             list = list.child(self.server_row(index, site, cx));
         }
-        let content = v_flex()
-            .w_full()
-            .max_w(px(600.))
-            .gap_3()
+        let content = content()
             .child(div().text_color(muted).child(ABOUT))
             .child(plate(cx).child(form))
             .children(problem.map(|problem| div().text_color(danger).child(problem)))
-            .child(
-                div()
-                    .pt_4()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(format!("Servers \u{b7} {}", self.sites.len())),
-            )
+            .child(section("Servers", Some(self.sites.len()), cx))
             .child(list);
-        v_flex().flex_1().min_w_0().h_full().child(heading).child(
-            div().flex_1().min_h_0().child(
-                v_flex()
-                    .size_full()
-                    .overflow_y_scrollbar()
-                    .p_5()
-                    .items_center()
-                    .child(content),
-            ),
-        )
+        let close = Button::new("close-servers")
+            .label("Close")
+            .on_click(cx.listener(|this, _, _, cx| this.turn_to(View::Chat, cx)));
+        page(Glyph::Server, "Servers".into(), Some(close), content, cx)
     }
 
     fn server_row(&self, index: usize, site: &Site, cx: &mut Context<Self>) -> Div {

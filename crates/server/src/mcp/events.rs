@@ -99,7 +99,7 @@ impl Agent {
             ),
             describe(
                 CHANNEL_MESSAGE,
-                "Someone writes in a channel. You are shown there while you wait for this.",
+                "Someone writes in a channel.",
                 &json!({
                     "type": "object",
                     "properties": { "channel": string("Its name.") },
@@ -181,10 +181,11 @@ impl Agent {
         let mut missed = Vec::new();
         let mut is_cut = false;
         for scope in scopes {
+            let first = self.0.entry(&scope).await?;
             let Some(mut history) = self.0.history(&scope).await? else {
                 continue;
             };
-            let (page, more) = or_unsaved(history.page(0, 0, now_ms()).await)?;
+            let (page, more) = or_unsaved(history.page(first, 0, 0, now_ms()).await)?;
             is_cut |= more && page.first().is_some_and(|it| it.timestamp_ms > since);
             missed.extend(page.into_iter().filter(|it| {
                 // Or it might answer itself for ever.
@@ -263,7 +264,7 @@ impl Watch {
                 news = listening.news.recv() => news,
                 _ = check.tick() => {
                     let talker = &self.agent.0;
-                    if talker.shared.config.is_welcome(&talker.member.user) {
+                    if self.agent.may_stay([&self.place].into_iter()) {
                         talker.shared.bodies.touch(&talker.member.principal());
                         continue;
                     }

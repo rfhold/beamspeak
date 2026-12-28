@@ -1,10 +1,10 @@
-# BeamSpeak protocol, version 5
+# BeamSpeak protocol, version 6
 
 Clients and server exchange one `beamspeak.v1.Envelope` per binary WebSocket
 message. Voice travels separately, over WebRTC. Use `wss` and `https` except
-on loopback. Version 5 requires encrypted media and private text between
-people. Upgrade clients, servers and the account service together. There is
-no negotiation back to cleartext.
+on loopback. Media and private text between people are always encrypted.
+Upgrade clients, servers and the account service together. A server refuses
+every other version, and there is no negotiation back.
 
 ## Login
 
@@ -47,8 +47,8 @@ their handles. Clients get these answers directly from the account service.
 
 ## Invites and aliases
 
-A server can keep its own list of members. Its owners send `InviteCreate` and
-get an `Invite`, whose code someone else puts into `AuthProof`. That adds them to
+A server can keep its own list of members. Its owners, and whoever they allow with
+`InvitePolicySet`, send `InviteCreate` and get an `Invite`, whose code someone else puts into `AuthProof`. That adds them to
 the list. The code is spent once it has let in as many people as the owner asked
 for. `InviteCancel` also spends it, and it expires by itself. `MemberRemove` takes
 someone off the list and keeps them from using any earlier code again, and `MembersRequest` asks for a `MemberList`, with everyone
@@ -58,6 +58,28 @@ on it and all invites that still work. Names there are the last aliases people u
 when it changes. Send it before `Subscribe` to be known by it from the start.
 Aliases are not unique, so clients must tell apart people who share one.
 
+## Channels and access
+
+After `SessionReady` the server sends a `ChannelList`: what the user may enter,
+where they may invite, and whether they are a guest. It comes again after every
+change. No login puts anyone into a scope. `invites` has the open ones that the
+user made, unless they own the server. A channel is `granted` if the user can
+enter it only because they were let in.
+
+If a login of a guest names an invite that no longer works, they are let in all
+the same. The `Error` follows the `ChannelList`, with the `request_id` 0.
+
+`InviteCreate` with a `channel` makes an invite to that one, whose code begins
+with `ch-`. Someone who is already logged in sends `InviteLook`, shows the
+`InvitePreview`, and only then sends `InviteAccept`. A stranger puts the code into
+`AuthProof` and gets the preview with the error `confirm_invite`. Once the user
+agrees, their client logs in again with `accept_invite`.
+
+Owners change a channel with `ChannelSet`, read who has access with
+`ChannelAccessRequest`, and take it back with `ChannelRevoke`. Anyone can give up
+their own access the same way. `ChannelGone` says that the user is out of a scope.
+Drop its live state, and do not subscribe again.
+
 ## Requests
 
 The server answers every request with `Ack` or `Error`, echoing its
@@ -65,8 +87,10 @@ The server answers every request with `Ack` or `Error`, echoing its
 have the `request_id` 0.
 
 A scope is any name up to 128 bytes; clients use one per channel. After
-`Subscribe`, the server reports everyone already there with `PresenceEvent`,
-`VoiceEvent` and `SpatialEvent`, and then every change. Text reaches those
+`Subscribe`, the server reports with `PresenceEvent`, `VoiceEvent` and
+`SpatialEvent` who can be seen there, and then every change. Only those in voice or
+with a position can be seen. Nobody learns who else subscribed, and only those who
+can be seen receive utterances. Text reaches those
 present, and is gone unless the scope keeps it.
 
 The server sends a `Heartbeat` every 5 seconds. A client that hears nothing for 15
@@ -175,6 +199,32 @@ it asks for those `before` the first one it has. `KeepEvent` comes before any
 something. The same message may come both ways and is told by its number.
 
 `UtteranceEvent`s are never kept.
+
+## Contacts
+
+Clients post a hex `ContactRequest` to `/api/contacts` at the account service,
+signed like a `KeyRequest`. The `ContactAnswer` has the current lists: contacts,
+requests in both directions and blocked accounts. Two accounts are contacts once
+each accepted the other. The service does not say whether a request was declined
+or came from someone who is blocked.
+
+For a private conversation, ask for a `Consent` with its accounts and the
+address of the server. The service seals one only if every two of them are
+contacts. It is valid for three minutes and for that server only. Send it in
+`DirectOpen`, and a new one in `DirectConsent` before it expires. Without one the
+server refuses text and voice there with `contact_required`. It gives the same
+answer for a handle that it does not know. Reading earlier messages needs no
+consent, and neither do the agents of one account among themselves.
+
+`ContactEnd` tells a server at once that the sender no longer accepts someone. It
+ends their calls there and refuses consents issued before. Other servers follow
+when the last consent expires. Agents that take part can still write in the
+conversation until the server hears from an app of either person, for at most 30
+days. The account service also gives out no device keys
+for accounts that are not contacts.
+
+`Discoverable` lets others find the sender with `PeopleSearch` on this server. It is
+off until they turn it on.
 
 ## Private conversations
 

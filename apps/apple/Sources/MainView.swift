@@ -15,37 +15,48 @@ struct MainView: View {
     }
 }
 
+extension Screen {
+    /// The channel in view, if there is one.
+    var room: Room? { sites.first { $0.url == place.server }?.rooms.first { $0.name == place.channel } }
+    /// Whether there are messages in view.
+    var inConversation: Bool { !atHome && preview == nil }
+}
+
 /// Servers, channels and private conversations.
 struct PlacesView: View {
     @Environment(Model.self) private var model
     let opened: () -> Void
     @State private var channel = ""
     @State private var person = ""
-    @State private var people = 1.0
 
     var body: some View {
         let screen = model.screen
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
+                entry(.user, screen.homeTitle, screen.atHome && screen.preview == nil, news: !screen.book.asking.isEmpty, "") {
+                    model.phone.showHome()
+                }
+                .padding(.top, 8)
                 ForEach(screen.sites, id: \.url) { site in
-                    section(site.name, unread: site.unread)
+                    Section(title: site.name, unread: site.unread)
                     ForEach(site.rooms, id: \.name) { room in
-                        entry(.hash, room.name, room.shown, news: room.mentioned, room.talking ? "in voice" : "") {
+                        entry(room.private ? .lock : .hash, room.name, room.shown, news: room.mentioned, room.talking ? "in voice" : "") {
                             model.phone.show(url: site.url, channel: room.name)
                         }
                     }
                 }
-                Field("Join a channel", text: $channel) {
-                    let name = channel.trimmingCharacters(in: CharacterSet(charactersIn: "# "))
-                    guard !name.isEmpty else { return }
-                    model.phone.show(url: screen.sites.first(where: \.shown)?.url ?? screen.place.server, channel: name)
-                    channel = ""
-                    opened()
+                if !screen.isGuest {
+                    Field("Join a channel", text: $channel) {
+                        let name = channel.trimmingCharacters(in: CharacterSet(charactersIn: "# "))
+                        guard !name.isEmpty else { return }
+                        model.phone.show(url: screen.sites.first(where: \.shown)?.url ?? screen.place.server, channel: name)
+                        channel = ""
+                        opened()
+                    }
+                    .padding(.top, 8)
                 }
-                .padding(.top, 8)
                 if screen.hasDirects { directs }
-                if screen.canInvite { invite }
-                if !screen.blocked.isEmpty { blocked }
+                if screen.canInvite { InviteView(channel: "") }
                 VStack(alignment: .leading, spacing: 0) {
                     if let link = screen.deleteAccountLink.flatMap(URL.init) {
                         Link("Delete my account", destination: link).tint(.failed).frame(minHeight: 44)
@@ -74,7 +85,7 @@ struct PlacesView: View {
     }
 
     @ViewBuilder private var directs: some View {
-        section("Private", unread: false)
+        Section(title: "Private")
         ForEach(model.screen.conversations, id: \.scope) { it in
             entry(.message, it.name, it.shown, news: it.unread || it.calling, it.calling ? "in a call" : "") {
                 model.phone.showDirect(scope: it.scope)
@@ -87,45 +98,6 @@ struct PlacesView: View {
             opened()
         }
         .padding(.top, 8)
-    }
-
-    @ViewBuilder private var invite: some View {
-        section("Invite", unread: false)
-        if let link = model.screen.invite {
-            Text(model.screen.inviteNote).font(.small).foregroundStyle(Color.muted)
-            Text(link).font(.small).foregroundStyle(Color.bright).textSelection(.enabled)
-            HStack {
-                ShareLink("Send link", item: link).buttonStyle(MainButton())
-                Button("Done") { model.phone.dismissInvite() }.padding(.horizontal, 12)
-            }
-            .padding(.top, 8)
-        } else {
-            let count = Int(people)
-            Text(count == 1 ? "A link for one person" : "A link for \(count) people").foregroundStyle(Color.muted)
-            Slider(value: $people, in: 1...100, step: 1) { Text("How many people") }
-            Button("Create invite") { model.phone.createInvite(people: UInt32(count)) }
-                .buttonStyle(MainButton()).disabled(!model.screen.online)
-        }
-    }
-
-    @ViewBuilder private var blocked: some View {
-        section("Blocked", unread: false)
-        ForEach(model.screen.blocked, id: \.user) { face in
-            HStack {
-                Text(face.name).lineLimit(1)
-                Spacer(minLength: 4)
-                Button("Unblock") { model.phone.block(user: face.user, handle: face.handle, blocked: false) }
-            }
-            .padding(.horizontal, 12).frame(minHeight: 44)
-        }
-    }
-
-    private func section(_ title: String, unread: Bool) -> some View {
-        HStack(spacing: 8) {
-            Text(title).font(.ours(14, "Medium")).foregroundStyle(Color.muted)
-            if unread { Pip() }
-        }
-        .padding(.top, 18).padding(.bottom, 4).padding(.leading, 4).accessibilityAddTraits(.isHeader)
     }
 
     private func entry(
@@ -151,29 +123,78 @@ struct PlacesView: View {
     }
 }
 
-/// Who is here.
+/// Makes a link into a channel, or without one into the server.
+struct InviteView: View {
+    @Environment(Model.self) private var model
+    let channel: String
+    @State private var people = 1.0
+    @State private var history = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Section(title: channel.isEmpty ? "Invite to this server" : "Invite to #\(channel)")
+            if let invite = model.screen.invite, invite.channel == channel {
+                Text(invite.note).font(.small).foregroundStyle(Color.muted)
+                Text(invite.link).font(.small).foregroundStyle(Color.bright).textSelection(.enabled)
+                HStack {
+                    ShareLink("Send link", item: invite.link).buttonStyle(MainButton())
+                    Button("Done") { model.phone.dismissInvite() }.padding(.horizontal, 12)
+                    Button("Cancel invite") { model.phone.cancelInvite() }.tint(.failed)
+                }
+            } else {
+                let count = Int(people)
+                Text(count == 1 ? "A link for one person" : "A link for \(count) people").foregroundStyle(Color.muted)
+                Slider(value: $people, in: 1...100, step: 1) { Text("How many people") }
+                if !channel.isEmpty && model.screen.isOwner { Toggle("Show what was kept before", isOn: $history) }
+                Button("Create invite") {
+                    model.phone.createInvite(people: UInt32(count), channel: channel, history: history)
+                }
+                .buttonStyle(MainButton()).disabled(!model.screen.online)
+            }
+        }
+    }
+}
+
+/// Who can hear the user here, and what else there is to the channel.
 struct PeopleView: View {
     @Environment(Model.self) private var model
-    let write: (String) -> Void
+    let close: () -> Void
     @State private var matter: Matter?
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
-                Text(model.screen.headCount).foregroundStyle(Color.muted)
+                Text(model.screen.voiceCount).foregroundStyle(Color.muted)
                 ForEach(model.screen.groups, id: \.title) { group in
                     VStack(alignment: .leading, spacing: 0) {
-                        Text(group.title).font(.ours(14, "Medium")).foregroundStyle(Color.muted)
-                            .padding(.top, 18).padding(.bottom, 4)
+                        Section(title: group.title)
                         ForEach(Array(group.people.enumerated()), id: \.offset) { row($0.element) }
                     }
                 }
+                if let room = model.screen.room, !model.screen.place.isPrivate { about(room) }
             }
             .padding(20)
         }
         .background(Color.side)
         .asks(about: $matter)
         .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+    }
+
+    @ViewBuilder private func about(_ room: Room) -> some View {
+        if room.canInvite { InviteView(channel: room.name) }
+        HStack(spacing: 24) {
+            Button("Close channel") {
+                close()
+                model.phone.closeChannel()
+            }
+            if room.granted {
+                Button("Give up my access") {
+                    matter = Matter(act: .giveUp, place: model.screen.place, name: room.name, user: "")
+                }
+                .tint(.failed)
+            }
+        }
+        .frame(minHeight: 44).padding(.top, 18)
     }
 
     private func row(_ face: Face) -> some View {
@@ -189,8 +210,12 @@ struct PeopleView: View {
                 Sign(.voice).foregroundStyle(face.speaking ? Color.you : .muted)
                     .accessibilityHidden(false).accessibilityLabel(face.speaking ? "Talking" : "In voice")
             }
-            if model.screen.hasDirects, !face.isMe, !face.blocked, !face.handle.isEmpty {
-                GlyphButton(.message, "Write to \(face.name) in private") { write(face.handle) }
+            // An agent of the user needs no consent.
+            if model.screen.hasDirects, !face.isMe, !face.handle.isEmpty, face.relation == .contact || face.user.isEmpty {
+                GlyphButton(.message, "Write to \(face.name) in private") {
+                    close()
+                    model.phone.writeTo(people: face.handle)
+                }
             }
             if !face.user.isEmpty { options(face) }
         }
@@ -198,15 +223,9 @@ struct PeopleView: View {
     }
 
     private func options(_ face: Face) -> some View {
-        let ask = { (act: Matter.Act) in
-            matter = Matter(act: act, place: model.screen.place, name: face.name, user: face.user)
-        }
-        return Menu {
-            Button("Report", role: .destructive) { ask(.report) }
-            if face.blocked {
-                Button("Unblock") { model.phone.block(user: face.user, handle: face.handle, blocked: false) }
-            } else {
-                Button("Block", role: .destructive) { ask(.block) }
+        Menu {
+            AboutView(relation: face.relation, user: face.user, name: face.handle) { act in
+                matter = Matter(act: act, place: model.screen.place, name: face.name, user: face.user)
             }
         } label: {
             Sign(.more).foregroundStyle(Color.muted).frame(width: 44, height: 44).contentShape(.rect)

@@ -14,7 +14,7 @@ use gpui_kit::{
     div, px, rems,
 };
 
-use crate::app::{BeamSpeak, Removal};
+use crate::app::{BeamSpeak, Removal, View};
 use crate::assets::Glyph;
 use crate::log::{Log, Row};
 use crate::matter::{Matter, dots, options};
@@ -38,12 +38,7 @@ impl BeamSpeak {
         let state = self.phone.as_ref().unwrap_or(main);
         let (glyph, count) = match self.phone {
             Some(_) => (Glyph::Message, state.privacy().into()),
-            None => (Glyph::Hash, state.head_count()),
-        };
-        // Without the server, there is no conversation either.
-        let troubled = match main.status.trouble() {
-            Some(_) => main,
-            None => state,
+            None => (Glyph::Hash, state.voice_count()),
         };
         let heading = h_flex()
             .h(px(60.))
@@ -72,17 +67,42 @@ impl BeamSpeak {
             )
             .child(div().flex_1())
             .children(state.keep.and_then(|keep| self.keep(keep, cx)))
-            .children(self.call_button(main, voice, cx));
+            .children(self.call_button(main, voice, cx))
+            .children(self.access_button(main, cx))
+            .child(
+                Button::new("close-channel")
+                    .ghost()
+                    .small()
+                    .icon(Glyph::Close)
+                    .tooltip("Close")
+                    .accessibility_label("Close this conversation and stay on the server")
+                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+            );
         v_flex()
             .flex_1()
             .min_w_0()
-            .h_full()
+            .min_h_0()
             .child(heading)
-            .children(self.trouble(troubled, cx))
             .child(div().flex_1().min_h_0().children(self.messages(state, cx)))
             .children(captions(state, cx))
             .children(self.question(cx))
             .child(self.composer(state, cx))
+    }
+
+    /// Leads to who may enter the channel in view, if the user can do anything
+    /// about that.
+    fn access_button(&self, main: &State, cx: &mut Context<Self>) -> Option<Button> {
+        let listed = main.listed_channel();
+        let concerns = main.is_owner || listed.is_some_and(|it| it.can_invite || it.granted);
+        (concerns && main.is_admitted() && self.phone.is_none()).then(|| {
+            Button::new("access")
+                .ghost()
+                .small()
+                .icon(Glyph::Users)
+                .tooltip("Access and invites")
+                .accessibility_label("Access and invites")
+                .on_click(cx.listener(|this, _, _, cx| this.turn_to(View::Channel, cx)))
+        })
     }
 
     /// Lets the user talk in the private conversation in view.
@@ -205,11 +225,14 @@ impl BeamSpeak {
         let text = self.message.read(cx).value();
         let length = text.trim().len();
         let too_long = length > MAX_TEXT_BYTES;
-        let hint = if too_long {
+        let hint = if let Some(why) = &state.closed {
+            why.clone()
+        } else if too_long {
             format!("Too long by {} bytes", length - MAX_TEXT_BYTES)
         } else {
             "Markdown works. Shift+Enter starts a new line.".into()
         };
+        let can_send = state.is_online() && state.closed.is_none();
         let color = if too_long {
             theme.danger
         } else {
@@ -236,7 +259,7 @@ impl BeamSpeak {
                             .size(px(SEND_SIZE))
                             .accessibility_label("Send")
                             .tooltip("Send")
-                            .disabled(length == 0 || too_long || !state.is_online())
+                            .disabled(length == 0 || too_long || !can_send)
                             .on_click(cx.listener(|this, _, window, cx| this.say(window, cx))),
                     ),
             )
@@ -280,10 +303,25 @@ fn captions(state: &State, cx: &App) -> Option<impl IntoElement + use<>> {
 }
 
 impl BeamSpeak {
+    /// Something to tell the user for a moment.
+    pub(crate) fn tip(&self, state: &State, cx: &App) -> Option<impl IntoElement + use<>> {
+        let tip = state.tip.clone()?;
+        let line = h_flex().flex_none().px_5().py_2().gap_2().text_sm();
+        let line = line.border_b_1().border_color(cx.theme().border);
+        let dot = div().flex_none().size(px(5.)).rounded_full().bg(system());
+        let words = div().flex_1().min_w_0().text_color(bright()).child(tip);
+        Some(line.child(dot).child(words))
+    }
+
     /// Explains why nothing is happening, if that is so.
-    fn trouble(&self, state: &State, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+    pub(crate) fn trouble(
+        &self,
+        state: &State,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
         let status = &state.status;
-        let text = status.trouble()?;
+        // The page about the invite says it.
+        let text = status.trouble().filter(|_| state.preview.is_none())?;
         let theme = cx.theme();
         // Waiting is no problem yet.
         let color = match status {

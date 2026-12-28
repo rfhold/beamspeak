@@ -15,6 +15,9 @@ pub const INBOX: &str = "inbox/";
 const MAX_KNOWN: usize = 1000;
 /// How many people one can block.
 const MAX_BLOCKED: usize = 500;
+/// How long someone else's agent may answer after one has written to it.
+const ANSWER_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// What those are called whose account is gone.
 const NOBODY: &str = "(no account)";
 
@@ -75,6 +78,23 @@ pub fn parse_user(text: &str) -> Option<[u8; 32]> {
         *byte = u8::from_str_radix(&text[2 * index..2 * index + 2], 16).ok()?;
     }
     Some(user)
+}
+
+/// The scope of the conversation that these people have, or would have.
+pub fn conversation(mut people: Vec<Principal>) -> (String, People) {
+    people.sort();
+    people.dedup();
+    let id = hex(&Sha256::digest(list(&people)));
+    (format!("{DIRECT}{id}"), Arc::new(people))
+}
+
+fn list(people: &[Principal]) -> String {
+    let keys: Vec<_> = people.iter().map(Principal::key).collect();
+    keys.join(" ")
+}
+
+fn id_of(scope: &str) -> &str {
+    scope.strip_prefix(DIRECT).unwrap_or_default()
 }
 
 /// What the server remembers about people, even while they are away.
@@ -217,6 +237,12 @@ impl Directory {
                 }
             }
         }
+        for key in self.store.keys("answers").await? {
+            if key.ends_with(&id) {
+                self.delete(&key).await?;
+            }
+        }
+        self.set_findable(user, false).await?;
         self.delete(&format!("block.{id}")).await?;
         for key in self.store.keys("block").await? {
             if let Some(other) = key.strip_prefix("block.").and_then(parse_user) {
@@ -233,24 +259,21 @@ impl Directory {
     }
 
     /// The conversation of these people, and whether it is new.
-    pub async fn open(&self, mut people: Vec<Principal>) -> Result<(String, People, bool)> {
-        people.sort();
-        people.dedup();
-        let keys: Vec<_> = people.iter().map(Principal::key).collect();
-        let list = keys.join(" ");
-        let id = hex(&Sha256::digest(&list));
-        let scope = format!("{DIRECT}{id}");
+    pub async fn open(&self, people: Vec<Principal>) -> Result<(String, People, bool)> {
+        let (scope, people) = conversation(people);
+        let id = id_of(&scope);
         let place = format!("direct.{id}");
         let is_new = self.store.get(&place).await?.is_none();
         if is_new {
             // The conversation itself comes last, so that a failure before that
             // is made good next time.
-            for key in &keys {
-                self.store.set(&format!("talk.{key}.{id}"), b"").await?;
+            for person in people.iter() {
+                let key = format!("talk.{}.{id}", person.key());
+                self.store.set(&key, b"").await?;
             }
-            self.store.set(&place, list.as_bytes()).await?;
+            self.store.set(&place, list(&people).as_bytes()).await?;
         }
-        Ok((scope, Arc::new(people), is_new))
+        Ok((scope, people, is_new))
     }
 
     /// Who may enter a private scope. Nobody if there is no such.
@@ -277,6 +300,59 @@ impl Directory {
         }
         known.insert(scope.into(), Arc::clone(&people));
         Ok(people)
+    }
+
+    /// Has the agents of others in a conversation answer this user.
+    pub async fn let_answer(&self, scope: &str, user: &[u8; 32], now: i64) -> Result<()> {
+        let key = format!("answers.{}.{}", id_of(scope), hex(user));
+        let since = self.text(&key).await?.and_then(|it| it.parse().ok());
+        if since.is_some_and(|it: i64| it + DAY_MS > now) {
+            return Ok(());
+        }
+        self.store.set(&key, now.to_string().as_bytes()).await
+    }
+
+    pub async fn may_answer(&self, scope: &str, user: &[u8; 32], now: i64) -> Result<bool> {
+        let key = format!("answers.{}.{}", id_of(scope), hex(user));
+        let since = self.text(&key).await?.and_then(|it| it.parse().ok());
+        Ok(since.is_some_and(|it: i64| it + ANSWER_MS > now))
+    }
+
+    /// Ends that for every conversation that both of these are in.
+    pub async fn end_answers(&self, a: &[u8; 32], b: &[u8; 32]) -> Result<()> {
+        for key in self.store.keys("answers").await? {
+            let Some(id) = key.split('.').nth(1) else {
+                continue;
+            };
+            let people = self.people(&format!("{DIRECT}{id}")).await?;
+            if [a, b]
+                .iter()
+                .all(|user| people.iter().any(|it| it.user == **user))
+            {
+                self.delete(&key).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether others can find a user by name.
+    pub async fn is_findable(&self, user: &[u8; 32]) -> Result<bool> {
+        let key = format!("findable.{}", hex(user));
+        Ok(self.store.get(&key).await?.is_some())
+    }
+
+    pub async fn set_findable(&self, user: &[u8; 32], on: bool) -> Result<()> {
+        let key = format!("findable.{}", hex(user));
+        match on {
+            true => self.store.set(&key, b"").await,
+            false => self.delete(&key).await,
+        }
+    }
+
+    pub async fn findable(&self) -> Result<Vec<[u8; 32]>> {
+        let keys = self.store.keys("findable").await?;
+        let user = |key: &String| parse_user(key.strip_prefix("findable.")?);
+        Ok(keys.iter().filter_map(user).collect())
     }
 
     /// The number of the latest message there that they have read.
@@ -349,15 +425,42 @@ mod tests {
         directory.block(&ann.user, &[3; 32], false).await.unwrap();
         let pair = vec![ann.clone(), agent.clone()];
         let (scope, ..) = directory.open(pair).await.unwrap();
+        for user in [&ann.user, &bob.user] {
+            directory.let_answer(&scope, user, 5).await.unwrap();
+            directory.set_findable(user, true).await.unwrap();
+        }
 
         directory.forget(&bob.user).await.unwrap();
         assert_eq!(directory.find("bob").await.unwrap(), None);
         assert_eq!(directory.handle(&agent).await.unwrap(), NOBODY);
         assert!(directory.blocked(&ann.user).await.unwrap().is_empty());
         assert_eq!(directory.talks(&ann).await.unwrap(), [scope]);
+        assert_eq!(directory.findable().await.unwrap(), [ann.user]);
         let id = hex(&bob.user);
         let keys = store.keys("").await.unwrap();
         assert!(!keys.iter().any(|it| it.contains(&id)), "{keys:?}");
+    }
+
+    #[tokio::test]
+    async fn agents_of_others_answer_for_a_while() {
+        let directory = Directory::new(Store::memory().unwrap());
+        let (ann, bob) = ([1; 32], [2; 32]);
+        let agent = Principal {
+            user: bob,
+            agent: Some("scout".into()),
+        };
+        let pair = vec![Principal::person(ann), agent];
+        let (scope, ..) = directory.open(pair).await.unwrap();
+        assert!(!directory.may_answer(&scope, &ann, 5).await.unwrap());
+        directory.let_answer(&scope, &ann, 5).await.unwrap();
+        assert!(directory.may_answer(&scope, &ann, 5).await.unwrap());
+        assert!(!directory.may_answer(&scope, &bob, 5).await.unwrap());
+        let late = 5 + ANSWER_MS;
+        assert!(!directory.may_answer(&scope, &ann, late).await.unwrap());
+        directory.end_answers(&bob, &[3; 32]).await.unwrap();
+        assert!(directory.may_answer(&scope, &ann, 5).await.unwrap());
+        directory.end_answers(&bob, &ann).await.unwrap();
+        assert!(!directory.may_answer(&scope, &ann, 5).await.unwrap());
     }
 
     #[tokio::test]

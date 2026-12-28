@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 
 use beamspeak_core::{Entry, Erase, State, hex, name_hue};
 
+use crate::screen::Relation;
+
 /// Older ones can be loaded again.
 const MAX_ROWS: usize = 1000;
 
@@ -26,6 +28,8 @@ pub struct Line {
     pub number: u64,
     /// Who wrote it, if the user can block and report them. Or else empty.
     pub author: String,
+    /// What they are to the user.
+    pub relation: Relation,
     /// Whether the user may delete it for everyone.
     pub may_erase: bool,
 }
@@ -85,6 +89,7 @@ impl Log {
                 mentions_me: mentions.is_some(),
                 number,
                 author: known(state, &user),
+                relation: Relation::of(state, &user),
                 may_erase: state.may_erase(entry),
             },
             Entry::Notice(text) => Line {
@@ -97,6 +102,7 @@ impl Log {
                 mentions_me: false,
                 number: 0,
                 author: String::new(),
+                relation: Relation::Unknown,
                 may_erase: false,
             },
         };

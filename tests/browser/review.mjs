@@ -33,7 +33,7 @@ try {
     "media.autoplay.default": 0,
   });
   let page = await firefox.page(web);
-  const wait = (what, test) => until(what, () => page.eval(test).catch(() => false));
+  const wait = (what, test, seconds) => until(what, () => page.eval(test).catch(() => false), seconds);
   const click = (selector) => page.eval(`void document.querySelector(${JSON.stringify(selector)}).click()`);
   const type = async (selector, text) => {
     await page.eval(`void document.querySelector(${JSON.stringify(selector)}).focus()`);
@@ -51,7 +51,21 @@ try {
     await wait("signed in", `document.getElementById("status")?.textContent === "Connected"`);
     assert.equal(await page.eval("location.hash"), "");
     assert.equal(await page.eval(`document.querySelector("#members").hidden`), true);
-    await wait("Robin", `!!document.querySelector('#people [data-handle="Robin"]')`);
+    assert.equal(await page.eval(`document.querySelector("#chat").hidden`), true, "nobody is put into a channel");
+  };
+  const lobby = async (text = "Welcome!") => {
+    await wait("lobby", `!!document.querySelector('#channels [data-channel="lobby"]')`);
+    await click('#channels [data-channel="lobby"]');
+    await visible(text);
+  };
+  const listed = (name) => `[...document.querySelectorAll("#contact-lists li")]
+    .find((it) => it.querySelector("strong")?.textContent.replace("@", "") === "${name}")`;
+  // Clients ask the account service for news every 30 seconds.
+  const accept = async () => {
+    await click("#home");
+    const button = `${listed("Robin")}?.querySelector('[data-action="ask"]')`;
+    await until("Robin's request", () => page.eval(`!!${button}`).catch(() => false), 45);
+    await page.eval(`void ${button}.click()`);
   };
   const visible = (text) => wait(text, `document.body.innerText.includes(${JSON.stringify(text)})`);
   const direct = (name) => `[...document.querySelectorAll("#directs button")].find(b => b.title === "${name}")`;
@@ -62,7 +76,7 @@ try {
     await page.eval(`void ${item}.click()`);
   };
   await connect();
-  await visible("Welcome!");
+  await lobby();
   await type("#text", "filtertest");
   await visible("does not allow one of those words");
   await type("#text", "Hello lobby");
@@ -70,7 +84,8 @@ try {
   console.log("ok - signed in without a passkey and checked the lobby filter");
 
   const open = async () => {
-    await wait("test conversation", `!!${direct("Robin")}`);
+    await accept();
+    await wait("test conversation", `!!${direct("Robin")}`, 45);
     await page.eval(`void ${direct("Robin")}.click()`);
     await visible("End-to-end encrypted");
     await visible("This is a test conversation.");
@@ -95,12 +110,15 @@ try {
   await page.eval(`void ${direct("Moderator")}.click()`);
   await visible("test report");
   await visible("I received your message.");
-  await click('#channels [data-channel="lobby"]');
-  const robin = `document.querySelector('#people button[data-name="Robin"]')`;
-  await pick(robin, "Block");
-  await visible("Blocked");
-  await pick(robin, "Unblock");
-  await wait("unblocked", `!${robin}.closest("li").textContent.includes("Blocked")`);
+  await lobby();
+  await pick(`[...document.querySelectorAll(".log:not([hidden]) .row")].find((it) =>
+    it.textContent.includes("Welcome!")).querySelector("button.more")`, "Block");
+  await click("#home");
+  const unblock = `${listed("Robin")}?.querySelector('[data-action="unblock"]')`;
+  await wait("Robin among the blocked", `!!${unblock}`);
+  await page.eval(`void ${unblock}.click()`);
+  await wait("unblocked", `!${unblock}`);
+  await lobby("Hello lobby");
   console.log("ok - a separate owner received the report, block and unblock worked");
 
   // Leave the original client in the lobby with a pass for the deleted account.

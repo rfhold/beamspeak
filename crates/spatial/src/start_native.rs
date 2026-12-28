@@ -96,7 +96,7 @@ pub fn run() -> Result<()> {
 
 /// Only the browser has another client at hand.
 pub const HAS_TEXT_CLIENT: bool = false;
-pub fn open_text_client() {}
+pub fn open_text_client(_is_invited: bool) {}
 
 /// Time to compile shaders, connect, and hear from everyone.
 const DELAY: Duration = Duration::from_secs(9);

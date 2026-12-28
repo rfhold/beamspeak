@@ -70,15 +70,19 @@ import io.beamspeak.core.Face
 import io.beamspeak.core.Line
 import io.beamspeak.core.Phone
 import io.beamspeak.core.Place
+import io.beamspeak.core.Relation
 import io.beamspeak.core.Screen
 import io.beamspeak.core.faceOf
 import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.launch
 
-private val Round = RoundedCornerShape(10.dp)
+val Round = RoundedCornerShape(10.dp)
 /** A mention that is being typed. */
 private val MENTION = Regex("(?:^|\\s)@(\\S*)$")
+
+/** The channel in view, if there is one. */
+private val Screen.room get() = sites.firstOrNull { it.url == place.server }?.rooms?.firstOrNull { it.name == place.channel }
 
 /** Everything once a server was chosen. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -89,6 +93,7 @@ fun Conversation(screen: Screen, log: List<Line>, phone: Phone, activity: MainAc
     val close: () -> Unit = { scope.launch { drawer.close() } }
     var people by remember { mutableStateOf(false) }
     var matter by remember { mutableStateOf<Matter?>(null) }
+    LaunchedEffect(screen.place) { people = false }
     BackHandler(drawer.isOpen, close)
     ModalNavigationDrawer(
         drawerContent = {
@@ -103,18 +108,22 @@ fun Conversation(screen: Screen, log: List<Line>, phone: Phone, activity: MainAc
                 Heading(screen, phone, activity, { scope.launch { drawer.open() } }) { people = true }
                 HorizontalDivider(color = Edge)
                 Trouble(screen, phone, activity)
-                Messages(screen, log, phone, Modifier.weight(1f)) { matter = it }
+                screen.tip?.let { Text(it, Modifier.fillMaxWidth().background(Plate).padding(16.dp, 12.dp), System) }
+                val rest = Modifier.weight(1f)
+                val preview = screen.preview
+                when {
+                    preview != null -> Invited(preview, screen, phone, rest)
+                    screen.atHome -> Home(screen, phone, activity, rest) { matter = it }
+                    else -> Messages(screen, log, phone, rest) { matter = it }
+                }
                 Captions(screen)
                 VoiceBar(screen, phone, activity)
-                Composer(screen, phone)
+                if (!screen.atHome && preview == null) Composer(screen, phone)
             }
         }
     }
     if (people) ModalBottomSheet({ people = false }, containerColor = Side) {
-        People(screen, phone, { matter = it }) {
-            people = false
-            phone.writeTo(it)
-        }
+        People(screen, phone, activity, { matter = it }) { people = false }
     }
     matter?.let { Ask(it, phone) { matter = null } }
 }
@@ -124,14 +133,22 @@ private fun Heading(screen: Screen, phone: Phone, activity: MainActivity, menu: 
     val place = screen.place
     Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         val news = screen.sites.any { site -> site.unread || site.rooms.any { it.mentioned } } ||
-            screen.conversations.any { it.unread || it.calling }
+            screen.conversations.any { it.unread || it.calling } || screen.book.asking.isNotEmpty()
         IconButton(menu) {
             Box {
                 Sign(Glyph.Menu, if (news) "Channels, something is new" else "Channels", Bright)
                 if (news) Box(Modifier.align(Alignment.TopEnd).size(7.dp).clip(CircleShape).background(System))
             }
         }
-        Sign(if (place.isPrivate) Glyph.Message else Glyph.Hash, null)
+        val room = screen.room
+        Sign(
+            when {
+                screen.atHome -> Glyph.User
+                place.isPrivate -> Glyph.Message
+                room?.private == true -> Glyph.Lock
+                else -> Glyph.Hash
+            }, null,
+        )
         Column(Modifier.weight(1f).padding(start = 6.dp)) {
             Text(place.title, color = Bright, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 style = MaterialTheme.typography.titleMedium)
@@ -147,7 +164,9 @@ private fun Heading(screen: Screen, phone: Phone, activity: MainActivity, menu: 
                 else -> TextButton(activity::joinVoice, enabled = screen.online) { Text("Call") }
             }
         }
-        IconButton(people) { Sign(Glyph.People, "People: ${screen.headCount}", Bright) }
+        if (!screen.atHome && screen.preview == null) {
+            IconButton(people) { Sign(Glyph.People, "People: ${screen.voiceCount}", Bright) }
+        }
     }
 }
 
@@ -159,7 +178,7 @@ private fun Trouble(screen: Screen, phone: Phone, activity: MainActivity) {
         Text(trouble, color = if (screen.trouble == null || screen.needsSignIn) System else Failed)
         if (screen.needsSignIn) Button(activity::signIn, shape = Round) { Text("Sign in with your browser") }
         if (screen.needsInvite) {
-            val use = { if (link.isNotBlank()) phone.useInvite(link.trim()) }
+            val use = { if (link.isNotBlank()) phone.openLink(link.trim()) }
             Field("Paste your invite link", link, { link = it }, done = use)
             Button(use, enabled = link.isNotBlank(), shape = Round) { Text("Use invite") }
         }
@@ -180,13 +199,13 @@ private fun Messages(screen: Screen, log: List<Line>, phone: Phone, modifier: Mo
     LaunchedEffect(latest) { if (list.firstVisibleItemIndex <= 1) list.scrollToItem(0) }
     LazyColumn(modifier.fillMaxWidth(), list, reverseLayout = true) {
         item("space") { Spacer(Modifier.height(8.dp)) }
-        items(log.asReversed(), { it.id }) { Message(it, screen.place, ask) }
+        items(log.asReversed(), { it.id }) { Message(it, screen.place, phone, ask) }
         if (screen.loadingEarlier) item("loading") { Text("Loading", Modifier.padding(16.dp), Muted) }
     }
 }
 
 @Composable
-private fun Message(line: Line, place: Place, ask: (Matter) -> Unit) {
+private fun Message(line: Line, place: Place, phone: Phone, ask: (Matter) -> Unit) {
     val small = MaterialTheme.typography.bodySmall
     if (line.name.isEmpty()) {
         Text(line.text, Modifier.padding(16.dp, 4.dp), Muted, style = small)
@@ -197,10 +216,7 @@ private fun Message(line: Line, place: Place, ask: (Matter) -> Unit) {
     val matter = { act: Act -> ask(Matter(act, place, line.name, line.author, line.number, line.text)) }
     val options = buildList {
         add("Copy text" to { clipboard.setPrimaryClip(ClipData.newPlainText(null, line.text)) })
-        if (line.author.isNotEmpty()) {
-            add("Report" to { matter(Act.Report) })
-            add("Block ${line.name}" to { matter(Act.Block) })
-        }
+        if (line.author.isNotEmpty()) addAll(about(line.relation, line.author, line.name, phone, matter))
         if (line.mayErase) add("Delete" to { matter(Act.Delete) })
     }
     val mark = if (line.mentionsMe) Modifier.background(You.copy(alpha = 0.07f)) else Modifier
@@ -241,7 +257,8 @@ private fun Captions(screen: Screen) {
 private fun VoiceBar(screen: Screen, phone: Phone, activity: MainActivity) {
     val voice = screen.voice
     // A private conversation has its call button at the top.
-    if (!voice.on && screen.place.isPrivate) return
+    val canJoin = !screen.place.isPrivate && !screen.atHome && screen.preview == null
+    if (!voice.on && !canJoin) return
     HorizontalDivider(color = Edge)
     Row(
         Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp).heightIn(min = 52.dp),
@@ -260,7 +277,7 @@ private fun VoiceBar(screen: Screen, phone: Phone, activity: MainActivity) {
             Spacer(Modifier.width(12.dp))
             return@Row
         }
-        if (!voice.here && !screen.place.isPrivate) TextButton(activity::joinVoice) { Text("Talk here") }
+        if (!voice.here && canJoin) TextButton(activity::joinVoice) { Text("Talk here") }
         IconButton({ activity.toggleCaptions(!voice.captions) }) {
             Sign(
                 Glyph.Captions, if (voice.captions) "Stop showing what you say as text" else "Show what you say as text",
@@ -281,6 +298,11 @@ private fun VoiceBar(screen: Screen, phone: Phone, activity: MainActivity) {
 private fun Composer(screen: Screen, phone: Phone) {
     // Each place has its own, so that nothing gets to another one.
     val place = screen.place
+    place.closed?.let {
+        HorizontalDivider(color = Edge)
+        Text(it, Modifier.fillMaxWidth().padding(16.dp), Muted)
+        return
+    }
     var draft by rememberSaveable(place.server, place.channel, stateSaver = TextFieldValue.Saver) {
         mutableStateOf(TextFieldValue())
     }
@@ -335,16 +357,23 @@ private fun Places(screen: Screen, phone: Phone, activity: MainActivity, close: 
             IconButton({ phone.disconnect() }) { Sign(Glyph.Leave, "Leave this server") }
         }
     }
+    item {
+        val shown = screen.atHome && screen.preview == null
+        Entry(Glyph.User, screen.homeTitle, shown, screen.book.asking.isNotEmpty(), "") {
+            phone.showHome()
+            close()
+        }
+    }
     for (site in screen.sites) {
         item { Section(site.name, site.unread) }
         items(site.rooms) { room ->
-            Entry(Glyph.Hash, room.name, room.shown, room.mentioned, if (room.talking) "in voice" else "") {
+            Entry(if (room.private) Glyph.Lock else Glyph.Hash, room.name, room.shown, room.mentioned, if (room.talking) "in voice" else "") {
                 phone.show(site.url, room.name)
                 close()
             }
         }
     }
-    item {
+    if (!screen.isGuest) item {
         var name by remember { mutableStateOf("") }
         val url = screen.sites.firstOrNull { it.shown }?.url ?: screen.place.server
         Field("Join a channel", name, { name = it }) {
@@ -375,16 +404,7 @@ private fun Places(screen: Screen, phone: Phone, activity: MainActivity, close: 
             }
         }
     }
-    if (screen.canInvite) item { Invite(screen, phone, activity) }
-    if (screen.blocked.isNotEmpty()) {
-        item { Section("Blocked", false) }
-        items(screen.blocked, { it.user }) {
-            Row(Modifier.fillMaxWidth().padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(it.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                TextButton({ phone.block(it.user, it.handle, false) }) { Text("Unblock") }
-            }
-        }
-    }
+    if (screen.canInvite) item { Invite(screen, phone, activity, "") }
     item {
         val pages = LocalUriHandler.current
         Spacer(Modifier.height(20.dp))
@@ -395,28 +415,34 @@ private fun Places(screen: Screen, phone: Phone, activity: MainActivity, close: 
     }
 }
 
+/** Into a channel, or with none into the server. */
 @Composable
-private fun Invite(screen: Screen, phone: Phone, activity: MainActivity) = Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-    Section("Invite", false)
-    val link = screen.invite
-    if (link == null) {
+private fun Invite(screen: Screen, phone: Phone, activity: MainActivity, channel: String) = Column(
+    verticalArrangement = Arrangement.spacedBy(8.dp),
+) {
+    Section(if (channel.isEmpty()) "Invite to this server" else "Invite to #$channel", false)
+    val invite = screen.invite?.takeIf { it.channel == channel }
+    if (invite == null) {
+        var history by remember { mutableStateOf(false) }
         var people by remember { mutableStateOf(1f) }
         val count = people.toInt()
         Text(if (count == 1) "A link for one person" else "A link for $count people", color = Muted)
         Slider(people, { people = it }, valueRange = 1f..100f)
-        Button({ phone.createInvite(count.toUInt()) }, enabled = screen.online, shape = Round) { Text("Create invite") }
+        if (channel.isNotEmpty() && screen.isOwner) Choice("Show what was kept before", history) { history = it }
+        Button({ phone.createInvite(count.toUInt(), channel, history) }, enabled = screen.online, shape = Round) { Text("Create invite") }
     } else {
-        Text(screen.inviteNote, color = Muted, style = MaterialTheme.typography.bodySmall)
-        SelectionContainer { Text(link, color = Bright, style = MaterialTheme.typography.bodySmall) }
+        Text(invite.note, color = Muted, style = MaterialTheme.typography.bodySmall)
+        SelectionContainer { Text(invite.link, color = Bright, style = MaterialTheme.typography.bodySmall) }
         Row {
-            Button({ activity.share(link) }, shape = Round) { Text("Send link") }
+            Button({ activity.share(invite.link) }, shape = Round) { Text("Send link") }
             TextButton({ phone.dismissInvite() }) { Text("Done") }
+            TextButton({ phone.cancelInvite() }) { Text("Cancel invite", color = Failed) }
         }
     }
 }
 
 @Composable
-private fun Section(title: String, unread: Boolean) = Row(
+fun Section(title: String, unread: Boolean) = Row(
     Modifier.padding(top = 20.dp, bottom = 6.dp, start = 4.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically,
 ) {
     Text(title, color = Muted, style = MaterialTheme.typography.titleSmall)
@@ -438,20 +464,41 @@ private fun Entry(glyph: Glyph, name: String, shown: Boolean, news: Boolean, not
     if (news) Box(Modifier.size(7.dp).clip(CircleShape).background(System))
 }
 
+/** Who can hear the user here, and what else there is to the channel. */
 @Composable
-private fun People(screen: Screen, phone: Phone, ask: (Matter) -> Unit, write: (String) -> Unit) = LazyColumn(Modifier.padding(horizontal = 16.dp)) {
-    item { Text(screen.headCount, color = Muted) }
+private fun People(
+    screen: Screen, phone: Phone, activity: MainActivity, ask: (Matter) -> Unit, close: () -> Unit,
+) = LazyColumn(Modifier.padding(horizontal = 16.dp)) {
+    item { Text(screen.voiceCount, color = Muted) }
     for (group in screen.groups) {
         item { Section(group.title, false) }
         items(group.people) { face ->
             val matter = { act: Act -> ask(Matter(act, screen.place, face.name, face.user)) }
-            val options = if (face.user.isEmpty()) emptyList() else listOf(
-                "Report" to { matter(Act.Report) },
-                if (face.blocked) "Unblock" to { phone.block(face.user, face.handle, false) }
-                else "Block" to { matter(Act.Block) },
-            )
-            val reachable = screen.hasDirects && !face.isMe && !face.blocked && face.handle.isNotEmpty()
-            Person(face, options, if (reachable) ({ write(face.handle) }) else null)
+            val options = if (face.user.isEmpty()) emptyList() else about(face.relation, face.user, face.handle, phone, matter)
+            // An agent of the user needs no consent.
+            val reachable = screen.hasDirects && !face.isMe && face.handle.isNotEmpty() &&
+                (face.relation == Relation.CONTACT || face.user.isEmpty())
+            val write = {
+                close()
+                phone.writeTo(face.handle)
+            }
+            Person(face, options, if (reachable) write else null)
+        }
+    }
+    val room = screen.room
+    if (room != null && !screen.place.isPrivate) item {
+        if (room.canInvite) Invite(screen, phone, activity, room.name)
+        Spacer(Modifier.height(16.dp))
+        HorizontalDivider(color = Edge)
+        Row {
+            TextButton({
+                close()
+                phone.closeChannel()
+            }) { Text("Close channel") }
+            if (room.granted) TextButton({
+                close()
+                ask(Matter(Act.GiveUp, screen.place, room.name, ""))
+            }) { Text("Give up my access", color = Failed) }
         }
     }
     item { Spacer(Modifier.height(24.dp)) }

@@ -42,8 +42,10 @@ const FAKE_MIC_HZ = 1000;
 const ready = (page) =>
   until("form", () => page.eval(`document.activeElement?.id === "server"`));
 // These also wait for the page on which it will be true.
-const holds = (what, page, expression) =>
-  until(what, () => page.eval(expression).catch(() => false));
+const holds = (what, page, expression, seconds) =>
+  until(what, () => page.eval(expression).catch(() => false), seconds);
+// Clients ask the account service for news this often, and a little more.
+const NEWS = 45;
 const status = (page, wanted) =>
   holds(`"${wanted}"`, page, `document.getElementById("status")?.textContent === ${JSON.stringify(wanted)}`);
 const connect = async (page, address) => {
@@ -56,6 +58,13 @@ const shows = (page, id) =>
 const press = (page, id) => page.eval(`void document.getElementById(${JSON.stringify(id)}).click()`);
 const label = (page, id, text) =>
   holds(text, page, `document.getElementById("${id}")?.textContent === ${JSON.stringify(text)}`);
+const openChannel = async (page, name) => {
+  const button = `document.querySelector('#channels [data-channel="${name}"]')`;
+  await holds(`#${name}`, page, `!!${button}`);
+  await page.eval(`void ${button}.click()`);
+  await holds(`#${name}`, page, `!document.getElementById("chat").hidden && document.getElementById("title").textContent === "${name}"`);
+};
+const lobby = (page) => openChannel(page, "lobby");
 // On the page of the account service.
 const enter = async (page, name) => {
   await shows(page, "start");
@@ -79,6 +88,7 @@ const trouble = (page, text) =>
   holds(text, page, `document.body.textContent.includes(${JSON.stringify(text)})`);
 
 let firefox;
+const pages = {};
 try {
   const issuer = manage("public-key").trim();
   const service = run("target/debug/beamspeak-accounts", [
@@ -109,7 +119,7 @@ try {
     "media.autoplay.default": 0,
     "webgl.force-enabled": true,
   }, { passkeys: true });
-  const page = await firefox.page(web(PRIVATE_WEB));
+  const page = (pages.page = await firefox.page(web(PRIVATE_WEB)));
   await connect(page, claim);
   await enter(page, "Ann B");
   await press(page, "go");
@@ -178,7 +188,7 @@ try {
     { PATH: `${folder}:${process.env.PATH}` },
   );
   await until("native client to open a browser", () => existsSync(opened));
-  const browser = await firefox.page(readFileSync(opened, "utf8"));
+  const browser = (pages.browser = await firefox.page(readFileSync(opened, "utf8")));
   await shows(browser, "start");
   assert.match(await browser.text("purpose"), /Desktop/);
   await signIn(browser);
@@ -297,18 +307,22 @@ try {
 
   await go(0);
   await status(page, "Connected");
+  assert.equal(await visible("chat"), false, "nobody is put into a channel");
+  assert.equal(await visible("voice"), false);
+  await lobby(page);
   await press(page, "voice");
   await shows(page, "mute");
   await go(1);
   await shows(page, "return");
   assert.match(await page.text("return"), /127.0.0.1:18820 #lobby/);
-  assert.match(await page.text("people"), /Text only/);
+  await lobby(page);
+  assert.match(await page.text("people"), /Nobody is in voice/);
   await press(page, "talk-here");
   await until("voice there", async () => /In voice/.test(await page.text("people")));
   assert.equal(await visible("return"), false);
   await go(0);
   await shows(page, "return");
-  assert.match(await page.text("people"), /Text only/);
+  assert.match(await page.text("people"), /Nobody is in voice/);
   await press(page, "voice");
   await until("no voice", async () => !(await visible("mute")));
   step("voice stays where it is until it is moved");
@@ -330,6 +344,7 @@ try {
     await page.reload();
     await connect(page, url(PRIVATE));
     await status(page, "Connected");
+    await lobby(page);
     await shows(page, "keep");
   };
   await shows(page, "keep");
@@ -362,11 +377,10 @@ try {
       for (const { target } of changes) if (watched.includes(target) && target.hidden) vanished.push(target.id);
     }).observe(document.body, { subtree: true, attributes: true, attributeFilter: ["hidden"] });
   })()`);
-  const openChannel = (name) => page.eval(`void document.querySelector('#channels [data-channel="${name}"]').click()`);
   await fill("channel", "side");
   await submit("new-channel");
   await until("the other limit", async () => (await kept()) === "Not kept");
-  await openChannel("lobby");
+  await lobby(page);
   await until("the limit again", async () => (await kept()) === "Kept for good");
   assert.deepEqual(await page.eval("vanished"), []);
   await until("the server's word", () => page.eval(`!document.querySelector("#keep button").disabled`));
@@ -387,7 +401,8 @@ try {
   await choose("Not kept");
   await until("no keeping", async () => (await kept()) === "Not kept");
   await again();
-  await until("arrival", async () => (await logged()).includes("joined #"));
+  await until("the server's word", () => page.eval(`!document.querySelector("#keep button").disabled`));
+  await sleep(500);
   assert.doesNotMatch(await logged(), /kept 1/);
   step("an owner deletes what a channel has kept");
 
@@ -508,7 +523,7 @@ try {
   assert.match(called.result.contents[0].text, /ask @Ann\/scout now/);
   await page.eval(`void document.querySelector('#channels [data-channel="side"]').click()`);
   await holds("no mark", page, `document.querySelector("#channels .mark") === null`);
-  await page.eval(`void document.querySelector('#channels [data-channel="lobby"]').click()`);
+  await lobby(page);
   step("mentions stand out, and are completed while typing");
 
   await page.eval(`(() => {
@@ -522,8 +537,7 @@ try {
   await page.keys("hello to the agent", "Enter");
   const chatStore = join(folder, "private.sqlite");
   await until("the agent's message", async () => contains(chatStore, "hello to the agent"));
-  await page.eval(`void document.querySelector('#channels [data-channel="lobby"]').click()`);
-  await label(page, "title", "lobby");
+  await lobby(page);
   step("conversations with agents disclose that the server reads messages");
 
   const refresh = (refresh_token) => token({ grant_type: "refresh_token", refresh_token, client_id: app.client_id });
@@ -552,7 +566,7 @@ try {
   step("a person can say no");
 
   // The port sets apart what the two pages store.
-  const guest = await firefox.page(web(PUBLIC_WEB));
+  const guest = (pages.guest = await firefox.page(web(PUBLIC_WEB)));
   await ready(guest);
   await newDevice(guest);
   await guest.reload();
@@ -572,6 +586,7 @@ try {
   };
   const write = async (page, text) => {
     await page.activate();
+    await holds("a place to write", page, `!document.getElementById("text").disabled`, NEWS);
     await page.eval(`document.getElementById("text").focus()`);
     await page.keys(text, "Enter");
   };
@@ -579,7 +594,7 @@ try {
   const says = (page, text) => holds(text, page,
     `[...document.querySelectorAll(".log:not([hidden]) .body")].some((it) => it.textContent === ${JSON.stringify(text)})`);
   const calls = (page, text) => holds(text, page,
-    `!document.getElementById("call").hidden && document.getElementById("call").textContent === "${text}"`);
+    `(({ hidden, disabled, textContent }) => !hidden && !disabled && textContent === "${text}")(document.getElementById("call"))`);
   // The microphone opens only for a page in front.
   const pressCall = async (page) => {
     await page.activate();
@@ -590,10 +605,47 @@ try {
     (await page.heard()).some(({ hz, db }) => Math.abs(hz - FAKE_MIC_HZ) < 15 && db > -60), 40);
 
   await page.activate();
-  await page.eval(`void document.querySelector('#channels [data-channel="lobby"]').click()`);
-  await holds("Bob", page, `document.querySelector('#people [data-handle="Bob"]') !== null`);
-  await page.eval(`void document.querySelector('#people [data-handle="Bob"]').click()`);
+  await page.eval(`(() => {
+    document.getElementById("person").value = "@Bob";
+    document.getElementById("new-direct").requestSubmit();
+  })()`);
+  await trouble(page, "not one of your contacts");
+  await press(page, "home");
+  await press(page, "show-link");
+  const contactLink = await until("a contact link", () => page.eval(`document.getElementById("my-link").value`));
+  await shot(page, "web-contacts-link");
+  // A pretend device with only his passkey, as nobody could choose one.
+  await firefox.newKey();
+  await browser.activate();
+  await browser.navigate("about:blank");
+  await browser.navigate(manage("recover", "Bob", "--url", accounts).match(/http\S+/)[0]);
+  await shows(browser, "start");
+  await press(browser, "go");
+  await shows(browser, "account");
+  await browser.navigate("about:blank");
+  await browser.navigate(contactLink);
+  await shows(browser, "start");
+  await holds("whose link it is", browser, `document.getElementById("purpose").textContent.includes("@Ann")`);
+  await shot(browser, "account-contact");
+  await signIn(browser);
+  await shows(browser, "befriend");
+  await shot(browser, "account-befriend");
+  await press(browser, "ask");
+  await shows(browser, "asked");
+  const listed = (name) => `[...document.querySelectorAll("#contact-lists li")].find((it) => it.querySelector("strong")?.textContent.replace("@", "") === "${name}")`;
+  const accept = async (page, name) => {
+    await page.activate();
+    await press(page, "home");
+    await holds(`a request of ${name}`, page, `!!${listed(name)}?.querySelector('[data-action="ask"]')`, NEWS);
+    await shot(page, "web-request");
+    await page.eval(`void ${listed(name)}.querySelector('[data-action="ask"]').click()`);
+    await holds(`${name} as a contact`, page, `!!${listed(name)}?.querySelector("[data-handle]")`);
+  };
+  await accept(page, "Bob");
+  await shot(page, "web-contacts");
+  await page.eval(`void ${listed("Bob")}.querySelector("[data-handle]").click()`);
   await label(page, "title", "Bob");
+  step("two people become contacts through a link, and only then can write to each other");
   await label(page, "count", "End-to-end encrypted");
   await write(page, "just between us");
   await says(page, "just between us");
@@ -627,8 +679,7 @@ try {
   })()`);
   await write(page, "see you soon @Bob");
   await holds("delayed key lookup", page, `typeof window.releaseKeys === "function"`);
-  await page.eval(`void document.querySelector('#channels [data-channel="lobby"]').click()`);
-  await label(page, "title", "lobby");
+  await lobby(page);
   await page.eval(`void window.releaseKeys()`);
   await guest.navigate(web(PUBLIC_WEB));
   await connect(guest, url(PRIVATE));
@@ -641,13 +692,12 @@ try {
   await says(page, "see you soon @Bob");
   step("two people read encrypted messages after a restart and offline delivery");
 
-  await page.eval(`void document.querySelector('#channels [data-channel="lobby"]').click()`);
-  await label(page, "title", "lobby");
+  await lobby(page);
   await page.eval(`(() => {
     document.getElementById("person").value = "@nobody-here";
     document.getElementById("new-direct").requestSubmit();
   })()`);
-  await trouble(page, "nobody here goes by @nobody-here");
+  await trouble(page, "@nobody-here is not one of your contacts");
   await page.eval(`(() => {
     document.getElementById("person").value = "@bob";
     document.getElementById("new-direct").requestSubmit();
@@ -662,7 +712,7 @@ try {
   await hearsVoice(guest);
   await hearsVoice(page);
   await shot(page, "web-call");
-  await page.eval(`void document.querySelector('#channels [data-channel="lobby"]').click()`);
+  await lobby(page);
   await holds("the way back", page, `!document.getElementById("return").hidden && document.getElementById("return").textContent === "Bob"`);
   await page.resize(390, 760);
   await press(page, "return");
@@ -737,7 +787,6 @@ try {
   await connect(guest, url(PRIVATE));
   await status(guest, "Connected");
 
-  const lobby = (page) => page.eval(`void document.querySelector('#channels [data-channel="lobby"]').click()`);
   const seen = (page, text) => page.eval(
     `[...document.querySelectorAll(".log:not([hidden]) .body")].some((it) => it.textContent === ${JSON.stringify(text)})`);
   // From the menu of a message or a person.
@@ -749,7 +798,6 @@ try {
   };
   const wrote = (text) =>
     `[...document.querySelectorAll(".log:not([hidden]) .row")].find((it) => it.querySelector(".body")?.textContent === ${JSON.stringify(text)}).querySelector("button.more")`;
-  const bob = `document.querySelector('#people button[data-name="Bob"]')`;
   for (const each of [page, guest]) {
     await each.activate();
     await each.eval(`void (window.confirm = () => true, window.prompt = () => "that hurts")`);
@@ -790,11 +838,27 @@ try {
   assert.equal(await seen(page, "still here"), false);
   await page.reload();
   await connect(page, url(PRIVATE));
-  await holds("the block after coming back", page, `${bob}?.closest("li").textContent.includes("Blocked")`);
-  await pick(page, bob, "Unblock");
+  await holds("the block after coming back", page, `!!${listed("Bob")}?.querySelector('[data-action="unblock"]')`);
+  await shot(page, "web-blocked-list");
+  await page.eval(`void ${listed("Bob")}.querySelector('[data-action="unblock"]').click()`);
+  await until("no block", () => page.eval(`!${listed("Bob")}`));
+  await lobby(page);
   await write(guest, "friends again");
   await says(page, "friends again");
   step("a blocked person is hidden, also after coming back, until they are not");
+
+  // The block ended that they are contacts.
+  await page.eval(`void ${direct("Bob")}.click()`);
+  await holds("a closed conversation", page, `document.getElementById("text").disabled`);
+  await says(page, "in the tower");
+  await shot(page, "web-read-only");
+  await lobby(page);
+  // He learns of it a little later.
+  await holds("no contact", guest, `!${listed("Ann")}`, NEWS);
+  await pick(guest, wrote("calm"), "Ask to be a contact");
+  await accept(page, "Bob");
+  await lobby(page);
+  step("someone in the same channel asks to be a contact, from a message");
 
   // A reinstall can keep the device identity but lose all the message keys.
   await guest.eval(`void Object.keys(localStorage).filter(name => name.startsWith("beamspeak.keys."))
@@ -817,11 +881,86 @@ try {
 
   await page.activate();
   await page.eval(`void (window.confirm = () => true)`);
+  await press(page, "home");
+  await fill("wanted", "bo");
+  await submit("search");
+  await trouble(page, "Nobody by that name lets others find them here");
+  await guest.activate();
+  await press(guest, "home");
+  await press(guest, "discoverable");
+  await press(guest, "share-status");
+  await holds("the change", guest, `document.getElementById("discoverable").checked && document.getElementById("share-status").checked`);
+  await sleep(1000);
+  await page.activate();
+  await submit("search");
+  await holds("Bob", page, `document.getElementById("found").textContent.includes("Bob")`);
+  await holds("his status", page, `${listed("Bob")}?.textContent.includes("Online")`, NEWS);
+  await shot(page, "web-found");
+  step("people are found and shown as online only if they want to");
+
+  await page.eval(`void ${direct("Bob")}.click()`);
+  await guest.eval(`void ${direct("Ann")}.click()`);
+  await calls(page, "Call");
+  await pressCall(page);
+  await calls(guest, "Join call");
+  await pressCall(guest);
+  await hearsVoice(guest);
+  await page.activate();
+  await press(page, "home");
+  await pick(page, `${listed("Bob")}.querySelector("button.more")`, "Remove contact");
+  await holds("the end of the call", guest, `document.getElementById("mute").hidden && document.getElementById("call").hidden`);
+  await holds("a closed conversation", guest, `document.getElementById("text").disabled`, NEWS);
+  await says(guest, "after reinstall");
+  step("removing a contact ends the call, and leaves what was said");
+
+  // A private channel, first for a member.
+  const policy = async (page, menu, label) => {
+    const choice = `[...document.querySelectorAll("#${menu} li")].find((it) => it.textContent === ${JSON.stringify(label)})`;
+    await holds(label, page, `!document.getElementById("rules").hidden && !!${choice}`);
+    await page.eval(`(() => {
+      document.querySelector("#${menu} button").click();
+      ${choice}.click();
+    })()`);
+  };
+  const invited = async (link) => {
+    await guest.activate();
+    await guest.reload();
+    await connect(guest, link);
+    await shows(guest, "preview");
+  };
+  await fill("channel", "den");
+  await submit("new-channel");
+  await label(page, "title", "den");
+  await choose("Kept for good");
+  await until("keeping", async () => (await kept()) === "Kept for good");
+  await write(page, "from before");
+  await says(page, "from before");
+  await press(page, "access");
+  await label(page, "roster-title", "den");
+  await policy(page, "entry", "Only people let in");
+  await holds("the change", page, `document.querySelector("#entry button").textContent === "Only people let in"`);
+  await press(page, "invite");
+  const inside = await until("invite", () => page.eval(`document.getElementById("link").value`));
+  assert.match(inside, /ch-/);
+  await shot(page, "web-channel");
+  await invited(inside);
+  await shot(guest, "web-preview");
+  assert.match(await guest.text("preview-title"), /#den/);
+  assert.match(await guest.text("preview-text"), /written from now on/);
+  await press(guest, "accept");
+  await openChannel(guest, "den");
+  await openChannel(page, "den");
+  await write(page, "for those inside");
+  await says(guest, "for those inside");
+  assert.equal(await seen(guest, "from before"), false);
+  await lobby(guest);
+  step("a member enters a private channel with an invite, and reads from then on");
+
+  await page.activate();
   await press(page, "members");
   await holds("someone to remove", page, `document.querySelector("#roster-lists [data-user]")?.dataset.name === "Bob"`);
   await page.eval(`void document.querySelector("#roster-lists [data-user]").click()`);
   await trouble(guest, "turned you away");
-  await until("empty", async () => (await page.count("#people li")) === 1);
   await until("nobody to remove", async () => (await page.count("#roster-lists [data-user]")) === 0);
   step("the owner removes them again");
 
@@ -835,6 +974,41 @@ try {
   await connect(guest, unused);
   await trouble(guest, "already used");
   step("a cancelled invite lets nobody in");
+
+  await page.activate();
+  await openChannel(page, "den");
+  await press(page, "access");
+  await label(page, "roster-title", "den");
+  assert.equal(await page.count("#roster-lists [data-user]"), 0, "removed from there as well");
+  await press(page, "invite");
+  const only = await until("invite", () => page.eval(`document.getElementById("link").value`));
+  await invited(only);
+  assert.match(await guest.text("preview-text"), /this channel only/);
+  await press(guest, "accept");
+  await openChannel(guest, "den");
+  await status(guest, "Connected");
+  assert.deepEqual(await guest.eval(`[...document.querySelectorAll("#channels [data-channel]")].map((it) => it.dataset.channel)`), ["den"]);
+  assert.equal(await guest.eval(`document.getElementById("members").hidden`), true);
+  await shot(guest, "web-guest");
+  await page.activate();
+  await holds("the guest", page, `document.querySelector("#roster-lists [data-user]")?.dataset.name === "Bob"`, NEWS);
+  await page.eval(`void document.querySelector("#roster-lists [data-user]").click()`);
+  await holds("the end", guest, `document.getElementById("chat").hidden`);
+  await trouble(guest, "turned you away");
+  step("a guest sees one channel and nothing else, until an owner ends that");
+
+  const entry = `document.querySelector("#entry button").textContent`;
+  await page.eval(`void (window.confirm = () => false)`);
+  await policy(page, "entry", "Every member");
+  // Long enough for the server to have answered.
+  await sleep(1500);
+  assert.equal(await page.eval(entry), "Only people let in");
+  await page.eval(`void (window.confirm = () => true)`);
+  await policy(page, "entry", "Every member");
+  await holds("an open channel", page, `${entry} === "Every member"`);
+  await policy(page, "entry", "Only people let in");
+  await holds("a private channel", page, `${entry} === "Only people let in"`);
+  step("a private channel opens only if the owner is sure");
 
   manage("block", "Bob");
   await guest.reload();
@@ -869,6 +1043,12 @@ try {
 } catch (error) {
   console.error(error);
   process.exitCode = 1;
+  if (process.env.SHOTS) {
+    for (const [name, each] of Object.entries(pages)) {
+      const picture = await each.screenshot().catch(() => null);
+      if (picture) writeFileSync(join(process.env.SHOTS, `failed-${name}.png`), Buffer.from(picture, "base64"));
+    }
+  }
 } finally {
   await firefox?.close();
   for (const child of children) child.kill();

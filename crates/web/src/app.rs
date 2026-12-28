@@ -8,20 +8,19 @@ use beamspeak_browser::{
     save_alias, window,
 };
 use beamspeak_core::{
-    Client, Identity, Status, TICK, Talk, hex, is_direct, parse_hex, parse_server,
+    Client, ContactAction, Identity, Status, TICK, Talk, hex, is_direct, parse_hex, parse_server,
 };
 use beamspeak_tower::{CHANNEL, LAYOUT, Layout};
 use gloo_timers::callback::{Interval, Timeout};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
-use web_sys::{Element, Event, HtmlInputElement, KeyboardEvent};
+use web_sys::{Element, Event, HtmlElement, HtmlInputElement, KeyboardEvent};
 
 use crate::actions::{self, Action};
 use crate::dom::{get, listen, set_text};
 use crate::page::{self, Page, View};
 use crate::{mention, menu};
 
-const DEFAULT_CHANNEL: &str = "lobby";
 /// How long to wait in milliseconds for a server to say what it wants, before
 /// showing the first page without that.
 const PATIENCE: u32 = 2000;
@@ -115,8 +114,13 @@ impl Handle {
             }
         });
         on_submit("new-invite", |app| {
-            let people = page::take_invited();
-            app.update(|client| client.create_invite(people));
+            let channel = app.0.borrow().page.managed_channel();
+            let (people, history) = page::take_invited();
+            app.update(|client| client.create_invite(people, &channel, history));
+        });
+        on("cancel", "click", |app| {
+            let code = app.0.borrow().page.invite_code();
+            app.update(|client| client.cancel_invite(&code));
         });
         on("dismiss", "click", |app| app.update(Client::dismiss_invite));
         on("copy", "click", |_| page::copy_invite());
@@ -124,6 +128,63 @@ impl Handle {
         on("close-members", "click", |app| app.turn_to(View::Chat));
         on("manage-servers", "click", |app| app.turn_to(View::Servers));
         on("close-servers", "click", |app| app.turn_to(View::Chat));
+        on("home", "click", |app| app.turn_to(View::Contacts));
+        on("access", "click", |app| app.turn_to(View::Channel));
+        on("close-channel", "click", |app| {
+            if app.0.borrow().page.is_private() {
+                return app.update(Client::close_direct);
+            }
+            app.update(|client| client.join(""));
+        });
+        on("accept", "click", |app| app.update(Client::accept_invite));
+        on("decline", "click", Self::decline);
+        app_contacts(self);
+        let app = self.clone();
+        menu::on_choose("entry", move |choice| {
+            let private = choice == "private";
+            let was_private = app.0.borrow().page.rules().is_some_and(|it| it.0);
+            let channel = app.0.borrow().page.managed_channel();
+            let question = format!(
+                "Open #{channel} to every member? They can then read everything that it has kept."
+            );
+            if private || !was_private || window().confirm_with_message(&question).unwrap_or(false)
+            {
+                app.change_rules(|rules| rules.0 = private);
+            } else {
+                menu::choose("entry", "private");
+            }
+        });
+        let app = self.clone();
+        menu::on_choose("inviting", move |choice| {
+            app.change_rules(|rules| rules.1 = page::chosen_inviting(&choice, &rules.1));
+        });
+        let app = self.clone();
+        listen("roster-lists", "change", move |event: Event| {
+            let target = event.target().map(|it| it.unchecked_into::<Element>());
+            let user = target.and_then(|it| it.get_attribute("data-inviter"));
+            if let Some(user) = user.and_then(|it| parse_hex(&it)?.try_into().ok()) {
+                app.change_rules(|rules| page::toggle_inviter(&mut rules.1, user));
+            }
+        });
+        on("give-up", "click", |app| {
+            let channel = app.0.borrow().page.managed_channel();
+            let question =
+                format!("Give up your access to #{channel}? You would need a new invite.");
+            if window().confirm_with_message(&question).unwrap_or(false) {
+                app.update(|client| client.revoke(&channel, None));
+                app.turn_to(View::Chat);
+            }
+        });
+        on("delete-channel", "click", |app| {
+            let channel = app.0.borrow().page.managed_channel();
+            let question = format!(
+                "Delete #{channel}, with every message and all access to it, for everyone?"
+            );
+            if window().confirm_with_message(&question).unwrap_or(false) {
+                app.update(|client| client.remove_channel(&channel));
+                app.turn_to(View::Chat);
+            }
+        });
         on("voice", "click", Self::toggle_voice);
         on("talk-here", "click", |app| {
             app.update(|client| client.set_voice(true))
@@ -136,8 +197,7 @@ impl Handle {
                     return;
                 }
                 if server != app.0.borrow().page.server() {
-                    let lobby = app.0.borrow().page.lobby(&server);
-                    app.show(&server, &lobby);
+                    app.show(&server, "");
                 }
                 app.show_direct(&channel);
             }
@@ -207,8 +267,7 @@ impl Handle {
         });
         on_button("strip", |app, button| {
             let server = button.get_attribute("data-server").unwrap_or_default();
-            let lobby = app.0.borrow().page.lobby(&server);
-            app.show(&server, &lobby);
+            app.show(&server, "");
         });
         on_button("directs", |app, button| {
             app.show_direct(&button.get_attribute("data-scope").unwrap_or_default());
@@ -241,12 +300,20 @@ impl Handle {
                 return page::focus("roster");
             }
             let name = button.get_attribute("data-name").unwrap_or_default();
-            let question = format!("Remove {name} from this server? They would need a new invite.");
+            let channel = app.0.borrow().page.managed_channel();
+            let place = match &*channel {
+                "" => "this server".into(),
+                channel => format!("#{channel}"),
+            };
+            let question = format!("Remove {name} from {place}? They would need a new invite.");
             let user = button.get_attribute("data-user").unwrap_or_default();
             if let Some(user) = parse_hex(&user).and_then(|user| user.try_into().ok())
                 && window().confirm_with_message(&question).unwrap_or(false)
             {
-                app.update(|client| client.remove_member(user));
+                app.update(|client| match &*channel {
+                    "" => client.remove_member(user),
+                    channel => client.revoke(channel, Some(user)),
+                });
                 page::focus("roster");
             }
         });
@@ -319,7 +386,6 @@ impl Handle {
         match started {
             Ok(engine) => {
                 app.page.open(&parse_server(&url).0);
-                engine.update(|client| client.join(DEFAULT_CHANNEL));
                 app.engine = Some(engine);
                 app.refresh();
             }
@@ -333,6 +399,21 @@ impl Handle {
         app.page.close("");
         drop(app);
         self.look_up();
+    }
+
+    /// Leaves the invite to a channel aside, and the server too if there was
+    /// nothing else to do there.
+    fn decline(&self) {
+        self.update(Client::decline_invite);
+        let app = self.0.borrow();
+        let (admitted, home) = (app.page.is_admitted(), app.page.home());
+        let at_home = app.page.server() == home;
+        drop(app);
+        match (admitted, at_home) {
+            (true, _) => {}
+            (false, true) => self.leave(),
+            (false, false) => self.show(&home, ""),
+        }
     }
 
     /// Finds out what to ask on the first page.
@@ -395,8 +476,30 @@ impl Handle {
     fn turn_to(&self, view: View) {
         if self.0.borrow().page.view() != view {
             self.0.borrow_mut().page.turn_to(view);
-            self.update(|client| client.watch_members(view == View::Members));
+            let channel = self.0.borrow().page.managed_channel();
+            self.update(|client| {
+                client.dismiss_invite();
+                client.search_people("");
+                client.watch_members(matches!(view, View::Members | View::Channel));
+                client.watch_channel(Some(&*channel).filter(|it| !it.is_empty()));
+            });
         }
+    }
+
+    /// Changes who may enter the channel in view, or who can invite others.
+    fn change_rules(&self, change: impl FnOnce(&mut page::Rules)) {
+        let app = self.0.borrow();
+        let (channel, rules) = (app.page.managed_channel(), app.page.rules());
+        drop(app);
+        let Some(mut rules) = rules else {
+            return;
+        };
+        change(&mut rules);
+        let (private, inviting) = rules;
+        self.update(|client| match &*channel {
+            "" => client.set_inviting(&inviting),
+            channel => client.set_channel(channel, private, &inviting),
+        });
     }
 
     /// Changes which servers there are to choose from. They appear once the
@@ -454,8 +557,24 @@ impl Handle {
             return;
         };
         let sure = |question: &str| window().confirm_with_message(question).unwrap_or(false);
+        let contact = |action| self.update(|client| client.contact(action));
         match action {
             Action::Copy => drop(page::copy(&text)),
+            Action::Write => {
+                let handle = self.0.borrow().page.contact_handle(&user);
+                self.write_to(&[handle]);
+            }
+            Action::Ask | Action::Accept => contact(ContactAction::Ask(user)),
+            Action::Withdraw => contact(ContactAction::Remove(user)),
+            Action::Remove => {
+                let question = format!(
+                    "Remove {name} from your contacts? You can no longer write to or call each \
+                     other, on any server. Both of you keep what was written."
+                );
+                if sure(&question) {
+                    contact(ContactAction::Remove(user));
+                }
+            }
             Action::Report => {
                 let what = if text.is_empty() {
                     "your report"
@@ -464,7 +583,7 @@ impl Handle {
                 };
                 let question = format!(
                     "Report {name}? The server and its owners will see {what}, including your name. \
-                     They can answer you in private.\n\nWhat is wrong? (optional)"
+                     They can answer only if they are your contacts.\n\nWhat is wrong? (optional)"
                 );
                 if let Ok(Some(reason)) = window().prompt_with_message(&question) {
                     self.update(|client| client.report(&channel, user, number, &text, &reason));
@@ -472,8 +591,9 @@ impl Handle {
             }
             Action::Block => {
                 let question = format!(
-                    "Block {name}? You will not see or hear them or their agents any more. They \
-                     are not told, and can still follow what you say in channels."
+                    "Block {name}? You will not see or hear them or their agents any more, and they \
+                     stop being a contact. They are not told, and can still follow what you say in \
+                     channels."
                 );
                 if sure(&question) {
                     self.update(|client| client.block(user, &name, true));
@@ -533,6 +653,97 @@ impl Handle {
             engine.update(change);
             app.refresh();
         }
+    }
+}
+
+/// The page with the user's contacts.
+fn app_contacts(handle: &Handle) {
+    let on = |id, action: fn(&Handle)| {
+        let app = handle.clone();
+        listen(id, "click", move |_: Event| action(&app));
+    };
+    let act = |id, action: ContactAction| {
+        let app = handle.clone();
+        listen(id, "click", move |_: Event| {
+            app.update(|client| client.contact(action.clone()));
+        });
+    };
+    act("ask-owner", ContactAction::AskInvited);
+    act("dismiss-owner", ContactAction::Dismiss);
+    act("show-link", ContactAction::Link(true));
+    let sure = |id, question: &'static str, renew: bool| {
+        let app = handle.clone();
+        listen(id, "click", move |_: Event| {
+            if window().confirm_with_message(question).unwrap_or(false) {
+                app.update(|client| client.contact(ContactAction::Link(renew)));
+            }
+        });
+    };
+    sure(
+        "new-link",
+        "Replace your contact link? The old one stops working.",
+        true,
+    );
+    sure(
+        "end-link",
+        "Turn off your contact link? It stops working.",
+        false,
+    );
+    on("copy-mine", |_| {
+        if page::copy(&page::value("my-link")) {
+            set_text(&get("copy-mine"), "Copied");
+        }
+    });
+    let app = handle.clone();
+    page::on_submit("look-up", move || {
+        let link = page::take("their-link");
+        app.update(|client| client.contact(ContactAction::Look(link)));
+    });
+    let app = handle.clone();
+    page::on_submit("search", move || {
+        let name = page::value("wanted");
+        app.update(|client| client.search_people(name.trim_start_matches('@')));
+    });
+    let on_change = |id: &'static str, change: fn(&mut Client, bool)| {
+        let app = handle.clone();
+        listen(id, "change", move |_: Event| {
+            let on = get::<HtmlInputElement>(id).checked();
+            app.update(|client| change(client, on));
+        });
+    };
+    on_change("share-status", |client, on| {
+        client.contact(ContactAction::ShareStatus(on));
+    });
+    on_change("discoverable", Client::set_discoverable);
+    for id in ["contact-lists", "found"] {
+        let app = handle.clone();
+        listen(id, "click", move |event: Event| {
+            let target = event.target().map(|it| it.unchecked_into::<Element>());
+            let Some(button) = target.and_then(|it| it.closest("button").ok()?) else {
+                return;
+            };
+            if button.class_list().contains("more") {
+                return app.0.borrow_mut().page.offer_actions(&button);
+            }
+            if let Some(handle) = button.get_attribute("data-handle") {
+                return app.write_to(&[handle]);
+            }
+            let user = button.get_attribute("data-user");
+            let Some(user) = user.and_then(|it| parse_hex(&it)?.try_into().ok()) else {
+                return;
+            };
+            let name = button.get_attribute("data-name").unwrap_or_default();
+            app.update(
+                |client| match button.get_attribute("data-action").as_deref() {
+                    Some("ask") => client.contact(ContactAction::Ask(user)),
+                    Some("decline") => client.contact(ContactAction::Decline(user)),
+                    Some("remove") => client.contact(ContactAction::Remove(user)),
+                    Some("unblock") => client.block(user, &name, false),
+                    _ => {}
+                },
+            );
+            let _ = get::<HtmlElement>("contacts").focus();
+        });
     }
 }
 

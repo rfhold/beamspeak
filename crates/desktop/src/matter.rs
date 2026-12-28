@@ -1,6 +1,6 @@
 //! What the user can do about someone, or about a message of theirs.
 
-use beamspeak_core::{Entry, State};
+use beamspeak_core::{ContactAction, Entry, Relation, State};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
@@ -27,6 +27,11 @@ pub struct Matter {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Act {
     Copy,
+    Write,
+    Ask,
+    Accept,
+    Withdraw,
+    Remove,
     Report,
     Block,
     Unblock,
@@ -37,6 +42,11 @@ impl Act {
     fn label(self) -> &'static str {
         match self {
             Self::Copy => "Copy text",
+            Self::Write => "Write in private",
+            Self::Ask => "Ask to be a contact",
+            Self::Accept => "Accept as a contact",
+            Self::Withdraw => "Take back contact request",
+            Self::Remove => "Remove contact",
             Self::Report => "Report",
             Self::Block => "Block",
             Self::Unblock => "Unblock",
@@ -87,10 +97,20 @@ pub fn about(state: &State, user: &[u8; 32]) -> Vec<Act> {
         true => Act::Unblock,
         false => Act::Block,
     };
-    match state.is_other(user) {
-        true => vec![Act::Report, block],
-        false => Vec::new(),
+    if !state.is_other(user) {
+        return Vec::new();
     }
+    let relation = state.contacts.relation(user);
+    let mut acts = match relation {
+        _ if !state.contacts.known => vec![],
+        Relation::Stranger => vec![Act::Ask],
+        Relation::Asking => vec![Act::Accept],
+        Relation::Asked => vec![Act::Withdraw],
+        Relation::Contact => vec![Act::Write, Act::Remove],
+        Relation::Blocked => vec![],
+    };
+    acts.extend([Act::Report, block]);
+    acts
 }
 
 /// A button that offers these.
@@ -128,8 +148,22 @@ impl BeamSpeak {
                 name: matter.name,
                 blocked: false,
             }),
-            Act::Report | Act::Block | Act::Delete => {
-                self.turn_to(View::Chat, cx);
+            Act::Write => {
+                let state = self.state.as_ref();
+                let mut people = state.iter().flat_map(|it| &it.contacts.people);
+                if let Some(contact) = people.find(|it| it.account == matter.user) {
+                    let handle = contact.handle.clone();
+                    self.write_to(vec![handle], window, cx);
+                }
+            }
+            Act::Ask | Act::Accept => {
+                self.send(Command::Contact(ContactAction::Ask(matter.user)));
+            }
+            Act::Withdraw => self.send(Command::Contact(ContactAction::Remove(matter.user))),
+            Act::Remove | Act::Report | Act::Block | Act::Delete => {
+                if self.page() != View::Contacts {
+                    self.turn_to(View::Chat, cx);
+                }
                 if act == Act::Report {
                     self.reason.update(cx, |reason, cx| {
                         reason.set_value("", window, cx);
@@ -163,6 +197,7 @@ impl BeamSpeak {
                 reason: self.reason.read(cx).value().trim().to_string(),
             },
             Act::Delete => Command::Erase { channel, number },
+            Act::Remove => Command::Contact(ContactAction::Remove(user)),
             _ => Command::Block {
                 user,
                 name,
@@ -179,19 +214,24 @@ impl BeamSpeak {
             Act::Report => (
                 format!("Report {name}?"),
                 if text.is_empty() {
-                    "The server and its owners will see your report and your name. They can answer you in private."
+                    "The server and its owners will see your report and your name. They can answer only if they are your contacts."
                 } else {
-                    "The server and its owners will see this message, your report and your name. They can answer you in private."
+                    "The server and its owners will see this message, your report and your name. They can answer only if they are your contacts."
                 },
             ),
             Act::Delete => (
                 "Delete this message?".into(),
                 "It will be gone for everyone.",
             ),
+            Act::Remove => (
+                format!("Remove {name} from your contacts?"),
+                "You can no longer write to or call each other, on any server. Both of you keep \
+                 what was written.",
+            ),
             _ => (
                 format!("Block {name}?"),
-                "You will not see or hear them or their agents any more. They are not told, and \
-                 can still follow what you say in channels.",
+                "You will not see or hear them or their agents any more, and they stop being a \
+                 contact. They are not told, and can still follow what you say in channels.",
             ),
         };
         let theme = cx.theme();

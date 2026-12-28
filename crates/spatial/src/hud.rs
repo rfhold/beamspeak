@@ -64,8 +64,13 @@ pub enum Action {
     Back,
     /// Open a conversation, by its place in the list.
     Direct(usize),
-    /// Begin one with someone in the tower.
+    /// Begin one with a contact.
     WriteTo(usize),
+    /// Ask someone in the tower to be a contact.
+    Ask(usize),
+    /// Answer someone who asked.
+    Accept(usize),
+    Decline(usize),
     /// Join or leave voice in the conversation on the phone.
     Talk,
 }
@@ -284,13 +289,14 @@ impl Controls<'_, '_> {
                 !self.on_lift() && away
             }
             Action::Arrange => self.tower.writable,
-            Action::Say => state.is_online(),
+            Action::Say => state.is_online() && !self.phone.is_closed(&self.client),
             Action::SignIn => matches!(state.status, Status::SignIn(_)),
             Action::Text => start::HAS_TEXT_CLIENT,
             Action::Lift(_) => state.is_online(),
             Action::Phone => state.has_directs || self.phone.is_out(),
             Action::Talk => self.phone.is_ready(&self.client),
             Action::Back | Action::Direct(_) | Action::WriteTo(_) => true,
+            Action::Ask(_) | Action::Accept(_) | Action::Decline(_) => true,
         }
     }
 
@@ -316,11 +322,17 @@ impl Controls<'_, '_> {
             Action::Arrange => self.arranging.toggle(),
             Action::Say => self.typing.0 = Some(String::new()),
             Action::SignIn => self.client.0.sign_in(),
-            Action::Text => start::open_text_client(),
+            Action::Text => {
+                let is_invited = client.0.state.borrow().preview.is_some();
+                start::open_text_client(is_invited);
+            }
             Action::Phone => self.phone.toggle(client, &mut self.typing),
             Action::Back => self.phone.back(client, &mut self.typing),
             Action::Direct(index) => self.phone.show_listed(index, client, &mut self.typing),
-            Action::WriteTo(index) => self.phone.write_to_nearby(index, client),
+            Action::WriteTo(index) => self.phone.write_to_contact(index, client),
+            Action::Ask(index) => self.phone.ask_nearby(index, client),
+            Action::Accept(index) => self.phone.answer(index, true, client),
+            Action::Decline(index) => self.phone.answer(index, false, client),
             Action::Talk => self.phone.talk(client),
         }
     }
@@ -398,11 +410,19 @@ fn show_place(
     let state = client.0.state.borrow();
     place.set_if_neq(Text(name_place(&tower, &player)));
     let trouble = state.status.trouble();
-    let (text, color) = if let Some(trouble) = trouble {
+    let (text, color) = if let Some(preview) = &state.preview {
+        let text = format!("{}. Accept it in a client without 3D.", preview.title());
+        (text, SYSTEM)
+    } else if let Some(trouble) = trouble {
         let refused = matches!(state.status, Status::Refused(_));
         (trouble, if refused { FAILED } else { SYSTEM })
     } else if !state.is_online() {
         ("Connecting".into(), MUTED)
+    } else if let Some(tip) = &state.tip {
+        (tip.clone(), SYSTEM)
+    } else if state.is_guest {
+        let text = "You are a guest of some channels here, which are not in the tower.";
+        (text.into(), SYSTEM)
     } else if !tower.is_known() {
         let text = "There is no tower on this server. Whoever runs it can add one with --tower.";
         (text.into(), SYSTEM)
@@ -695,7 +715,8 @@ fn show_buttons(
             Action::Phone => phone,
             // These come with their words.
             Action::Lift(_) | Action::Say | Action::Back | Action::Talk => continue,
-            Action::Direct(_) | Action::WriteTo(_) => continue,
+            Action::Direct(_) | Action::WriteTo(_) | Action::Ask(_) => continue,
+            Action::Accept(_) | Action::Decline(_) => continue,
         };
         // Without a keyboard, its keys are of no interest.
         let words = match words.split_once(" (") {
@@ -728,6 +749,7 @@ fn show_typing(
             (text.into(), YOU)
         }
         Some(line) => (format!("{line}_"), TEXT),
+        None if phone.is_closed(&client) => ("You can only read this. WASD walks.".into(), MUTED),
         None => (
             format!("Press Enter to {}. WASD walks.", phone.purpose(&client)),
             MUTED,

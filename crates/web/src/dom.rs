@@ -12,6 +12,13 @@ pub fn get<T: JsCast>(id: &str) -> T {
     element.unwrap_or_else(|| panic!("index.html lacks #{id}"))
 }
 
+/// The first of these inside of it.
+pub fn part<T: JsCast>(id: &str, tag: &str) -> T {
+    let part = get::<Element>(id).query_selector(tag).ok().flatten();
+    let part = part.and_then(|part| part.dyn_into().ok());
+    part.unwrap_or_else(|| panic!("#{id} lacks its {tag}"))
+}
+
 pub fn create(tag: &str, class: &str) -> Element {
     let element = document().create_element(tag).expect("valid tag");
     if !class.is_empty() {

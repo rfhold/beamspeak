@@ -5,6 +5,7 @@
 //! which servers accept without asking this service.
 
 mod clients;
+mod contacts;
 mod expiring;
 mod import;
 mod keys;
@@ -82,6 +83,7 @@ struct Service {
     clients: Clients,
     requests: Mutex<Expiring<oauth::Request>>,
     grants: Mutex<Expiring<oauth::Grant>>,
+    seen: Mutex<contacts::Seen>,
 }
 
 struct Registration {
@@ -124,6 +126,7 @@ fn service(config: Config, store: Store) -> Result<Service> {
         logins: Mutex::new(Expiring::new(CEREMONY_LIFETIME)),
         sessions: Mutex::new(Expiring::new(SESSION_LIFETIME)),
         codes: Mutex::new(Expiring::new(CODE_LIFETIME)),
+        seen: Default::default(),
     })
 }
 
@@ -166,6 +169,9 @@ pub fn app(config: Config, store: Store) -> Result<Router> {
         .route("/api/approve", post(approve))
         .route("/api/pass", post(pass))
         .route("/api/keys", post(keys::request))
+        .route("/api/contacts", post(contacts::request))
+        .route("/api/contacts/visit", post(contacts::visit))
+        .route("/api/contacts/link", post(contacts::link))
         .merge(oauth::routes())
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(axum::middleware::map_response(protect))
@@ -601,6 +607,7 @@ async fn issue(service: &Service, body: &[u8]) -> Answer {
             "this account is blocked".into(),
         ));
     }
+    service.seen.lock().unwrap().note(account.id);
     let servers: Vec<&str> = service.servers.iter().map(String::as_str).collect();
     let expires = SystemTime::now() + PASS_LIFETIME;
     let unique = if account.named { &*account.name } else { "" };

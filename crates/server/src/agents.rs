@@ -13,9 +13,10 @@ use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message as Frame;
 
 use crate::Shared;
+use crate::access::Standing;
 use crate::connection::RateLimiter;
 use crate::hub::{Member, Outbox, Queues};
-use crate::people::Principal;
+use crate::people::{Principal, is_private};
 
 /// How long an agent stays after it stops listening, as it may only be getting
 /// a new token.
@@ -62,6 +63,8 @@ pub struct Listening {
     shared: Arc<Shared>,
     member: Member,
     scopes: Vec<String>,
+    /// Those of them where others can see it.
+    shown: Vec<String>,
     pub news: broadcast::Receiver<News>,
     /// Whether it may stay for that bit.
     pub lingers: bool,
@@ -83,6 +86,13 @@ impl Agents {
     pub fn id(&self, principal: &Principal) -> Option<String> {
         let present = self.present.lock().unwrap();
         Some(present.get(principal)?.member.id.clone())
+    }
+
+    /// Whether it listens to a scope that is still there.
+    pub fn listens(&self, principal: &Principal, scope: &str) -> bool {
+        let present = self.present.lock().unwrap();
+        let agent = present.get(principal);
+        agent.is_some_and(|it| it.scopes.contains_key(scope))
     }
 
     pub fn tell(&self, principal: &Principal, news: News) {
@@ -110,7 +120,11 @@ pub fn listen(shared: &Arc<Shared>, member: &Member, scopes: Vec<String>) -> Opt
         let (outbox, mut queues) = Outbox::new();
         let mut member = member.clone();
         member.outbox = outbox;
-        shared.hub.lock().unwrap().connect(&member, false);
+        let standing = match shared.standing(&member.user) {
+            Standing::Owner => Standing::Member,
+            standing => standing,
+        };
+        shared.hub.lock().unwrap().connect(&member, standing);
         // It has not asked for how things are, only for what changes.
         while queues.main.try_recv().is_ok() {}
         let id = member.id.clone();
@@ -131,7 +145,11 @@ pub fn listen(shared: &Arc<Shared>, member: &Member, scopes: Vec<String>) -> Opt
         let count = agent.scopes.entry(scope.clone()).or_default();
         if *count == 0 {
             let member = agent.member.clone();
-            shared.hub.lock().unwrap().join(scope, member, false);
+            let mut hub = shared.hub.lock().unwrap();
+            // Its stream ends soon if it lost access since it asked.
+            if is_private(scope) || shared.since(&member.user, scope).is_some() {
+                hub.join(scope, member, false);
+            }
         }
         *count += 1;
     }
@@ -139,6 +157,7 @@ pub fn listen(shared: &Arc<Shared>, member: &Member, scopes: Vec<String>) -> Opt
         shared: Arc::clone(shared),
         member: agent.member.clone(),
         scopes,
+        shown: Vec::new(),
         news: agent.news.subscribe(),
         lingers: true,
     })
@@ -180,7 +199,12 @@ async fn hear(shared: Arc<Shared>, principal: Principal, id: String, mut queues:
                 }
                 Some(Body::UtteranceEvent(event)) => News::Uttered(Arc::new(event)),
                 Some(Body::KeepEvent(event)) => News::Kept(event.scope),
-                Some(Body::Direct(_)) => News::Listed,
+                Some(Body::Direct(_) | Body::ChannelList(_)) => News::Listed,
+                Some(Body::ChannelGone(pb::ChannelGone { scope })) => {
+                    agent.scopes.remove(&scope);
+                    agent.heard.remove(&scope);
+                    News::Listed
+                }
                 Some(Body::ObjectEvent(it)) if (&*it.scope, &*it.name) == (CHANNEL, LAYOUT) => {
                     if it.value == layout {
                         continue;
@@ -201,10 +225,27 @@ impl Listening {
     pub fn member(&self) -> &Member {
         &self.member
     }
+
+    /// Has others see it where it listens, in place of an earlier one.
+    pub fn show(&mut self, earlier: Option<&mut Self>) {
+        self.shown = self.scopes.clone();
+        self.set_shown(true);
+        if let Some(earlier) = earlier {
+            earlier.shown.retain(|it| !self.scopes.contains(it));
+        }
+    }
+
+    fn set_shown(&self, shown: bool) {
+        let mut hub = self.shared.hub.lock().unwrap();
+        for scope in &self.shown {
+            hub.set_shown(scope, &self.member.id, shown);
+        }
+    }
 }
 
 impl Drop for Listening {
     fn drop(&mut self) {
+        self.set_shown(false);
         let shared = Arc::clone(&self.shared);
         let principal = self.member.principal();
         let scopes = std::mem::take(&mut self.scopes);

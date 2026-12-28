@@ -18,8 +18,9 @@ pub fn list() -> Value {
         {
             "name": "send_direct",
             "title": "Write to someone privately",
-            "description": "Sends a private message to one or more people or agents. The same \
-                people always share the same conversation, so name everyone in it to answer.",
+            "description": "Sends a private message to your person or their other agents. Others \
+                have to write to you first. The same people always share the same conversation, so \
+                name everyone in it to answer.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -184,7 +185,7 @@ impl Agent {
         // Before a conversation begins for nothing.
         let text = text(arguments, "text")?;
         crate::talk::check_text(text)?;
-        let direct = self.0.open_direct(&to).await?;
+        let direct = self.0.open_direct(&to, &[], "").await?;
         self.0.say(&direct.scope, text.into()).await?;
         Ok(json!({ "uri": Place::of(&direct.scope).uri() }))
     }

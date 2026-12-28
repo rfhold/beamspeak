@@ -6,13 +6,7 @@ use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 use web_sys::{Element, Event, FocusEvent, HtmlButtonElement, HtmlElement, KeyboardEvent, Node};
 
-use crate::dom::{create, get, listen, set, set_text};
-
-fn part<T: JsCast>(id: &str, tag: &str) -> T {
-    let part = get::<Element>(id).query_selector(tag).ok().flatten();
-    let part = part.and_then(|part| part.dyn_into().ok());
-    part.unwrap_or_else(|| panic!("#{id} lacks its {tag}"))
-}
+use crate::dom::{create, get, listen, part, set, set_text};
 
 fn options(id: &str) -> Vec<HtmlElement> {
     let list = part::<Element>(id, "ul").children();

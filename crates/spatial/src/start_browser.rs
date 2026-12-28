@@ -60,9 +60,14 @@ fn show_problem(problem: &str) {
 
 pub const HAS_TEXT_CLIENT: bool = true;
 
-/// Goes to the page of the client without 3D, which connects at once.
-pub fn open_text_client() {
-    let server = String::from(js_sys::encode_uri_component(&parse_server(&server()).0));
+/// Goes to the page of the client without 3D, which connects at once. Takes the
+/// invite along if the user has yet to accept it.
+pub fn open_text_client(is_invited: bool) {
+    let mut server = server();
+    if !is_invited {
+        server = parse_server(&server).0;
+    }
+    let server = String::from(js_sys::encode_uri_component(&server));
     let _ = window().location().assign(&format!("./?server={server}"));
 }
 

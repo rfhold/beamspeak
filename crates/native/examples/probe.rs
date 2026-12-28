@@ -104,6 +104,9 @@ async fn main() -> Result<()> {
                     let state = engine.state.borrow_and_update().clone();
                     if state.status != status {
                         println!("status {}", state.status);
+                        if state.status == Status::Online {
+                            println!("me {}", state.id);
+                        }
                         if args.sign_in && matches!(state.status, Status::SignIn(_)) {
                             engine.sign_in();
                         }

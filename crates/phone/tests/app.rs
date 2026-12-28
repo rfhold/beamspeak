@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use beamspeak_core::{Identity, hex};
-use beamspeak_phone::{Listener, Phone, Problem, Screen, Sound, SoundLine, Speech};
+use beamspeak_phone::{Listener, Phone, Problem, Relation, Screen, Sound, SoundLine, Speech};
 use beamspeak_relay::Rules;
 use beamspeak_server::Server;
 use beamspeak_voice::{FRAME, FRAME_SAMPLES, tone};
@@ -179,23 +179,33 @@ async fn two_phones_write_and_talk() {
     assert!(!ann.phone.screen().connected);
     ann.phone.connect(url.clone(), "Ann".into());
     bob.phone.connect(url.clone(), "Bob".into());
-    let sees_both = |screen: &Screen| {
-        let mut people = screen.groups.iter().flat_map(|it| &it.people);
-        screen.online && people.clone().count() == 2 && people.any(|it| it.is_me)
-    };
-    ann.until("Bob", sees_both).await;
-    bob.until("Ann", sees_both).await;
+    // Nobody enters a channel without choosing one.
+    for user in [&ann, &bob] {
+        let at_home = |it: &Screen| it.online && !it.sites[0].rooms.is_empty();
+        user.until("first page", at_home).await;
+        let screen = user.phone.screen();
+        assert!(screen.at_home && screen.place.channel.is_empty());
+        assert!(screen.sites[0].rooms.iter().all(|it| !it.shown));
+        assert_eq!(
+            (&*screen.home_title, screen.book.available),
+            ("Home", false)
+        );
+        user.phone.show(url.clone(), "lobby".into());
+        let in_lobby = |it: &Screen| !it.at_home && it.online && it.place.channel == "lobby";
+        user.until("lobby", in_lobby).await;
+    }
     assert!(ann.bell.0.load(Ordering::Relaxed));
     assert_eq!(ann.phone.screen().recent, std::slice::from_ref(&url));
     let rooms = ann.phone.screen().sites.remove(0).rooms;
     let rooms: Vec<_> = rooms.iter().map(|it| (&*it.name, it.shown)).collect();
-    assert_eq!(
-        rooms,
-        [("lobby", true), ("general", false), ("music", false)]
-    );
+    assert_eq!(rooms, [("lobby", true)]);
 
+    // The server may still be letting the other one in.
+    sleep(Duration::from_millis(500)).await;
     ann.says("hello");
     bob.reads("hello").await;
+    let nobody = |it: &Screen| it.groups.is_empty() && it.voice_count == "Nobody is in voice";
+    assert!(nobody(&ann.phone.screen()) && nobody(&bob.phone.screen()));
 
     // Nothing is kept here, so nobody can delete it, and nobody owns this.
     let line = bob.phone.log().into_iter().find(|it| it.text == "hello");
@@ -217,15 +227,18 @@ async fn two_phones_write_and_talk() {
     };
     block(true);
     let blocked = |it: &Screen| {
-        let mut people = it.groups.iter().flat_map(|it| &it.people);
-        it.blocked.len() == 1 && people.any(|it| it.blocked && it.user == line.author)
+        let blocked = &it.book.blocked;
+        blocked.len() == 1
+            && blocked[0].relation == Relation::Blocked
+            && blocked[0].user == line.author
     };
     bob.until("blocked Ann", blocked).await;
     assert!(bob.phone.log().iter().all(|it| it.text != "hello"));
     ann.says("anyone?");
     ann.reads("anyone?").await;
     block(false);
-    bob.until("Ann again", |it| it.blocked.is_empty()).await;
+    bob.until("Ann again", |it| it.book.blocked.is_empty())
+        .await;
     ann.says("there you are");
     bob.reads("there you are").await;
     assert!(bob.phone.log().iter().all(|it| it.text != "anyone?"));
@@ -255,10 +268,25 @@ async fn two_phones_write_and_talk() {
         people.any(|it| !it.is_me && it.muted)
     };
     bob.until("sign that Ann is muted", ann_is_muted).await;
+
+    // The first page is a look away from the channel, which stays open.
+    ann.phone.show_home();
+    ann.until("first page", |it| {
+        it.at_home && it.voice.on && !it.voice.here
+    })
+    .await;
+    assert!(ann.phone.log().is_empty());
+    let place = ann.phone.screen().place;
+    ann.phone.say(place, "to nobody".into());
+    ann.phone.show(url.clone(), "lobby".into());
+    ann.until("lobby", |it| !it.at_home && it.voice.here).await;
+    assert!(ann.phone.log().iter().all(|it| it.text != "to nobody"));
     ann.phone.leave_voice();
     ann.until("silence", |it| !it.voice.on).await;
     assert!(!ann.devices.recording.load(Ordering::Relaxed));
 
+    ann.phone.close_channel();
+    ann.until("first page", |it| it.at_home && it.online).await;
     ann.phone.disconnect();
     ann.until("first page", |it| !it.connected).await;
     let again = User::new(&files.join("ann"), [1; 32], 0.0).phone.screen();

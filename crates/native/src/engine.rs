@@ -212,6 +212,7 @@ enum Input {
     /// From the account service at this URL.
     Pass(String, Result<Grant, PassProblem>),
     Keys([u8; 32], Option<Vec<u8>>),
+    Contacts([u8; 32], Result<Vec<u8>, String>),
     SignIn,
     /// The user did, at this URL, and came back with a code.
     SignedIn(String, String),
@@ -290,11 +291,11 @@ impl Driver {
             Input::Socket(..) => {}
             Input::Pass(accounts, pass) => self.client.got_pass(&accounts, pass),
             Input::Keys(id, keys) => self.client.got_keys(id, keys),
+            Input::Contacts(id, answer) => self.client.got_contacts(id, answer),
             Input::SignIn => self.sign_in(),
             Input::SignedIn(accounts, code) => {
                 self.code = Some((accounts, code));
-                self.client.closed("signing in");
-                self.dial(Duration::ZERO);
+                self.reconnect("signing in");
             }
             Input::Link(link, event) => self.link_event(link, event),
             Input::Audio(event) => self.audio_event(event),
@@ -310,6 +311,11 @@ impl Driver {
             Input::Caption(Caption::Failed(why)) => self.client.caption_failed(&why),
             Input::Stop => {}
         }
+    }
+
+    fn reconnect(&mut self, why: &str) {
+        self.client.closed(why);
+        self.dial(Duration::ZERO);
     }
 
     fn socket_event(&mut self, event: SocketEvent) {
@@ -389,10 +395,22 @@ impl Driver {
                 } => {
                     let inputs = self.inputs.clone();
                     tokio::task::spawn_blocking(move || {
-                        let keys = sign_in::keys(&accounts, &request).ok();
+                        let keys = sign_in::ask(&accounts, "keys", &request).ok();
                         let _ = inputs.send(Input::Keys(id, keys));
                     });
                 }
+                Output::Contacts {
+                    accounts,
+                    id,
+                    request,
+                } => {
+                    let inputs = self.inputs.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let answer = sign_in::ask(&accounts, "contacts", &request);
+                        let _ = inputs.send(Input::Contacts(id, answer));
+                    });
+                }
+                Output::Reconnect => self.reconnect("accepting the invite"),
             }
         }
     }
@@ -405,7 +423,8 @@ impl Driver {
             let code = code.as_ref().map(|(_, code)| code.as_str());
             let pass = sign_in::get_pass(&accounts, &key, code).and_then(|grant| {
                 if let Some(request) = identity.refill(&grant).map_err(PassProblem::Failed)? {
-                    let answer = sign_in::keys(&accounts, &request).map_err(PassProblem::Failed)?;
+                    let answer =
+                        sign_in::ask(&accounts, "keys", &request).map_err(PassProblem::Failed)?;
                     identity
                         .refilled(&request, &answer)
                         .map_err(PassProblem::Failed)?;

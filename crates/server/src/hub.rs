@@ -11,8 +11,9 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, mpsc};
 use tokio_tungstenite::tungstenite::Message as Frame;
 
+use crate::access::Standing;
 use crate::connection::{Refusal, refuse};
-use crate::people::Principal;
+use crate::people::{DIRECT, Principal};
 
 const OUTBOX_CAPACITY: usize = 1024;
 const TUNNEL_CAPACITY: usize = 64;
@@ -102,6 +103,8 @@ pub struct Member {
     volume: Option<f32>,
     muted: bool,
     pose: Option<pb::SpatialEvent>,
+    /// Whether they are near in the tower, and so in earshot.
+    shown: bool,
 }
 
 impl Member {
@@ -119,6 +122,7 @@ impl Member {
             volume: None,
             muted: false,
             pose: None,
+            shown: false,
         }
     }
 
@@ -127,6 +131,11 @@ impl Member {
             user: self.user,
             agent: self.agent.clone(),
         }
+    }
+
+    /// Nobody learns of those who only read, so they cannot listen either.
+    fn is_visible(&self) -> bool {
+        self.stream_id.is_some() || self.pose.is_some() || self.shown
     }
 
     fn position(&self) -> Option<[f32; 3]> {
@@ -170,6 +179,21 @@ impl Scope {
         self.tell_others("", body);
     }
 
+    /// Everyone who can be seen.
+    fn visible(&self) -> impl Iterator<Item = &Member> {
+        self.members.values().filter(|it| it.is_visible())
+    }
+
+    /// Introduces someone who can be seen from now on.
+    fn show(&self, name: &str, id: &str) {
+        if let Some(member) = self.members.get(id) {
+            self.tell_others(id, member.presence(name, true));
+            if let Some(key) = &member.voice_key {
+                self.tell_others(id, Body::VoiceKey(key.clone()));
+            }
+        }
+    }
+
     fn tell_others(&self, id: &str, body: Body) {
         let frame = encode(0, body);
         for member in self.members.values().filter(|member| member.id != id) {
@@ -201,7 +225,8 @@ pub struct Object {
     pub changed: Instant,
     /// Whether only the server's owners may change it.
     pub owners_only: bool,
-    /// Whether everyone connected sees it, in the scope or not.
+    /// Whether everyone connected sees it, in the scope or not, other than guests
+    /// of a channel.
     pub everywhere: bool,
 }
 
@@ -211,9 +236,12 @@ impl Hub {
     }
 
     /// Shows someone who just logged in what everyone sees.
-    pub fn connect(&mut self, member: &Member, is_owner: bool) {
+    pub fn connect(&mut self, member: &Member, standing: Standing) {
+        let is_owner = standing == Standing::Owner;
+        let is_guest = standing == Standing::Outsider;
         for (scope, objects) in &self.objects {
-            for (name, object) in objects.iter().filter(|(_, it)| it.everywhere) {
+            let seen = |object: &Object| object.everywhere && !is_guest;
+            for (name, object) in objects.iter().filter(|(_, it)| seen(it)) {
                 member.outbox.send(0, object.event(scope, name, is_owner));
             }
         }
@@ -229,29 +257,95 @@ impl Hub {
         self.clients.remove(id);
     }
 
-    /// Everyone in any scope, with their alias, other than agents.
-    pub fn users(&self) -> HashMap<[u8; 32], String> {
-        let members = self
-            .scopes
-            .values()
-            .flat_map(|scope| scope.members.values());
-        let members = members.filter(|it| it.agent.is_none());
-        members.map(|it| (it.user, it.alias.clone())).collect()
+    pub fn scopes(&self) -> Vec<String> {
+        self.scopes.keys().cloned().collect()
     }
 
-    /// The handles of everyone in a scope who has one.
+    pub fn is_in(&self, scope: &str, id: &str) -> bool {
+        let scope = self.scopes.get(scope);
+        scope.is_some_and(|it| it.members.contains_key(id))
+    }
+
+    /// Has everyone out of a scope for whom `may_stay` is false. Returns their
+    /// numbers in the relay.
+    pub fn evict(&mut self, name: &str, may_stay: impl Fn(&Member) -> bool) -> Vec<PlayerId> {
+        let members = self.scopes.get(name).into_iter();
+        let members = members.flat_map(|it| it.members.values());
+        let gone: Vec<_> = members.filter(|it| !may_stay(it)).cloned().collect();
+        let mut silent = Vec::new();
+        for member in gone {
+            self.leave(name, &member.id);
+            let scope = name.into();
+            member
+                .outbox
+                .send(0, Body::ChannelGone(pb::ChannelGone { scope }));
+            if member.stream_id.is_some() {
+                silent.push(member.voice_id);
+            }
+        }
+        silent
+    }
+
+    /// Ends every private call that these two are in, as [`Self::evict`].
+    pub fn end_calls(&mut self, a: &[u8; 32], b: &[u8; 32]) -> Vec<PlayerId> {
+        let has =
+            |scope: &Scope, user: &[u8; 32]| scope.members.values().any(|it| it.user == *user);
+        let shared = self
+            .scopes
+            .iter()
+            .filter(|(name, scope)| name.starts_with(DIRECT) && has(scope, a) && has(scope, b));
+        let shared: Vec<_> = shared.map(|(name, _)| name.clone()).collect();
+        let ended = shared.iter();
+        ended
+            .flat_map(|name| self.evict(name, |it| it.stream_id.is_none()))
+            .collect()
+    }
+
+    /// Tells every connected client something of its own.
+    pub fn tell_each(&self, news: impl Fn(&[u8; 32]) -> Body) {
+        for client in self.clients.values() {
+            client.outbox.send(0, news(&client.user));
+        }
+    }
+
+    /// Has someone in earshot be seen, or not any more.
+    pub fn set_shown(&mut self, name: &str, id: &str, shown: bool) {
+        self.change(name, id, |it| it.shown = shown);
+    }
+
+    /// Changes a member, and introduces them or says goodbye if that matters.
+    fn change(&mut self, name: &str, id: &str, change: impl FnOnce(&mut Member)) {
+        let Some(scope) = self.scopes.get_mut(name) else {
+            return;
+        };
+        let Some(member) = scope.members.get_mut(id) else {
+            return;
+        };
+        let was_visible = member.is_visible();
+        change(member);
+        match (was_visible, member.is_visible()) {
+            (false, true) => scope.show(name, id),
+            (true, false) => {
+                let goodbye = member.presence(name, false);
+                scope.tell_others(id, goodbye);
+            }
+            _ => {}
+        }
+    }
+
+    /// The handles of everyone to be seen in a scope who has one.
     pub fn handles(&self, scope: &str) -> Vec<String> {
         let members = self.scopes.get(scope).into_iter();
-        let members = members.flat_map(|scope| scope.members.values());
+        let members = members.flat_map(Scope::visible);
         let handles = members.map(|it| it.handle.clone());
         handles.filter(|it| !it.is_empty()).collect()
     }
 
-    /// Everyone in a scope: their id, what to call them, and where they are if
+    /// Everyone to be seen in a scope: their id, what to call them, and where they are if
     /// they say so.
     pub fn people(&self, scope: &str) -> Vec<(String, String, Option<[f32; 3]>)> {
         let members = self.scopes.get(scope).into_iter();
-        let members = members.flat_map(|scope| scope.members.values());
+        let members = members.flat_map(Scope::visible);
         let describe = |it: &Member| {
             let name = match it.handle.is_empty() {
                 true => it.alias.clone(),
@@ -276,8 +370,10 @@ impl Hub {
                 member.handle.clone_from(&profile.handle);
                 member.voice_key = None;
             }
-            let news = member.presence(scope_name, true);
-            scope.tell_others(id, news);
+            if member.is_visible() {
+                let news = member.presence(scope_name, true);
+                scope.tell_others(id, news);
+            }
         }
     }
 
@@ -286,18 +382,20 @@ impl Hub {
         &mut self,
         update: &pb::ObjectPublish,
         id: &str,
-        is_owner: impl Fn(&[u8; 32]) -> bool,
+        standing: impl Fn(&[u8; 32]) -> Standing,
     ) -> Result<(), Refusal> {
         let objects = self.objects.get(&update.scope);
         let known = objects.and_then(|it| it.get(&update.name));
-        if !known.is_some_and(|it| it.everywhere) {
+        let is_guest = |it: &Client| standing(&it.user) == Standing::Outsider;
+        if !known.is_some_and(|it| it.everywhere) || self.clients.get(id).is_none_or(is_guest) {
             self.member(&update.scope, id)?;
         }
         let objects = self.objects.get(&update.scope);
         let Some(object) = objects.and_then(|it| it.get(&update.name)) else {
             return refuse("unknown_object", "there is no such thing here");
         };
-        let may_change = |client: &Client| !object.owners_only || is_owner(&client.user);
+        let is_owner = |it: &Client| standing(&it.user) == Standing::Owner;
+        let may_change = |client: &Client| !object.owners_only || is_owner(client);
         if !self.clients.get(id).is_some_and(may_change) {
             return refuse("not_allowed", "only the server's owners may change that");
         }
@@ -308,7 +406,7 @@ impl Hub {
     pub fn change_object(
         &mut self,
         update: pb::ObjectPublish,
-        is_owner: impl Fn(&[u8; 32]) -> bool,
+        standing: impl Fn(&[u8; 32]) -> Standing,
     ) {
         let objects = self.objects.get_mut(&update.scope);
         let Some(object) = objects.and_then(|it| it.get_mut(&update.name)) else {
@@ -321,8 +419,9 @@ impl Hub {
         let scope = self.scopes.get(&update.scope);
         let is_there = |id| scope.is_some_and(|it| it.members.contains_key(id));
         for (id, client) in &self.clients {
-            if object.everywhere || is_there(id) {
-                let frame = if is_owner(&client.user) {
+            let standing = standing(&client.user);
+            if object.everywhere && standing != Standing::Outsider || is_there(id) {
+                let frame = if standing == Standing::Owner {
                     &for_owners
                 } else {
                     &for_others
@@ -344,12 +443,14 @@ impl Hub {
             return refuse("invalid_voice_key", "invalid voice key or sender");
         }
         member.voice_key = Some(key.clone());
-        self.scopes[&key.scope].tell_others(id, Body::VoiceKey(key));
+        if member.is_visible() {
+            self.scopes[&key.scope].tell_others(id, Body::VoiceKey(key));
+        }
         Ok(())
     }
 
     pub fn voice_share(&mut self, id: &str, share: pb::VoiceShare) -> Result<(), Refusal> {
-        self.member(&share.scope, id)?;
+        let is_visible = self.member(&share.scope, id)?.is_visible();
         if share.participant_id != id
             || share.epoch == 0
             || share.signature.len() != 64
@@ -357,22 +458,27 @@ impl Hub {
         {
             return refuse("invalid_voice_share", "invalid voice share or sender");
         }
-        let Some(recipient) = self.scopes[&share.scope].members.get(&share.to) else {
-            return refuse("not_in_scope", "that participant is not here");
-        };
-        recipient.outbox.send(0, Body::VoiceShare(share));
+        let recipient = self.scopes[&share.scope].members.get(&share.to);
+        // The sender does not learn of anyone who left, or only reads.
+        if let Some(recipient) = recipient.filter(|it| is_visible && it.is_visible()) {
+            recipient.outbox.send(0, Body::VoiceShare(share));
+        }
         Ok(())
     }
 
-    /// Passes on an utterance to those who would hear it: everyone if nobody
-    /// here has a position, or else whoever is within `range`.
+    /// Passes on an utterance to those who would hear it: everyone in voice if
+    /// nobody here has a position, or else whoever is within `range`.
     pub fn utter(
         &mut self,
         update: pb::UtterancePublish,
         id: &str,
         range: f32,
     ) -> Result<(), Refusal> {
-        let from = self.member(&update.scope, id)?.position();
+        let sender = self.member(&update.scope, id)?;
+        if !sender.is_visible() {
+            return refuse("not_in_voice", "nobody there can see you");
+        }
+        let from = sender.position();
         let event = Body::UtteranceEvent(pb::UtteranceEvent {
             participant_id: id.into(),
             utterance_id: update.utterance_id,
@@ -382,7 +488,7 @@ impl Hub {
             scope: update.scope.clone(),
         });
         let frame = encode(0, event);
-        for member in self.scopes[&update.scope].members.values() {
+        for member in self.scopes[&update.scope].visible() {
             let near = match (from, member.position()) {
                 (Some(from), Some(to)) => distance(from, to) <= range,
                 (None, None) => true,
@@ -395,7 +501,8 @@ impl Hub {
         Ok(())
     }
 
-    /// Adds `newcomer` and tells it about everyone and everything there.
+    /// Adds `newcomer` and tells it about everything there, and everyone to be
+    /// seen. Nobody learns of the newcomer until it can be seen as well.
     pub fn join(&mut self, name: &str, newcomer: Member, is_owner: bool) {
         let mut news = Vec::new();
         for (object_name, object) in self.objects.get(name).into_iter().flatten() {
@@ -408,7 +515,7 @@ impl Hub {
                 members: HashMap::new(),
             }
         });
-        for member in scope.members.values() {
+        for member in scope.visible() {
             news.push(member.presence(name, true));
             if let Some(key) = &member.voice_key {
                 news.push(Body::VoiceKey(key.clone()));
@@ -423,7 +530,6 @@ impl Hub {
         // All at once, as a crowd would not fit into the queue.
         let news = news.into_iter().map(|event| encode(0, event));
         newcomer.outbox.push_all(news.collect());
-        scope.tell_all(newcomer.presence(name, true));
         scope.members.insert(newcomer.id.clone(), newcomer);
     }
 
@@ -435,7 +541,9 @@ impl Hub {
             if let Some(stream_id) = &member.stream_id {
                 scope.tell_all(member.voice(name, stream_id, false));
             }
-            scope.tell_all(member.presence(name, false));
+            if member.is_visible() {
+                scope.tell_all(member.presence(name, false));
+            }
         }
         if scope.members.is_empty() {
             self.scopes.remove(name);
@@ -501,11 +609,15 @@ impl Hub {
         volume: Option<f32>,
         muted: bool,
     ) -> Result<(), Refusal> {
+        self.member(name, id)?;
+        let mut replaced = None;
+        self.change(name, id, |member| {
+            member.volume = volume;
+            member.muted = muted;
+            replaced = member.stream_id.replace(stream_id.clone());
+        });
         let member = self.member(name, id)?;
-        member.volume = volume;
-        member.muted = muted;
         let started = member.voice(name, &stream_id, true);
-        let replaced = member.stream_id.replace(stream_id.clone());
         let replaced = replaced.filter(|old| *old != stream_id);
         let stopped = replaced.map(|old| member.voice(name, &old, false));
         for event in stopped.into_iter().chain([started]) {
@@ -516,10 +628,11 @@ impl Hub {
 
     pub fn stop_voice(&mut self, name: &str, id: &str) {
         if let Ok(member) = self.member(name, id)
-            && let Some(stream_id) = member.stream_id.take()
+            && let Some(stream_id) = &member.stream_id
         {
-            let stopped = member.voice(name, &stream_id, false);
+            let stopped = member.voice(name, stream_id, false);
             self.scopes[name].tell_others(id, stopped);
+            self.change(name, id, |it| it.stream_id = None);
         }
     }
 
@@ -538,7 +651,7 @@ impl Hub {
             sequence: update.sequence,
             on_phone: update.on_phone,
         };
-        member.pose = Some(event.clone());
+        self.change(&update.scope, id, |it| it.pose = Some(event.clone()));
         self.scopes[&update.scope].tell_others(id, Body::SpatialEvent(event));
         Ok(())
     }
@@ -550,9 +663,10 @@ impl Hub {
         from: &str,
         signal: pb::RtcSignal,
     ) -> Result<(), Refusal> {
-        let mut shared = scopes.iter().filter_map(|name| self.scopes.get(name));
-        let Some(target) = shared.find_map(|scope| scope.members.get(&signal.to_participant_id))
-        else {
+        let shared = scopes.iter().filter_map(|name| self.scopes.get(name));
+        let mut shared = shared.filter(|it| it.members.contains_key(from));
+        let target = shared.find_map(|scope| scope.members.get(&signal.to_participant_id));
+        let Some(target) = target.filter(|it| it.is_visible()) else {
             return refuse("not_in_scope", "you share no scope with that participant");
         };
         let signal = pb::RtcSignal {
@@ -614,11 +728,16 @@ mod tests {
         for id in 0..=OUTBOX_CAPACITY as u32 + 1 {
             let (outbox, queue) = Outbox::new();
             queues.push((queue, outbox.overflow()));
-            hub.join(
-                "hall",
-                Member::new(id.to_string(), [0; 32], id, outbox),
-                false,
-            );
+            let id = id.to_string();
+            hub.join("hall", Member::new(id.clone(), [0; 32], 0, outbox), false);
+            // The others hear of them, but the last one stays quiet.
+            hub.scopes
+                .get_mut("hall")
+                .unwrap()
+                .members
+                .get_mut(&id)
+                .unwrap()
+                .shown = true;
         }
         let (queue, _) = queues.last_mut().unwrap();
         let crowd = queue.main.try_recv().unwrap();

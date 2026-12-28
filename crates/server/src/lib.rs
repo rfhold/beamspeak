@@ -7,12 +7,17 @@
 //! Connections are plain `ws://`. Put a TLS proxy in front for anything
 //! beyond localhost or a trusted network.
 
+mod access;
 mod agents;
 mod connection;
+mod consent;
+mod contacts;
+mod doors;
 mod forget;
 pub mod gateway;
 mod history;
 mod hub;
+mod manage;
 mod mcp;
 mod members;
 mod people;
@@ -23,24 +28,27 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use beamspeak_protocol::{Body, IceServer, ObjectPublish, TextEvent};
 use beamspeak_relay::{Entrance, Relay};
 use beamspeak_store::{ABSENT, Store};
+use beamspeak_tower::{CHANNEL, LAYOUT, Layout};
+use ed25519_dalek::VerifyingKey;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
+use access::Access;
 use agents::Agents;
 use connection::{Refusal, refuse};
+use consent::Consents;
 use gateway::Gateway;
 use history::Histories;
 use hub::Hub;
 use mcp::Bodies;
 pub use members::Members;
 use people::{Directory, is_private};
-use trust::Admitted;
 pub use trust::Trust;
 
 #[derive(Clone, Default)]
@@ -95,7 +103,8 @@ pub struct Object {
     pub lasts: bool,
     /// Whether only the owners may change it.
     pub owners_only: bool,
-    /// Whether everyone connected sees it, in the scope or not.
+    /// Whether everyone connected sees it, in the scope or not, other than guests
+    /// of a channel.
     pub everywhere: bool,
 }
 
@@ -125,31 +134,12 @@ impl Config {
         }
     }
 
-    /// Who holds this key, if they may use this server. This may use up their
-    /// invite.
-    async fn admit(
-        &self,
-        key: &[u8; 32],
-        address: &str,
-        pass: &[u8],
-        invite: &str,
-    ) -> Result<Admitted, Refusal> {
-        let admitted = self.trust.admit(key, address, pass)?;
-        let user = &admitted.user;
-        if !self.is_welcome(user) {
-            let Some(members) = self.members.as_ref().filter(|_| !invite.is_empty()) else {
-                return refuse("invite_required", "you need an invite to this server");
-            };
-            if let Err(err) = members.redeem(invite, user, SystemTime::now()).await {
-                return refuse("invalid_invite", err.to_string());
-            }
+    /// Those who vouch for accounts.
+    fn issuers(&self) -> &[VerifyingKey] {
+        match &self.trust {
+            Trust::Only { issuers, .. } => issuers,
+            Trust::Anyone => &[],
         }
-        Ok(admitted)
-    }
-
-    fn is_welcome(&self, user: &[u8; 32]) -> bool {
-        let known = |members: &Arc<Members>| members.contains(user);
-        self.members.as_ref().is_none_or(known) || self.owners.contains(user)
     }
 
     /// Whether that is the URL of this server.
@@ -198,6 +188,8 @@ struct Shared {
     /// same order.
     saving: tokio::sync::Mutex<()>,
     histories: Option<Histories>,
+    access: Access,
+    consents: Consents,
     /// Only with a store, as people are written to while they are away.
     directory: Option<Directory>,
     agents: Agents,
@@ -223,8 +215,20 @@ impl Shared {
 
     /// Changes an object for everyone, if `id` may do that.
     async fn change_object(&self, update: ObjectPublish, id: &str) -> Result<(), Refusal> {
-        let is_owner = |user: &[u8; 32]| self.config.is_owner(user);
-        self.hub.lock().unwrap().may_change(&update, id, is_owner)?;
+        let standing = |user: &[u8; 32]| self.standing(user);
+        self.hub.lock().unwrap().may_change(&update, id, standing)?;
+        let is_layout = (&*update.scope, &*update.name) == (CHANNEL, LAYOUT);
+        if is_layout
+            && let Ok(layout) = Layout::parse(&update.value)
+            && let Some(name) = self
+                .own_rooms(&layout)
+                .iter()
+                .find(|it| self.access.is_private(it))
+        {
+            // Everyone in the tower would see and hear it.
+            let message = format!("#{name} is private, so it cannot be a room of the tower");
+            return refuse("invalid_object", message);
+        }
         let mut neighbors = None;
         if let Some(on_change) = &self.config.on_change {
             neighbors = match on_change(&update.name, &update.value) {
@@ -246,7 +250,10 @@ impl Shared {
         if let (Some(neighbors), Some(gateway)) = (neighbors, &self.gateway) {
             gateway.set_neighbors(neighbors);
         }
-        self.hub.lock().unwrap().change_object(update, is_owner);
+        self.hub.lock().unwrap().change_object(update, standing);
+        if is_layout {
+            self.tell_channels();
+        }
         Ok(())
     }
 }
@@ -292,6 +299,8 @@ impl Server {
             last_voice_id: AtomicU32::new(0),
             saving: Default::default(),
             histories: config.store.clone().map(Histories::new),
+            access: Access::open(config.store.clone()).await?,
+            consents: Consents::default(),
             agents: Agents::default(),
             bodies: Bodies::default(),
             directory: config.store.clone().map(Directory::new),

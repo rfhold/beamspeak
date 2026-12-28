@@ -260,6 +260,32 @@ removed since, or the client of a removed person would log in with one again. Th
 invite counts as used only once that is saved. The first owner comes from a
 link in the log, as accounts do not exist before the service runs.
 
+### Access and contacts
+
+`crates/server/src/access.rs` keeps the rules of channels, their invites and who was
+let in as one value, beside the list of members.
+
+- **Readers are not shown.** `Hub` tells others only of those in voice or with a
+  position. Utterances reach nobody else, so a call shows everyone who hears it.
+- **Nobody enters a channel by logging in.** The server lists what a user may enter,
+  and clients start on a page without a channel.
+- **A guest is whoever was let into a channel without being a member.** So accepting
+  such an invite is a single change. Guests get no layout, no list of members and
+  no search.
+- **Rights are checked when they are used.** An invite works only while its maker
+  may invite. Each connection checks its scopes again after a change.
+- **History begins at a number.** Whoever is let in reads from the next message on,
+  in pages, live and through agents. Only owners can offer what came before.
+- **Private channels are not rooms of the tower**, as everyone in the tower sees
+  its layout.
+- **The account service knows contacts, servers only see consent.** A consent is
+  sealed for exact accounts and one server. It lasts three minutes, so ending a
+  contact works on every server without telling them all.
+- **Agents cannot get a consent.** A contact who writes to an agent lets it answer
+  in that conversation.
+- **Clients ask for news of contacts every 30 seconds.** What someone may do is
+  decided at once by the service and the server.
+
 ### Accounts
 
 `crates/accounts` uses passkeys. The separate `review` example has its own
@@ -300,7 +326,7 @@ The normal account router has no route for the review code.
 `crates/accounts/src/oauth.rs` the authorization server.
 
 - **Requests stand for themselves**, as the protocol has no sessions. Only an
-  agent that listens has a place in the channels, in `agents.rs`, which holds
+  agent that listens is in a channel, in `agents.rs`, which holds
   it for 30 seconds more so that getting a new token does not look like leaving.
 - **Agents say things the way clients do**: both go through `talk.rs`.
 - **They share the server's port**, told apart by the first line, so
@@ -393,6 +419,9 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 | Client rules: calling, retrying, reconnecting | `crates/core/src/session.rs` |
 | Login attacks (replayed, forged, passed on), allowlist, passes, scopes, floods, stuck clients | `crates/server/tests/server.rs` |
 | Invites work for as many as they are for and survive restarts, aliases reach others, a full server | `crates/server/tests/server.rs`, `crates/server/src/members.rs` |
+| Channel access: guests, private channels, who may invite, where history begins, taking access back | `crates/server/src/access.rs`, `crates/server/tests/server.rs`, `tests/browser/accounts.mjs`, `crates/desktop/tests/window.rs` |
+| Contacts: asking, accepting, limits, consent for private text and calls, being found, online status | `crates/accounts/src/contacts.rs`, `crates/server/tests/server.rs`, `crates/core/src/client.rs`, `tests/browser/accounts.mjs` |
+| Readers stay unseen | `crates/server/tests/server.rs`, `crates/server/src/hub.rs` |
 | The store, alike on SQLite and three NATS servers | `scripts/test-nats.sh` |
 | Encrypted import, separate backup key, restore and wrong-key failures | `packaging/tests/encryption.sh`, `crates/store/tests` |
 | Device keys, encrypted history and offline delivery | `crates/accounts/src/keys.rs`, `crates/core/src/letters/tests.rs`, `tests/browser/accounts.mjs` |

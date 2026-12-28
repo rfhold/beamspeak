@@ -16,7 +16,7 @@
 [hidden] { display: none !important; }
 body, h1, h2, p, ul { margin: 0; padding: 0; }
 body { min-height: 100dvh; display: grid; place-items: center; padding: 1rem; }
-main, section, form, #addition { display: grid; gap: 0.75rem; }
+main, section, form, #addition, #contact { display: grid; gap: 0.75rem; }
 main { width: min(24rem, 100%); }
 h1 { margin-bottom: 0.75rem; }
 h1 img { display: block; }
@@ -29,7 +29,7 @@ li { display: flex; align-items: center; gap: 0.5rem; min-height: 2.875rem; padd
 li + li { border-top: 1px solid var(--hairline); }
 li span { flex: 1; color: var(--bright); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 li small, .hint { color: var(--muted); font-size: 0.8125rem; }
-#picture svg { display: block; width: 14rem; height: 14rem; margin: auto; border-radius: 10px; }
+#picture svg, #contact-picture svg { display: block; width: 14rem; height: 14rem; margin: auto; border-radius: 10px; }
 #servers a { flex: 1; color: var(--system); }
 #servers:empty { display: none; }
 code { overflow-wrap: anywhere; }

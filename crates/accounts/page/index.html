@@ -41,6 +41,17 @@
     <button id="deny">Cancel</button>
   </section>
 
+  <section id="befriend" hidden>
+    <p><strong class="contact"></strong> gave you this link to become contacts. You can then write to each other and call in private. Neither of you sees where the other is.</p>
+    <button id="ask" class="primary">Ask to be contacts</button>
+    <button id="ignore">Not now</button>
+  </section>
+
+  <section id="asked" hidden>
+    <p>You asked <strong class="contact"></strong>. You are contacts as soon as they accept in BeamSpeak.</p>
+    <button id="to-account">See your account</button>
+  </section>
+
   <section id="done" hidden>
     <p>You are signed in. You can go back to BeamSpeak and close this page.</p>
     <a id="back" hidden>Back to BeamSpeak</a>
@@ -55,6 +66,16 @@
       <p>Scan this with your phone's camera, or open the link on the other device. It works once, within 15 minutes. Whoever opens it can use your account, so show it to nobody.</p>
       <div id="picture"></div>
       <input id="link" readonly aria-label="Link for the other device">
+    </div>
+    <h2>Contacts</h2>
+    <p class="hint">Only contacts can write to you or call in private. You accept each of them in BeamSpeak.</p>
+    <button id="show-contact">Show my contact link</button>
+    <div id="contact" hidden>
+      <p>Whoever has this link can ask to be your contact, and learns your name.</p>
+      <div id="contact-picture"></div>
+      <input id="contact-link" readonly aria-label="Your contact link">
+      <button id="new-contact">Make a new link</button>
+      <button id="end-contact">Turn it off</button>
     </div>
     <h2>Passkeys</h2>
     <ul id="passkeys"></ul>

@@ -8,6 +8,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use crate::contacts::are_contacts;
 use crate::{Shared, Store, bad, cors, hex, parse_hex, store::Record};
 
 type Id = [u8; 32];
@@ -28,22 +29,53 @@ fn id(bytes: &[u8]) -> Result<Id> {
     Ok(bytes.try_into()?)
 }
 
+pub(crate) fn now_ms() -> Result<u64> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    Ok(now.as_millis() as u64)
+}
+
+/// What every request of a device has.
+pub(crate) struct Signed<'a> {
+    pub device: &'a [u8],
+    pub account: &'a [u8],
+    pub issuer: &'a [u8],
+    pub time_ms: u64,
+    pub nonce: &'a [u8],
+    pub signature: &'a [u8],
+    pub payload: Vec<u8>,
+}
+
+impl Signed<'_> {
+    /// The account and the device that asks, and how many keys are left of it.
+    pub async fn check(&self, store: &Store, issuer: Id, now: u64) -> Result<(Id, Id, usize)> {
+        let (device, account) = (id(self.device)?, id(self.account)?);
+        ensure!(id(self.issuer)? == issuer && self.nonce.len() == 32);
+        ensure!(self.time_ms.abs_diff(now) <= SKEW_MS);
+        let signature = Signature::from_slice(self.signature)?;
+        VerifyingKey::from_bytes(&device)?.verify_strict(&self.payload, &signature)?;
+        let (owner, remaining) = store.linked_device(&device).await?.context("signed out")?;
+        ensure!(owner.id == account && owner.named && !owner.blocked);
+        Ok((account, device, remaining))
+    }
+}
+
 async fn exchange(store: &Store, issuer: Id, body: &[u8]) -> Result<KeyAnswer> {
     ensure!(body.len() <= 8192);
     let bytes = parse_hex(std::str::from_utf8(body)?).context("expected hex")?;
     let request = KeyRequest::decode(bytes.as_slice())?;
-    let device = id(&request.device)?;
-    let account = id(&request.account)?;
-    ensure!(id(&request.issuer)? == issuer && request.nonce.len() == 32);
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
-    ensure!(request.time_ms.abs_diff(now) <= SKEW_MS);
-    let signature = Signature::from_slice(&request.signature)?;
-    VerifyingKey::from_bytes(&device)?
-        .verify_strict(&pb::key_request_payload(&request), &signature)?;
-
-    let (owner, remaining) = store.linked_device(&device).await?.context("signed out")?;
-    ensure!(owner.id == account && owner.named && !owner.blocked);
-    admit(store, account, device, &request.nonce, now).await?;
+    let signed = Signed {
+        device: &request.device,
+        account: &request.account,
+        issuer: &request.issuer,
+        time_ms: request.time_ms,
+        nonce: &request.nonce,
+        signature: &request.signature,
+        payload: pb::key_request_payload(&request),
+    };
+    let now = now_ms()?;
+    let (account, device, remaining) = signed.check(store, issuer, now).await?;
+    let rate = ("keyrate", PER_MINUTE);
+    admit(store, rate, account, &device, &request.nonce, now).await?;
 
     if request.publish.is_empty() {
         ensure!(!request.replace);
@@ -122,19 +154,14 @@ async fn claim(
     }
     ensure!(people.contains(&account));
     // Avoid consuming anyone's keys for a group known to be unavailable.
+    let mut records = Vec::new();
     for person in &people {
-        if person != &account {
-            let (record, _) = store.load(person).await?.context("missing account")?;
-            ensure!(
-                record.named
-                    && !record.blocked
-                    && record
-                        .devices
-                        .iter()
-                        .any(|it| it.prekeys.iter().any(|key| key.0 > now))
-            );
-        }
+        let (record, _) = store.load(person).await?.context("missing account")?;
+        let mut devices = record.devices.iter();
+        ensure!(person == &account || devices.any(|it| it.prekeys.iter().any(|key| key.0 > now)));
+        records.push((*person, record));
     }
+    ensure!(are_contacts(&records));
     let mut answer = KeyAnswer::default();
     for person in people {
         let owner = store
@@ -181,9 +208,18 @@ fn active<'a>(record: &'a mut Record, device: &Id) -> Option<&'a mut crate::stor
     record.devices.iter_mut().find(|it| &it.key == device)
 }
 
-async fn admit(store: &Store, account: Id, device: Id, nonce: &[u8], now: u64) -> Result<()> {
+/// Limits how often an account can ask for something in a minute, and accepts
+/// each request only once.
+pub(crate) async fn admit(
+    store: &Store,
+    (kind, limit): (&str, u8),
+    account: Id,
+    device: &[u8],
+    nonce: &[u8],
+    now: u64,
+) -> Result<()> {
     let values = store.values();
-    let bucket = format!("keyrate.{}.{}", hex(&account), now / 60_000);
+    let bucket = format!("{kind}.{}.{}", hex(&account), now / 60_000);
     for _ in 0..ATTEMPTS {
         let (revision, count) = match values.get(&bucket).await? {
             None => (ABSENT, 0),
@@ -192,7 +228,7 @@ async fn admit(store: &Store, account: Id, device: Id, nonce: &[u8], now: u64) -
                 *entry.value.first().context("invalid count")?,
             ),
         };
-        ensure!(count < PER_MINUTE);
+        ensure!(count < limit);
         if values
             .put(
                 &bucket,
@@ -203,7 +239,7 @@ async fn admit(store: &Store, account: Id, device: Id, nonce: &[u8], now: u64) -
             .await?
             .is_some()
         {
-            let name = format!("keynonce.{}.{}", hex(&device), hex(nonce));
+            let name = format!("keynonce.{}.{}", hex(device), hex(nonce));
             // A timestamp may be five minutes ahead on first use.
             let lifetime = Duration::from_millis(2 * SKEW_MS + 2000);
             ensure!(
@@ -219,7 +255,7 @@ async fn admit(store: &Store, account: Id, device: Id, nonce: &[u8], now: u64) -
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{path::Path, sync::Arc};
 
     use axum::http::{StatusCode, header};
@@ -229,18 +265,18 @@ mod tests {
 
     use super::*;
 
-    const ANN: Id = [1; 32];
-    const BOB: Id = [2; 32];
+    pub const ANN: Id = [1; 32];
+    pub const BOB: Id = [2; 32];
 
-    fn key(seed: u8) -> SigningKey {
+    pub fn key(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])
     }
 
-    fn device(seed: u8) -> Id {
+    pub fn device(seed: u8) -> Id {
         key(seed).verifying_key().to_bytes()
     }
 
-    fn config() -> crate::Config {
+    pub fn config() -> crate::Config {
         crate::Config {
             url: "https://accounts.example.org".into(),
             domain: "example.org".into(),
@@ -250,14 +286,16 @@ mod tests {
         }
     }
 
-    async fn fixture() -> Store {
+    pub async fn fixture() -> Store {
         let store = Store::open(":memory:", Path::new("")).await.unwrap();
         for (account, name, seed) in [(ANN, "Ann", 1), (BOB, "Bob", 2)] {
-            let record = Record {
+            let mut record = Record {
                 name: name.into(),
                 named: true,
                 ..Default::default()
             };
+            let other = if account == ANN { BOB } else { ANN };
+            record.contacts.accepts = [other].into();
             let path = format!("account.{}", hex(&account));
             store
                 .values()
@@ -272,7 +310,7 @@ mod tests {
         store
     }
 
-    fn bytes(id: Id) -> Bytes {
+    pub fn bytes(id: Id) -> Bytes {
         Bytes::copy_from_slice(&id)
     }
 
@@ -423,6 +461,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_contacts_get_keys() {
+        let store = fixture().await;
+        send(&store, 2, publish(2, BOB, &[11])).await.unwrap();
+        store.end_contact(&BOB, &ANN, false).await.ok().unwrap();
+        assert!(send(&store, 1, claim()).await.is_err());
+        let unused = store.linked_device(&device(2)).await.unwrap().unwrap().1;
+        assert_eq!(unused, 1);
+    }
+
+    #[tokio::test]
     async fn authorization_and_deletion() {
         let store = fixture().await;
         let upload = publish(2, BOB, &[10]);
@@ -498,11 +546,18 @@ mod tests {
             store.linked_device(&device(2)).await.unwrap().unwrap().1,
             pb::MAX_PREKEYS
         );
+        let rate = ("keyrate", PER_MINUTE);
         for i in 0..PER_MINUTE {
-            admit(&store, ANN, device(1), &[i; 32], 0).await.unwrap();
+            admit(&store, rate, ANN, &device(1), &[i; 32], 0)
+                .await
+                .unwrap();
         }
-        assert!(admit(&store, ANN, device(1), &[99; 32], 0).await.is_err());
-        admit(&store, ANN, device(1), &[99; 32], 60_000)
+        assert!(
+            admit(&store, rate, ANN, &device(1), &[99; 32], 0)
+                .await
+                .is_err()
+        );
+        admit(&store, rate, ANN, &device(1), &[99; 32], 60_000)
             .await
             .unwrap();
     }

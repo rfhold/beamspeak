@@ -37,6 +37,8 @@ key ctrl-a
 type $url
 key enter
 wait 1000
+click id:channel-0
+wait 500
 type hello from the desktop
 key enter
 click id:voice

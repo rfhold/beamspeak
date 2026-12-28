@@ -23,6 +23,7 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
 ice = { package = "is", version = "0.12", default-features = false }
 percent-encoding = "2"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }

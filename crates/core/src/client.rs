@@ -8,10 +8,11 @@ use beamspeak_protocol::{Body, Envelope, Message};
 use beamspeak_voice::proximity::{Gains, Hearing, Pose};
 
 use crate::accounts::{Grant, PassProblem};
+use crate::contacts::Book;
 use crate::identity::Identity;
 use crate::invite::parse_server;
 use crate::session::{Call, Erase, Output, Past, Session, TICK};
-use crate::state::{Limit, Member, State, Status};
+use crate::state::{Inviting, Limit, Member, State, Status};
 
 /// A channel on some server.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -41,7 +42,7 @@ pub struct Guest {
 /// Apart from that they can visit channels on other servers, in a world that
 /// has several around them.
 pub struct Client {
-    identity: Identity,
+    pub(crate) identity: Identity,
     hearing: Option<Hearing>,
     pose: Option<Pose>,
     /// With the server that the socket leads to.
@@ -50,18 +51,18 @@ pub struct Client {
     /// Other servers that the user has opened.
     behind: Vec<Visit>,
     /// The URL of the server that the user looks at.
-    shown: String,
+    pub(crate) shown: String,
     visits: Vec<Visit>,
     /// Private conversations: the one that the user looks at, and the one where
     /// they are in voice. Each is a connection of its own, so that neither
     /// disturbs the channel they are in.
-    phones: Vec<Visit>,
+    pub(crate) phones: Vec<Visit>,
     /// The one that the user looks at.
     phone: Option<Destination>,
     /// What the user has seen of conversations that are closed.
     pasts: HashMap<Destination, Past>,
-    outputs: VecDeque<Output>,
-    ticks: u64,
+    pub(crate) outputs: VecDeque<Output>,
+    pub(crate) ticks: u64,
     last_tunnel: u32,
     /// Counts what the user has said. Also the id of the latest.
     utterances: u64,
@@ -77,7 +78,13 @@ pub struct Client {
     /// Whom the user has blocked where no server can remember that.
     blocked: BTreeMap<[u8; 32], String>,
     /// By the URL of the service they are from.
-    passes: BTreeMap<String, Pass>,
+    pub(crate) passes: BTreeMap<String, Pass>,
+    /// Contacts by the URL of the service.
+    pub(crate) books: BTreeMap<String, Book>,
+    /// What the account services were asked about them.
+    pub(crate) questions: HashMap<[u8; 32], crate::contacts::Question>,
+    /// Counts them.
+    pub(crate) asked: u64,
 }
 
 /// How long to use a pass before getting the next. They last longer.
@@ -85,8 +92,8 @@ const RENEWAL: Duration = Duration::from_secs(5 * 60);
 const RENEWAL_RETRY: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
-struct Pass {
-    grant: Option<Grant>,
+pub(crate) struct Pass {
+    pub(crate) grant: Option<Grant>,
     /// The tick at which to get another.
     due: u64,
     /// Whether that is happening.
@@ -94,9 +101,9 @@ struct Pass {
 }
 
 /// A session with a server behind the gateway.
-struct Visit {
-    destination: Destination,
-    session: Session,
+pub(crate) struct Visit {
+    pub(crate) destination: Destination,
+    pub(crate) session: Session,
     /// Which of the gateway's tunnels it uses. 0 if none.
     tunnel: u32,
     /// The tick at which to connect again.
@@ -134,6 +141,9 @@ impl Client {
             secluded: false,
             blocked: BTreeMap::new(),
             passes: BTreeMap::new(),
+            books: BTreeMap::new(),
+            questions: HashMap::new(),
+            asked: 0,
         }
     }
 
@@ -338,16 +348,16 @@ impl Client {
         }
     }
 
-    fn main(&self) -> &Session {
+    pub(crate) fn main(&self) -> &Session {
         self.at(self.place(&self.shown))
     }
 
-    fn main_mut(&mut self) -> &mut Session {
+    pub(crate) fn main_mut(&mut self) -> &mut Session {
         self.at_mut(self.place(&self.shown))
     }
 
     /// Where in `behind` this server is. `None` for the host.
-    fn place(&self, url: &str) -> Option<usize> {
+    pub(crate) fn place(&self, url: &str) -> Option<usize> {
         let mut behind = self.behind.iter();
         behind.position(|visit| visit.destination.url == url)
     }
@@ -366,7 +376,7 @@ impl Client {
         place.map_or(&self.host, |index| &self.behind[index].session)
     }
 
-    fn at_mut(&mut self, place: Option<usize>) -> &mut Session {
+    pub(crate) fn at_mut(&mut self, place: Option<usize>) -> &mut Session {
         match place {
             Some(index) => &mut self.behind[index].session,
             None => &mut self.host,
@@ -374,7 +384,7 @@ impl Client {
     }
 
     /// Every server that the user has open.
-    fn open(&mut self) -> impl Iterator<Item = &mut Session> {
+    pub(crate) fn open(&mut self) -> impl Iterator<Item = &mut Session> {
         let behind = self.behind.iter_mut().map(|visit| &mut visit.session);
         std::iter::once(&mut self.host).chain(behind)
     }
@@ -466,17 +476,40 @@ impl Client {
             (url, Some(code)) => (Some(url), code),
             (_, None) => (None, invite.trim().into()),
         };
-        let Some(index) = self.place(&self.shown) else {
-            return;
-        };
-        let visit = &mut self.behind[index];
+        let is_online = self.state().is_online();
         if url.is_some_and(|url| pb::address(&url) != pb::address(&self.shown)) {
-            visit.session.refuse("that invite is for another server");
+            let why = "that invite is for another server";
+            match is_online {
+                true => self.main_mut().notice(why),
+                false => self.main_mut().refuse(why),
+            }
+        } else if is_online && code.starts_with(pb::CHANNEL_CODE) {
+            self.main_mut().look_invite(&code);
         } else {
-            visit.session.set_invite(code);
-            visit.reopen(&mut self.host, &mut self.outputs);
+            self.main_mut().set_invite(code);
+            self.reopen();
         }
         self.settle();
+    }
+
+    /// Connects again to the server that the user looks at.
+    fn reopen(&mut self) {
+        match self.place(&self.shown) {
+            Some(index) => self.behind[index].reopen(&mut self.host, &mut self.outputs),
+            None => self.outputs.push_back(Output::Reconnect),
+        }
+    }
+
+    /// Enters the channel in [`State::preview`].
+    pub fn accept_invite(&mut self) {
+        if self.main_mut().accept_invite() {
+            self.reopen();
+        }
+        self.settle();
+    }
+
+    pub fn decline_invite(&mut self) {
+        self.main_mut().decline_invite();
     }
 
     /// See [`Session::allow_direct_voice`]. Never applies behind a gateway,
@@ -488,13 +521,6 @@ impl Client {
 
     pub fn join(&mut self, channel: &str) {
         self.main_mut().join(channel);
-        self.settle();
-    }
-
-    /// Looks at the private conversation with these people, by handle, on the
-    /// server that the user looks at. It appears once the server knows it.
-    pub fn open_direct(&mut self, people: &[String]) {
-        self.main_mut().open_direct(people);
         self.settle();
     }
 
@@ -513,6 +539,7 @@ impl Client {
             let mut session = Session::new(self.identity.clone(), None);
             session.set_server(&destination.url);
             session.know_direct(scope, self.state().directs.get(scope));
+            session.set_contacts(&self.state().contacts.clone());
             if let Some(past) = self.pasts.remove(&destination) {
                 session.resume(scope, past);
             }
@@ -586,6 +613,7 @@ impl Client {
             remembers |= session.state().is_online() && session.listed_blocks().is_some();
             session.block(user, blocked);
         }
+        remembers |= self.block_contact(user, blocked);
         self.blocked.remove(&user);
         if blocked && !remembers {
             self.blocked.insert(user, handle.into());
@@ -624,6 +652,10 @@ impl Client {
         let mut blocked = self.blocked.clone();
         for session in self.sessions() {
             blocked.extend(session.listed_blocks().cloned().unwrap_or_default());
+        }
+        for book in self.books.values() {
+            let people = book.contacts.blocked.iter();
+            blocked.extend(people.map(|it| (it.account, it.handle.clone())));
         }
         let known = &self.host.state().blocked;
         let new: Vec<_> = blocked
@@ -719,7 +751,9 @@ impl Client {
         } else {
             main.utter(id, text, spoken);
         }
-        for visit in self.visits.iter_mut().filter(|visit| visit.volume > 0.0) {
+        // Nobody there can see those who are not in voice.
+        let audible = |visit: &&mut Visit| visit.volume > 0.0 && visit.session.state().in_voice;
+        for visit in self.visits.iter_mut().filter(audible) {
             visit.session.utter(id, text, spoken);
         }
         self.settle();
@@ -768,8 +802,55 @@ impl Client {
     }
 
     /// See [`Session::create_invite`].
-    pub fn create_invite(&mut self, people: u32) {
-        self.main_mut().create_invite(people);
+    pub fn create_invite(&mut self, people: u32, channel: &str, history: bool) {
+        self.main_mut().create_invite(people, channel, history);
+        self.settle();
+    }
+
+    /// See [`Session::set_inviting`].
+    pub fn set_inviting(&mut self, inviting: &Inviting) {
+        self.main_mut().set_inviting(inviting);
+        self.settle();
+    }
+
+    /// See [`Session::set_channel`].
+    pub fn set_channel(&mut self, name: &str, private: bool, inviting: &Inviting) {
+        self.main_mut().set_channel(name, private, inviting);
+        self.settle();
+    }
+
+    /// See [`Session::remove_channel`].
+    pub fn remove_channel(&mut self, name: &str) {
+        self.main_mut().remove_channel(name);
+        self.settle();
+    }
+
+    /// See [`Session::revoke`].
+    pub fn revoke(&mut self, name: &str, user: Option<[u8; 32]>) {
+        self.main_mut().revoke(name, user);
+        self.settle();
+    }
+
+    /// See [`Session::watch_channel`]. It is for the server that the user looks
+    /// at, and ends for any other.
+    pub fn watch_channel(&mut self, name: Option<&str>) {
+        let shown = self.shown.clone();
+        for session in self.open() {
+            let is_shown = session.state().server == shown;
+            session.watch_channel(name.filter(|_| is_shown));
+        }
+        self.settle();
+    }
+
+    /// See [`Session::set_discoverable`].
+    pub fn set_discoverable(&mut self, on: bool) {
+        self.main_mut().set_discoverable(on);
+        self.settle();
+    }
+
+    /// See [`Session::search_people`].
+    pub fn search_people(&mut self, text: &str) {
+        self.main_mut().search_people(text);
         self.settle();
     }
 
@@ -1001,7 +1082,7 @@ impl Client {
         self.settle();
     }
 
-    fn sessions(&mut self) -> impl Iterator<Item = &mut Session> {
+    pub(crate) fn sessions(&mut self) -> impl Iterator<Item = &mut Session> {
         let visits = self
             .behind
             .iter_mut()
@@ -1071,7 +1152,7 @@ impl Client {
     }
 
     /// Deals with the consequences of any change.
-    fn settle(&mut self) {
+    pub(crate) fn settle(&mut self) {
         self.follow_blocks();
         self.settle_phones();
         let in_voice = self.at(self.talking()).state().in_voice;
@@ -1092,6 +1173,7 @@ impl Client {
             }
         }
         self.follow_passes();
+        self.follow_contacts();
         self.notice_secluded();
         let mut queued = 0..self.outputs.len();
         for visit in &mut self.behind {
@@ -1260,16 +1342,19 @@ impl Visit {
                 Output::Chat(_) | Output::Erase(_) if !is_main => continue,
                 // Only the host's concern the user.
                 Output::Object(_) => continue,
-                Output::Chat(_) | Output::Erase(_) | Output::GetPass(_) | Output::Keys { .. } => {
-                    output
-                }
+                Output::Chat(_)
+                | Output::Erase(_)
+                | Output::GetPass(_)
+                | Output::Keys { .. }
+                | Output::Contacts { .. }
+                | Output::Reconnect => output,
             };
             outputs.push_back(output);
         }
     }
 }
 
-fn ticks(duration: Duration) -> u64 {
+pub(crate) fn ticks(duration: Duration) -> u64 {
     duration.as_millis().div_ceil(TICK.as_millis()) as u64
 }
 
@@ -1689,14 +1774,19 @@ mod tests {
         for tunnel in [1, 2] {
             world.from(tunnel, ready());
         }
-        world.client.utter("hello");
-        world.collect();
         let count = |sent: &[Body]| {
             let sent = sent.iter();
             sent.filter(|it| matches!(it, Body::UtterancePublish(_)))
                 .count()
         };
+        world.client.utter("hello");
+        world.collect();
         assert_eq!(count(&world.host), 1);
+        assert_eq!(count(&world.tunnels[&1].1), 0, "nobody there can see them");
+        world.client.set_voice(true);
+        world.client.utter("hello");
+        world.collect();
+        assert_eq!(count(&world.host), 2);
         assert_eq!(count(&world.tunnels[&1].1), 1);
         assert_eq!(count(&world.tunnels[&2].1), 0);
     }
@@ -2052,8 +2142,6 @@ mod tests {
         assert!(unread(&world));
         world.client.open_direct(&["@bob".into()]);
         world.collect();
-        assert!(world.client.phone().is_none());
-        world.host_sends(Body::Direct(direct(5, 3)));
         assert_eq!(world.client.phone().unwrap().channel, "direct/1");
         assert_eq!(world.client.state().channel, "tower");
         let (&tunnel, (url, _)) = world.tunnels.iter().next().unwrap();

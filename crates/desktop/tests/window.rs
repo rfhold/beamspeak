@@ -3,14 +3,15 @@
 use std::sync::Arc;
 
 use beamspeak_core::{
-    Chat, Direct, Earlier, Entry, Erase, Identity, Keep, Limit, MAX_TEXT_BYTES, OpenInvite, Person,
-    Roster, Session, State, Status, Talk,
+    Channel, ChannelAccess, Chat, Contact, ContactAction, Contacts, Direct, Earlier, Entry, Erase,
+    Identity, Inviting, Keep, Limit, MAX_TEXT_BYTES, OpenInvite, Person, Preview, Roster, Session,
+    State, Status, Talk,
 };
 use beamspeak_desktop::{Command, Icons, Start, Update};
 use beamspeak_tower::Layout;
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{AnyWindowHandle, App, HeadlessAppContext, SharedString, Window, px, size};
+use gpui_kit::{AnyWindowHandle, App, HeadlessAppContext, Window, px, size};
 
 const HERE: &str = "wss://here";
 
@@ -34,7 +35,6 @@ impl Tester {
             connect,
             direct_voice: false,
             has_3d: true,
-            channels: vec!["lobby".into(), "music".into()],
         };
         cx.update(|cx| beamspeak_desktop::open(cx, start, command_sender, receiver));
         cx.run_until_parked();
@@ -89,6 +89,12 @@ fn state() -> State {
         server: HERE.into(),
         status: Status::Online,
         channel: "lobby".into(),
+        channels: ["lobby", "music"]
+            .map(|name| Channel {
+                name: name.into(),
+                ..Default::default()
+            })
+            .into(),
         ..session.state().clone()
     }
 }
@@ -121,7 +127,6 @@ fn connecting_and_leaving() {
     tester.act(|window, cx| window.click("connect", cx));
     let connect = Command::Connect {
         server: HERE.into(),
-        channel: "lobby".into(),
         alias: "Ann".into(),
         direct_voice: false,
     };
@@ -356,44 +361,57 @@ fn long_histories_stay_quick() {
 #[test]
 fn owners_manage_who_has_access() {
     let mut tester = Tester::online();
+    // Everything is in view without scrolling.
+    tester.act(|window, cx| {
+        window.resize(size(px(1080.), px(1400.)));
+        window.bounds_changed(cx);
+    });
     let owner = State {
         can_invite: true,
+        can_manage: true,
+        is_owner: true,
         ..state()
+    };
+    let invite_for = |people, channel: &str, history| Command::Invite {
+        people,
+        channel: channel.into(),
+        history,
     };
     tester.update(at(&owner));
     tester.act(|window, cx| window.click("members", cx));
     assert_eq!(tester.command(), Some(Command::WatchMembers(true)));
     tester.act(|window, cx| window.click("invite", cx));
-    assert_eq!(tester.command(), Some(Command::Invite(1)));
+    assert_eq!(tester.command(), Some(invite_for(1, "", false)));
     tester.act(|window, cx| {
         window.click("invited", cx);
         window.input("2", cx);
         window.click("invite", cx);
     });
-    assert_eq!(tester.command(), Some(Command::Invite(21)));
+    assert_eq!(tester.command(), Some(invite_for(21, "", false)));
     tester.act(|window, cx| window.click("invite", cx));
-    assert_eq!(tester.command(), Some(Command::Invite(1)));
+    assert_eq!(tester.command(), Some(invite_for(1, "", false)));
 
     let person = |user, is_owner| Person {
         user,
         name: "Bob".into(),
         is_owner,
         is_me: is_owner,
-        present: false,
+        ..Default::default()
     };
     let invite = OpenInvite {
         code: "c0de".into(),
         link: "https://here/#invite=c0de".into(),
-        expires_ms: 0,
         people: 1,
+        ..Default::default()
     };
     let listed = State {
         invite: Some(invite.clone()),
         roster: Some(Roster {
             people: vec![person([1; 32], true), person([2; 32], false)],
-            invites: vec![invite],
+            invites: vec![invite.clone()],
+            inviting: Inviting::Selected(Default::default()),
         }),
-        ..owner
+        ..owner.clone()
     };
     tester.update(at(&listed));
     tester.act(|window, cx| window.click("dismiss-invite", cx));
@@ -405,9 +423,149 @@ fn owners_manage_who_has_access() {
     tester.act(|window, cx| window.click(("remove", 1_usize), cx));
     assert_eq!(tester.command(), Some(Command::RemoveMember([2; 32])));
 
+    tester.act(|window, cx| window.click(("inviter", 0_usize), cx));
+    let bob = Inviting::Selected([[2; 32]].into());
+    assert_eq!(tester.command(), Some(Command::SetInviting(bob)));
+
     tester.act(|window, cx| window.click(("channel", 1_usize), cx));
     assert_eq!(tester.command(), Some(Command::WatchMembers(false)));
+    assert_eq!(tester.command(), Some(Command::DismissInvite));
     assert_eq!(tester.command(), Some(Command::Join("music".into())));
+
+    // The same for one channel.
+    tester.update(at(&owner));
+    tester.act(|window, cx| window.click("access", cx));
+    assert_eq!(tester.command(), Some(Command::WatchMembers(true)));
+    let watch = |name: Option<&str>| Command::WatchChannel(name.map(Into::into));
+    assert_eq!(tester.command(), Some(watch(Some("lobby"))));
+    let managed = State {
+        access: Some(ChannelAccess {
+            name: "lobby".into(),
+            private: true,
+            inviting: Inviting::Owners,
+            people: vec![person([2; 32], false)],
+            invites: vec![invite],
+        }),
+        ..owner.clone()
+    };
+    tester.update(at(&managed));
+    tester.act(|window, cx| window.click("past", cx));
+    tester.act(|window, cx| window.click("invite", cx));
+    assert_eq!(tester.command(), Some(invite_for(1, "lobby", true)));
+    for key in ["inviting", "entry"] {
+        tester.act(|window, cx| window.click(key, cx));
+        let down = if key == "inviting" { 3 } else { 1 };
+        for key in vec!["down"; down].into_iter().chain(["enter"]) {
+            tester.act(|window, cx| window.press(key, cx));
+        }
+    }
+    let rules = |private, inviting| Command::SetChannel {
+        name: "lobby".into(),
+        private,
+        inviting,
+    };
+    assert_eq!(tester.command(), Some(rules(true, Inviting::Anyone)));
+    assert_eq!(tester.command(), None, "all could read what it kept");
+    tester.act(|window, cx| window.click("open-up", cx));
+    assert_eq!(tester.command(), Some(rules(false, Inviting::Owners)));
+    for _ in 0..2 {
+        assert_eq!(tester.command(), None, "it asks once more");
+        tester.act(|window, cx| window.click(("remove", 0_usize), cx));
+    }
+    let revoke = Command::Revoke {
+        channel: "lobby".into(),
+        user: Some([2; 32]),
+    };
+    assert_eq!(tester.command(), Some(revoke));
+
+    // Someone took that channel away.
+    let home = State {
+        channel: String::new(),
+        ..owner
+    };
+    tester.update(at(&home));
+    assert_eq!(tester.command(), Some(Command::WatchMembers(false)));
+    assert_eq!(tester.command(), Some(watch(None)));
+}
+
+#[test]
+fn the_window_begins_with_the_contacts() {
+    let mut tester = Tester::online();
+    let person = |user: u8, handle: &str| Contact {
+        account: [user; 32],
+        handle: handle.into(),
+        online: false,
+    };
+    let home = State {
+        channel: String::new(),
+        accounts: "https://accounts".into(),
+        handle: "Ann".into(),
+        has_directs: true,
+        contacts: Contacts {
+            known: true,
+            people: vec![person(2, "Bob")],
+            asking: vec![person(3, "Eve")],
+            asked: vec![person(4, "Zoe")],
+            ..Default::default()
+        },
+        ..state()
+    };
+    tester.update(at(&home));
+    let contact = |action| Some(Command::Contact(action));
+    tester.act(|window, cx| window.click(("accept", 0_usize), cx));
+    assert_eq!(tester.command(), contact(ContactAction::Ask([3; 32])));
+    tester.act(|window, cx| window.click(("decline", 0_usize), cx));
+    assert_eq!(tester.command(), contact(ContactAction::Decline([3; 32])));
+    tester.act(|window, cx| window.click(("withdraw", 0_usize), cx));
+    assert_eq!(tester.command(), contact(ContactAction::Remove([4; 32])));
+    tester.act(|window, cx| window.click(("write", 0_usize), cx));
+    assert_eq!(tester.command(), Some(Command::WriteTo(vec!["Bob".into()])));
+    tester.act(|window, cx| window.click("contact-0", cx));
+    for key in ["down", "enter"] {
+        tester.act(|window, cx| window.press(key, cx));
+    }
+    assert_eq!(tester.command(), None, "it asks first");
+    tester.act(|window, cx| window.click("confirm", cx));
+    assert_eq!(tester.command(), contact(ContactAction::Remove([2; 32])));
+    tester.act(|window, cx| {
+        window.click("their-link", cx);
+        window.input("https://accounts/#contact=1", cx);
+        window.press("enter", cx);
+    });
+    let look = ContactAction::Look("https://accounts/#contact=1".into());
+    assert_eq!(tester.command(), contact(look));
+
+    // A channel can be closed without leaving the server.
+    tester.update(at(&state()));
+    tester.act(|window, cx| window.click("close-channel", cx));
+    assert_eq!(tester.command(), Some(Command::Join(String::new())));
+    tester.act(|window, cx| window.click("contacts", cx));
+    tester.act(|window, cx| window.click(("channel", 0_usize), cx));
+    assert_eq!(tester.command(), Some(Command::Join("lobby".into())));
+}
+
+#[test]
+fn an_invite_is_explained_before_it_is_accepted() {
+    let mut tester = Tester::online();
+    let invited = State {
+        channel: String::new(),
+        status: Status::Refused("accept the invite first".into()),
+        preview: Some(Preview {
+            code: "ch-1".into(),
+            channel: "den".into(),
+            history: false,
+            known: false,
+            guest: true,
+        }),
+        ..state()
+    };
+    tester.update(at(&invited));
+    tester.act(|window, cx| window.click("accept-invite", cx));
+    assert_eq!(tester.command(), Some(Command::AcceptInvite));
+    // There is nothing else for a stranger.
+    tester.act(|window, cx| window.click("decline-invite", cx));
+    assert_eq!(tester.command(), Some(Command::DeclineInvite));
+    assert_eq!(tester.command(), Some(Command::Disconnect));
 }
 
 #[test]
@@ -427,7 +585,7 @@ fn servers_are_chosen_and_managed_at_home() {
     tester.act(|window, cx| window.click(("server", 1_usize), cx));
     let show = |server: &str| Command::Show {
         server: server.into(),
-        channel: "lobby".into(),
+        channel: String::new(),
     };
     assert_eq!(tester.command(), Some(show(THERE)));
 
@@ -457,7 +615,11 @@ fn servers_are_chosen_and_managed_at_home() {
     tester.act(|window, cx| window.click("talk-here", cx));
     assert_eq!(tester.command(), Some(Command::SetVoice(true)));
     tester.act(|window, cx| window.click("return", cx));
-    assert_eq!(tester.command(), Some(show(HERE)));
+    let back = Command::Show {
+        server: HERE.into(),
+        channel: "lobby".into(),
+    };
+    assert_eq!(tester.command(), Some(back));
 
     tester.update(at(&state()));
     tester.act(|window, cx| window.click("servers", cx));
@@ -629,15 +791,13 @@ fn messages_and_people_have_options() {
         ..owner
     };
     tester.update(at(&blocking));
-    let rows = blocking
-        .groups()
-        .iter()
-        .map(|it| it.1.len() + 1)
-        .sum::<usize>();
-    let person = SharedString::from(format!("person-{}", rows + 1));
-    tester.act(|window, cx| window.click(person, cx));
-    for key in ["down", "down", "enter"] {
-        tester.act(|window, cx| window.press(key, cx));
-    }
+    tester.act(|window, cx| window.click("contacts", cx));
+    let account = State {
+        accounts: "https://accounts".into(),
+        handle: "Ann".into(),
+        ..blocking
+    };
+    tester.update(at(&account));
+    tester.act(|window, cx| window.click(("unblock", 0_usize), cx));
     assert_eq!(tester.command(), Some(block(false)));
 }

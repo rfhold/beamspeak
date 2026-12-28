@@ -5,8 +5,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use beamspeak_browser::{Standing, default_server, window};
 use beamspeak_core::{
-    Chat, Earlier, Entry, Erase, Keep, Limit, LinkPhase, MAX_TEXT_BYTES, Member, NAME_DOTS, Roster,
-    State, Status, clean_alias, hex, is_direct, name_dots, name_hue, parse_hex, parse_server,
+    ChannelAccess, Chat, Contact, Contacts, Earlier, Entry, Erase, Inviting, Keep, Limit,
+    LinkPhase, MAX_TEXT_BYTES, Member, NAME_DOTS, OpenInvite, Person, Relation, Roster, State,
+    Status, clean_alias, hex, is_direct, name_dots, name_hue, parse_hex, parse_server,
 };
 use beamspeak_tower::{Layout, Site};
 use wasm_bindgen::prelude::*;
@@ -15,10 +16,14 @@ use web_sys::{
 };
 
 use crate::actions::{self, Action};
-use crate::dom::{create, document, get, listen, set, set_text};
+use crate::dom::{create, document, get, listen, part, set, set_text};
 use crate::{markdown, mention, menu};
 
 const MAX_ROWS: u32 = 10_000;
+
+/// Whether only those who were let in may enter a channel, and who can invite
+/// others.
+pub type Rules = (bool, Inviting);
 
 pub struct Page {
     /// The URL of the server that the user connected to.
@@ -41,7 +46,12 @@ pub struct Page {
     /// Whom or what the user looks at the options of.
     matter: Option<Matter>,
     view: View,
-    roster: Option<Roster>,
+    /// The channel of [`View::Channel`].
+    managed: String,
+    /// What the page about access shows.
+    roster: Option<Listed>,
+    /// What the page with contacts shows.
+    book: Option<(Contacts, Blocked, Option<Vec<Contact>>)>,
     /// What is shown now. Absent until the user connects.
     state: Option<State>,
     /// The same for where the user is in voice.
@@ -50,10 +60,25 @@ pub struct Page {
     phone: Option<State>,
 }
 
+/// What the page about a channel or server lists, and its name.
+type Listed = (
+    String,
+    Option<Roster>,
+    Option<ChannelAccess>,
+    Vec<OpenInvite>,
+);
+type Blocked = std::collections::BTreeMap<[u8; 32], String>;
+
 /// What the user looks at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
+    /// Turns into [`Self::Contacts`] without a channel or conversation.
     Chat,
+    Contacts,
+    /// What an invite to a channel leads to, before anything else.
+    Preview,
+    /// Who may enter a channel.
+    Channel,
     Members,
     Servers,
 }
@@ -117,7 +142,9 @@ impl Page {
             people: Vec::new(),
             matter: None,
             view: View::Chat,
+            managed: String::new(),
             roster: None,
+            book: None,
             state: None,
             voice: None,
             phone: None,
@@ -129,12 +156,13 @@ impl Page {
         self.logs.clear();
         self.channels.clear();
         self.unread.clear();
+        self.book = None;
         get::<Element>("logs").set_text_content(None);
         self.home = home.into();
         self.set_layout(Layout::default(), false);
         self.turn_to(View::Chat);
         self.reveal(true);
-        focus("text");
+        focus("contacts");
     }
 
     /// Takes over which servers there are.
@@ -164,12 +192,6 @@ impl Page {
 
     fn site(&self, server: &str) -> Option<&Site> {
         self.sites.iter().find(|site| site.url == server)
-    }
-
-    /// Where to begin on this server.
-    pub fn lobby(&self, server: &str) -> String {
-        let site = self.site(server);
-        site.map(|site| site.lobby.clone()).unwrap_or_default()
     }
 
     /// The server and channel where the user is in voice.
@@ -206,29 +228,100 @@ impl Page {
 
     pub fn turn_to(&mut self, view: View) {
         self.view = view;
-        let pages = [
-            (View::Chat, "chat", "text"),
-            (View::Members, "roster", "roster"),
-            (View::Servers, "servers", "servers"),
-        ];
-        for (other, id, _) in pages {
-            get::<HtmlElement>(id).set_hidden(other != view);
-        }
-        for (other, id) in [
-            (View::Members, "members"),
-            (View::Servers, "manage-servers"),
-        ] {
-            let current = if other == view { "page" } else { "false" };
-            set(&get(id), "aria-current", current);
-        }
+        let channel = self.state.as_ref().map(|it| it.channel.clone());
+        self.managed = channel
+            .filter(|_| view == View::Channel)
+            .unwrap_or_default();
         set_text(&get("servers-problem"), "");
+        self.show_view();
         if let Some(state) = self.state.clone() {
             self.show_place(&state);
             self.show_directs(&state);
+            self.show_roster(&state);
         }
-        for (_, _, field) in pages.iter().filter(|(other, ..)| *other == view) {
-            focus(field);
+        let field = match self.in_view() {
+            View::Chat => "text",
+            View::Contacts => "contacts",
+            View::Preview => "preview",
+            View::Members | View::Channel => "roster",
+            View::Servers => "servers",
+        };
+        focus(field);
+    }
+
+    /// What there is to look at.
+    fn in_view(&self) -> View {
+        if self.state.as_ref().is_some_and(|it| it.preview.is_some()) {
+            return View::Preview;
         }
+        let is_empty = self.chat().is_none_or(|it| it.channel.is_empty());
+        match self.view {
+            View::Chat if is_empty => View::Contacts,
+            view => view,
+        }
+    }
+
+    fn show_view(&self) {
+        let view = self.in_view();
+        for (id, shown) in [
+            ("chat", view == View::Chat),
+            ("contacts", view == View::Contacts),
+            ("preview", view == View::Preview),
+            ("roster", matches!(view, View::Members | View::Channel)),
+            ("servers", view == View::Servers),
+            ("people", view == View::Chat),
+        ] {
+            get::<HtmlElement>(id).set_hidden(!shown);
+        }
+        for (id, other) in [
+            ("home", View::Contacts),
+            ("members", View::Members),
+            ("manage-servers", View::Servers),
+        ] {
+            let button = get::<Element>(id);
+            match other == view {
+                true => set(&button, "aria-current", "page"),
+                false => drop(button.remove_attribute("aria-current")),
+            }
+        }
+    }
+
+    /// The channel whose access is in view. Empty for the whole server.
+    pub fn managed_channel(&self) -> String {
+        self.managed.clone()
+    }
+
+    /// The URL of the server that the user connected to.
+    pub fn home(&self) -> String {
+        self.home.clone()
+    }
+
+    pub fn is_admitted(&self) -> bool {
+        self.state.as_ref().is_some_and(State::is_admitted)
+    }
+
+    /// The rules in view, for owners.
+    pub fn rules(&self) -> Option<Rules> {
+        let state = self.state.as_ref()?;
+        match &*self.managed {
+            "" => Some((false, state.roster.as_ref()?.inviting.clone())),
+            _ => {
+                let access = state.access.as_ref()?;
+                Some((access.private, access.inviting.clone()))
+            }
+        }
+    }
+
+    /// Of the invite whose link is in view.
+    pub fn invite_code(&self) -> String {
+        let invite = self.state.as_ref().and_then(|it| it.invite.as_ref());
+        invite.map(|it| it.code.clone()).unwrap_or_default()
+    }
+
+    pub fn contact_handle(&self, account: &[u8; 32]) -> String {
+        let people = self.state.iter().flat_map(|it| &it.contacts.people);
+        let found = people.into_iter().find(|it| it.account == *account);
+        found.map(|it| it.handle.clone()).unwrap_or_default()
     }
 
     pub fn view(&self) -> View {
@@ -258,9 +351,15 @@ impl Page {
     }
 
     fn channels_of(&self, server: &str) -> Vec<String> {
-        let known = self.site(server).into_iter().flat_map(Site::channels);
-        let added = self.channels.get(server).into_iter().flatten();
-        known.chain(added).cloned().collect()
+        let state = self.state.iter().filter(|it| it.server == server);
+        let known = state.flat_map(|it| &it.channels).map(|it| &it.name);
+        let mut names: Vec<_> = known.cloned().collect();
+        for name in self.channels.get(server).into_iter().flatten() {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        names
     }
 
     /// Whether nothing has been shown yet.
@@ -287,19 +386,35 @@ impl Page {
         for channel in &state.mentioned {
             self.list_channel(channel);
         }
-        let is_same = |old: State| {
-            (&old.server, &old.channel, &old.mentioned)
-                == (&state.server, &state.channel, &state.mentioned)
+        let is_same = |old: &State| {
+            (&old.server, &old.channel, &old.mentioned, &old.channels)
+                == (
+                    &state.server,
+                    &state.channel,
+                    &state.mentioned,
+                    &state.channels,
+                )
         };
-        if !(old.is_some_and(is_same) && same_phone) {
-            // It may be one that the server's owner removed from the list.
-            self.list_channel(&state.channel);
+        if old.as_ref().is_some_and(|it| it.server != state.server)
+            || self.view == View::Channel && !self.may_manage(state, &self.managed)
+        {
+            self.view = View::Chat;
+            self.managed.clear();
+        }
+        self.show_view();
+        if !(old.as_ref().is_some_and(is_same) && same_phone) {
+            // It may be one that the server does not list.
+            if !state.channel.is_empty() {
+                self.list_channel(&state.channel);
+            }
             self.show_place(state);
         } else {
             self.show_strip(state);
         }
-        self.log((chat.server.clone(), chat.channel.clone()))
-            .offer_earlier(chat.earlier);
+        if !chat.channel.is_empty() {
+            self.log((chat.server.clone(), chat.channel.clone()))
+                .offer_earlier(chat.earlier);
+        }
         // Its people may become known later.
         if let Some(phone) = phone {
             show_title(&phone.title(), true);
@@ -316,7 +431,8 @@ impl Page {
             Some(_) => &state.status,
             None => &chat.status,
         };
-        let trouble = status.trouble();
+        // The page about the invite says it.
+        let trouble = status.trouble().filter(|_| state.preview.is_none());
         let notice = get::<HtmlElement>("notice");
         notice.set_hidden(trouble.is_none());
         notice.set_class_name(match status {
@@ -329,13 +445,23 @@ impl Page {
         get::<HtmlElement>("sign-in").set_hidden(!sign_in);
         get::<HtmlElement>("redeem").set_hidden(!state.needs_invite);
         set_text(&get("trouble"), &trouble.unwrap_or_default());
-        let count = phone.map_or_else(|| state.head_count(), |it| it.privacy().into());
+        let tip = state.tip.clone().unwrap_or_default();
+        get::<HtmlElement>("tip").set_hidden(tip.is_empty());
+        set_text(&get("tip"), &tip);
+        let count = phone.map_or_else(|| state.voice_count(), |it| it.privacy().into());
         set_text(&get("count"), &count);
         self.show_people(chat);
         self.show_controls(state, voice);
         show_call(state, voice, phone);
         self.show_managing(state);
-        show_invite(state);
+        show_preview(state);
+        let manages = phone.is_none() && self.may_manage(state, &state.channel);
+        get::<HtmlElement>("access").set_hidden(!manages);
+        let guest = state.is_guest;
+        // They cannot enter the tower.
+        get::<HtmlElement>("visit-3d").set_hidden(guest);
+        get::<HtmlElement>("new-channel").set_hidden(guest || !state.is_admitted());
+        self.show_contacts(state);
         self.show_roster(state);
         show_captions(chat);
         self.check_message();
@@ -351,14 +477,29 @@ impl Page {
         self.show_strip(state);
         let list = get::<Element>("channels");
         list.set_text_content(None);
+        let is_chat = self.in_view() == View::Chat;
+        let is_private = |name: &str| {
+            state
+                .channels
+                .iter()
+                .any(|it| it.private && it.name == name)
+        };
         for channel in &self.channels_of(server) {
             let button = create("button", "");
             set(&button, "data-channel", channel);
-            if channel == name && self.view == View::Chat && self.phone.is_none() {
+            if channel == name && is_chat && self.phone.is_none() {
                 set(&button, "aria-current", "true");
             }
-            append(&button, &create("i", "icon hash"));
+            let private = is_private(channel);
+            append(
+                &button,
+                &create("i", if private { "icon lock" } else { "icon hash" }),
+            );
             append(&button, &labelled("span", "", channel));
+            if private {
+                set(&button, "title", "Only for people who were let in");
+                append(&button, &labelled("span", "unseen", ", private"));
+            }
             if state.mentioned.contains(channel) {
                 let mark = create("i", "mark");
                 set(&mark, "title", "Someone mentioned you");
@@ -376,7 +517,9 @@ impl Page {
         let chat = self.phone.as_ref().unwrap_or(state);
         show_title(&chat.title(), self.phone.is_some());
         let shown = (chat.server.clone(), chat.channel.clone());
-        self.log(shown.clone());
+        if !shown.1.is_empty() {
+            self.log(shown.clone());
+        }
         for (place, log) in &self.logs {
             let _ = log
                 .scroller
@@ -388,7 +531,8 @@ impl Page {
     /// The user's private conversations, and a way to begin one.
     fn show_directs(&self, state: &State) {
         get::<HtmlElement>("private").set_hidden(!state.has_directs);
-        let shown = self.phone.as_ref().filter(|_| self.view == View::Chat);
+        let shown = self.phone.as_ref();
+        let shown = shown.filter(|_| self.in_view() == View::Chat);
         let list = get::<Element>("directs");
         list.set_text_content(None);
         for (scope, direct) in state.listed_directs() {
@@ -515,7 +659,13 @@ impl Page {
 
     /// Leads owners to what they manage.
     fn show_managing(&self, state: &State) {
-        let members = state.can_invite && state.is_admitted();
+        let members = (state.can_invite || state.can_manage) && state.is_admitted();
+        let label = if state.can_manage {
+            "Members"
+        } else {
+            "Invite people"
+        };
+        set_text(&part("members", "span"), label);
         let servers = self.writable && state.server == self.home && state.is_admitted();
         get::<HtmlElement>("members").set_hidden(!members);
         get::<HtmlElement>("manage-servers").set_hidden(!servers);
@@ -532,31 +682,16 @@ impl Page {
             // Shown elsewhere, and changes often.
             member.remark = None;
         }
-        // Those who are here have their place already.
-        let here = |user: &[u8; 32]| {
-            let mut members = groups.iter().flat_map(|(_, members)| members);
-            members.any(|it| it.user == *user)
-        };
-        let away = state.blocked.iter().filter(|(user, _)| !here(user));
-        let away = away.map(|(user, handle)| Member {
-            name: match handle.is_empty() {
-                true => hex(&user[..4]),
-                false => handle.clone(),
-            },
-            user: *user,
-            blocked: true,
-            ..Default::default()
-        });
-        let away: Vec<_> = away.collect();
-        if !away.is_empty() {
-            groups.push(("Blocked", away));
-        }
-        if self.people == groups {
+        let people = get::<Element>("people");
+        if self.people == groups && people.has_child_nodes() {
             return;
         }
         self.people = groups;
-        let people = get::<Element>("people");
         people.set_text_content(None);
+        if self.people.is_empty() {
+            let note = "Nobody is in voice. Those who only read are not shown to anyone.";
+            append(&people, &labelled("p", "", note));
+        }
         for (name, members) in &self.people {
             let heading = format!("{name} \u{b7} {}", members.len());
             append(&people, &labelled("h2", "", &heading));
@@ -564,7 +699,9 @@ impl Page {
             for member in members {
                 let item = person(member);
                 let is_other = !member.handle.is_empty() && member.handle != state.handle;
-                let reachable = is_other && state.has_directs && !member.blocked;
+                let relation = state.contacts.relation(&member.user);
+                let accepted = member.user == state.user || relation == Relation::Contact;
+                let reachable = is_other && state.has_directs && accepted && !member.blocked;
                 if reachable && !is_direct(&state.channel) {
                     let button = create("button", "");
                     set(&button, "data-handle", &member.handle);
@@ -586,69 +723,237 @@ impl Page {
         }
     }
 
-    /// Everyone with access, for owners who look.
+    /// Whether there is anything about access to a channel that they can see.
+    fn may_manage(&self, state: &State, channel: &str) -> bool {
+        let mut listed = state.channels.iter().filter(|it| it.name == channel);
+        !channel.is_empty()
+            && state.is_admitted()
+            && (state.is_owner || listed.any(|it| it.can_invite || it.granted))
+    }
+
+    /// Who has access to the server or a channel, and who can let others in.
     fn show_roster(&mut self, state: &State) {
-        let (status, class) = match &state.roster {
-            _ if !state.is_online() => ("Not connected", ""),
-            None => ("Loading", "busy"),
-            Some(_) => ("", ""),
+        let channel = self.managed.clone();
+        let is_server = channel.is_empty();
+        let listed = state.channels.iter().find(|it| it.name == channel);
+        let (rules, can_invite) = match is_server {
+            true => (state.can_manage, state.can_invite),
+            false => {
+                let can_invite = state.is_owner || listed.is_some_and(|it| it.can_invite);
+                (state.is_owner, can_invite)
+            }
+        };
+        let is_loaded = match is_server {
+            true => state.roster.is_some(),
+            false => state.access.is_some(),
+        };
+        let (status, class) = match () {
+            () if !state.is_online() => ("Not connected", ""),
+            () if rules && !is_loaded => ("Loading", "busy"),
+            () => ("", ""),
         };
         let line = get::<Element>("roster-status");
         set_text(&line, status);
         line.set_class_name(class);
-        if self.roster == state.roster {
+        let title = match (is_server, rules) {
+            (true, true) => "Members",
+            (true, false) => "Invite people",
+            (false, _) => &channel,
+        };
+        set_text(&get("roster-title"), title);
+        let icon = if is_server { "icon users" } else { "icon hash" };
+        get::<Element>("roster-kind").set_class_name(icon);
+        let private = match &state.access {
+            Some(access) => access.private,
+            None => listed.is_some_and(|it| it.private),
+        };
+        let note = match (is_server, private) {
+            (true, _) => {
+                "An invite makes someone a member of this server. It does not put them into a \
+                 channel, open private channels, or make them your contact."
+            }
+            (false, true) => {
+                "Only owners and people who were let in can enter this channel. An invite leads \
+                 here and nowhere else."
+            }
+            (false, false) => {
+                "Every member of this server can enter this channel. An invite lets in people who \
+                 are no members, as guests of this channel only."
+            }
+        };
+        set_text(&get("roster-note"), note);
+        show_invite(state, &channel, can_invite && state.is_online());
+        let has_past = !is_server && state.is_owner;
+        get::<HtmlElement>("with-past").set_hidden(!has_past);
+        let current = self.rules().filter(|_| rules);
+        get::<HtmlElement>("rules").set_hidden(current.is_none());
+        get::<HtmlElement>("entry-rule").set_hidden(is_server);
+        let note = match is_server {
+            true => "Owners always can, and guests never.",
+            false => "Owners always can. Guests can only if you select them.",
+        };
+        set_text(&get("inviting-note"), note);
+        if let Some((private, inviting)) = &current {
+            let entry = [("Every member", "open"), ("Only people let in", "private")];
+            let entry = entry.map(|(label, value)| (label.into(), value.into()));
+            menu::fill("entry", &entry, entry[usize::from(*private)].1.as_str());
+            let choices = [
+                Inviting::Owners,
+                Inviting::Selected(Default::default()),
+                Inviting::Anyone,
+            ];
+            let choices = choices.map(|it| (it.label().to_string(), it.label().to_string()));
+            menu::fill("inviting", &choices, inviting.label());
+        }
+        let granted = listed.is_some_and(|it| it.granted);
+        get::<HtmlElement>("give-up").set_hidden(!granted);
+        get::<HtmlElement>("delete-channel").set_hidden(is_server || !state.is_owner);
+
+        let invites = state.open_invites(&self.managed);
+        let shown = (channel, state.roster.clone(), state.access.clone(), invites);
+        if self.roster.as_ref() == Some(&shown) {
             return;
         }
-        self.roster.clone_from(&state.roster);
+        let (_, roster, access, invites) = &shown;
         let lists = get::<Element>("roster-lists");
         lists.set_text_content(None);
-        let Some(roster) = &state.roster else {
-            return;
-        };
-        let section = |name: &str, count: usize| {
-            let heading = format!("{name} \u{b7} {count}");
-            append(&lists, &labelled("h2", "", &heading));
-            let list = create("ul", "plate");
-            append(&lists, &list);
-            list
-        };
-        let list = section("People with access", roster.people.len());
-        for person in &roster.people {
-            let you = if person.is_me { " (you)" } else { "" };
-            let row = entry(&format!("{}{you}", person.name), person.note());
-            row.insert_before(&avatar(&named(&person.name)), row.first_child().as_ref())
-                .expect("valid child");
-            let class = if person.present { "present" } else { "" };
-            row.set_class_name(class);
-            if !person.is_owner {
-                let button = labelled("button", "danger", "Remove");
-                set(&button, "data-user", &hex(&person.user));
-                set(&button, "data-name", &person.name);
-                set(&button, "aria-label", &format!("Remove {}", person.name));
-                append(&row, &button);
+        let members = roster.as_ref().map_or(&[][..], |it| &it.people);
+        let let_in = access.as_ref().map_or(&[][..], |it| &it.people);
+        let inviting = current.as_ref().map(|it| &it.1);
+        if is_server {
+            let candidates = |it: &Person| !it.is_owner && !it.is_guest;
+            list_people(
+                &lists,
+                "People with access",
+                members,
+                inviting,
+                candidates,
+                |_| true,
+            );
+        } else {
+            // Members can enter an open channel anyway.
+            let removable = |it: &Person| private || it.is_guest;
+            list_people(
+                &lists,
+                "People who were let in",
+                let_in,
+                None,
+                |_| false,
+                removable,
+            );
+            if let Some(Inviting::Selected(_)) = inviting {
+                let ordinary = members.iter().filter(|it| !private && !it.is_guest);
+                let mut people: Vec<_> = ordinary.filter(|it| !it.is_owner).cloned().collect();
+                for person in let_in.iter().filter(|it| !it.is_owner) {
+                    if !people.iter().any(|it| it.user == person.user) {
+                        people.push(person.clone());
+                    }
+                }
+                list_inviters(&lists, &people, inviting);
             }
-            append(&list, &row);
         }
-        if roster.invites.is_empty() {
+        list_invites(&lists, invites);
+        self.roster = Some(shown);
+    }
+
+    /// The user's contacts, and who may find or ask them.
+    fn show_contacts(&mut self, state: &State) {
+        let contacts = &state.contacts;
+        let has_account = !state.accounts.is_empty() && !state.handle.is_empty();
+        get::<HtmlElement>("book").set_hidden(!has_account);
+        get::<HtmlElement>("finding")
+            .set_hidden(!has_account || state.is_guest || !state.is_online());
+        get::<HtmlElement>("asking").set_hidden(contacts.asking.is_empty());
+        let label = if has_account { "Contacts" } else { "Home" };
+        set_text(&part("home", "span"), label);
+        set_text(&part("contacts", "h1"), label);
+        get::<HtmlInputElement>("share-status").set_checked(contacts.shares_status);
+        get::<HtmlInputElement>("discoverable").set_checked(state.discoverable);
+        let has_link = !contacts.link.is_empty();
+        get::<HtmlElement>("show-link").set_hidden(has_link);
+        for id in ["my-link", "copy-mine", "new-link", "end-link"] {
+            get::<HtmlElement>(id).set_hidden(!has_link);
+        }
+        let link = get::<HtmlInputElement>("my-link");
+        if link.value() != contacts.link {
+            link.set_value(&contacts.link);
+            set_text(&get("copy-mine"), "Copy link");
+        }
+        let problem = contacts.problem.clone().unwrap_or_default();
+        set_text(&get("contact-problem"), &problem);
+        get::<HtmlElement>("invited-by").set_hidden(contacts.invited.is_none());
+        let owner = contacts
+            .invited
+            .as_ref()
+            .map(|it| format!("@{}", it.0.handle));
+        set_text(&get("link-owner"), &owner.unwrap_or_default());
+
+        let shown = (contacts.clone(), state.blocked.clone(), state.found.clone());
+        if self.book.as_ref() == Some(&shown) {
             return;
         }
-        let list = section("Open invites", roster.invites.len());
-        let now = js_sys::Date::now() as u64;
-        for invite in &roster.invites {
-            // Enough to find it again in a message.
-            let name = invite.code.get(..8).unwrap_or(&invite.code);
-            let row = entry(&format!("Invite {name}"), &invite.note(now));
-            row.set_class_name(if invite.ends_soon(now) { "ending" } else { "" });
-            let copy = labelled("button", "", "Copy link");
-            set(&copy, "data-link", &invite.link);
-            set(&copy, "aria-label", &format!("Copy link of invite {name}"));
-            append(&row, &copy);
-            let cancel = labelled("button", "danger", "Cancel");
-            set(&cancel, "data-code", &invite.code);
-            set(&cancel, "aria-label", &format!("Cancel invite {name}"));
-            append(&row, &cancel);
-            append(&list, &row);
+        let lists = get::<Element>("contact-lists");
+        lists.set_text_content(None);
+        let list = |name: &str, people: &[Contact], note: &str, actions: &[(&str, &str, &str)]| {
+            if people.is_empty() {
+                return;
+            }
+            let list = section(&lists, name, people.len());
+            for contact in people {
+                append(&list, &contact_row(contact, note, actions));
+            }
+        };
+        let accept = ("ask", "Accept", "primary");
+        let asks = [accept, ("decline", "Decline", "")];
+        list(
+            "Requests",
+            &contacts.asking,
+            "Wants to be your contact",
+            &asks,
+        );
+        if contacts.known && contacts.people.is_empty() {
+            let note = "No contacts yet. Nobody can write to you in private until you accept them.";
+            append(&lists, &labelled("p", "", note));
         }
+        list("Contacts", &contacts.people, "", &[]);
+        let back = [("remove", "Take back", "")];
+        list("Asked", &contacts.asked, "Has not answered yet", &back);
+        let mut blocked: Vec<_> = contacts.blocked.clone();
+        for (account, handle) in &state.blocked {
+            if !blocked.iter().any(|it| it.account == *account) {
+                let handle = match handle.is_empty() {
+                    true => hex(&account[..4]),
+                    false => handle.clone(),
+                };
+                blocked.push(Contact {
+                    account: *account,
+                    handle,
+                    online: false,
+                });
+            }
+        }
+        list("Blocked", &blocked, "", &[("unblock", "Unblock", "")]);
+
+        let results = get::<Element>("found");
+        results.set_text_content(None);
+        if let Some(found) = &state.found {
+            if found.is_empty() {
+                let note = "Nobody by that name lets others find them here.";
+                append(&results, &labelled("p", "", note));
+            }
+            let list = create("ul", "");
+            for person in found {
+                let (note, actions) = match contacts.relation(&person.account) {
+                    Relation::Contact => ("Contact", &[][..]),
+                    Relation::Asked => ("Asked", &[][..]),
+                    Relation::Asking => ("Wants to be your contact", &[accept][..]),
+                    _ => ("", &[("ask", "Ask to be a contact", "")][..]),
+                };
+                append(&list, &contact_row(person, note, actions));
+            }
+            append(&results, &list);
+        }
+        self.book = Some(shown);
     }
 
     fn show_controls(&self, state: &State, voice: &State) {
@@ -678,11 +983,12 @@ impl Page {
         }
         let here = get::<HtmlButtonElement>("talk-here");
         // A conversation has its own button.
-        here.set_hidden(!elsewhere || self.phone.is_some());
+        let nowhere = state.channel.is_empty();
+        here.set_hidden(!elsewhere || self.phone.is_some() || nowhere);
         here.set_disabled(!state.is_online());
 
         let button = get::<HtmlButtonElement>("voice");
-        button.set_hidden(!voice.in_voice && self.phone.is_some());
+        button.set_hidden(!voice.in_voice && (self.phone.is_some() || nowhere));
         button.set_disabled(!voice.in_voice && !state.is_online());
         if voice.in_voice {
             label_button(&button, "danger", "hang-up", "Leave");
@@ -725,6 +1031,11 @@ impl Page {
     }
 
     pub fn erase(&mut self, erase: &Erase) {
+        if let Erase::Channel { server, channel } = erase
+            && let Some(channels) = self.channels.get_mut(server)
+        {
+            channels.retain(|it| it != channel);
+        }
         for ((server, channel), log) in &mut self.logs {
             log.erase(|entry| erase.covers(server, channel, entry));
         }
@@ -769,6 +1080,15 @@ impl Page {
                 offered.push(Action::Delete);
             }
         }
+        if chat.is_other(&matter.user) && chat.contacts.known {
+            offered.extend(match chat.contacts.relation(&matter.user) {
+                Relation::Stranger => vec![Action::Ask],
+                Relation::Asking => vec![Action::Accept],
+                Relation::Asked => vec![Action::Withdraw],
+                Relation::Contact => vec![Action::Write, Action::Remove],
+                Relation::Blocked => vec![],
+            });
+        }
         if chat.is_other(&matter.user) {
             let blocked = chat.blocked.contains_key(&matter.user);
             offered.push(Action::Report);
@@ -812,7 +1132,12 @@ impl Page {
         let length = get::<HtmlTextAreaElement>("text").value().trim().len();
         let excess = length.saturating_sub(MAX_TEXT_BYTES);
         let hint = get::<Element>("hint");
-        if excess > 0 {
+        let closed = self.chat().and_then(|it| it.closed.clone());
+        get::<HtmlTextAreaElement>("text").set_disabled(closed.is_some());
+        if let Some(why) = &closed {
+            hint.set_class_name("");
+            set_text(&hint, &format!("You can read this, but not write: {why}"));
+        } else if excess > 0 {
             hint.set_class_name("wrong");
             set_text(&hint, &format!("Too long by {excess} bytes"));
         } else {
@@ -820,7 +1145,7 @@ impl Page {
             set_text(&hint, "Markdown works. Shift+Enter starts a new line.");
         }
         let online = self.chat().is_some_and(State::is_online);
-        let ready = length > 0 && excess == 0 && online;
+        let ready = length > 0 && excess == 0 && online && closed.is_none();
         get::<HtmlButtonElement>("send").set_disabled(!ready);
         ready
     }
@@ -1048,16 +1373,24 @@ fn show_call(state: &State, voice: &State, phone: Option<&State>) {
     set(&button, "title", hint);
 }
 
-/// For owners: a link to send to others.
-fn show_invite(state: &State) {
-    let allowed = state.can_invite && state.is_online();
-    get::<HtmlButtonElement>("invite").set_disabled(!allowed);
-    get::<HtmlElement>("new-invite").set_hidden(state.invite.is_some());
-    get::<HtmlElement>("invitation").set_hidden(state.invite.is_none());
+/// What an invite to a channel leads to.
+fn show_preview(state: &State) {
+    let Some(preview) = &state.preview else {
+        return;
+    };
+    set_text(&get("preview-title"), &preview.title());
+    set_text(&get("preview-text"), &preview.explain());
+}
+
+/// A link to send to others, to the server or to this channel.
+fn show_invite(state: &State, channel: &str, allowed: bool) {
+    let invite = state.invite.as_ref().filter(|it| it.channel == channel);
+    get::<HtmlElement>("new-invite").set_hidden(!allowed || invite.is_some());
+    get::<HtmlElement>("invitation").set_hidden(invite.is_none());
     let link = get::<HtmlInputElement>("link");
-    let instructions = state.invite.as_ref().map(|it| it.instructions());
+    let instructions = invite.map(|it| it.instructions());
     set_text(&get("instructions"), &instructions.unwrap_or_default());
-    let shown = state.invite.as_ref().map_or("", |it| &it.link);
+    let shown = invite.map_or("", |it| &it.link);
     if link.value() != shown {
         link.set_value(shown);
         set_text(&get("copy"), "Copy link");
@@ -1106,6 +1439,164 @@ fn show_captions(state: &State) {
             &labelled("span", "", &format!(" {}", remark.text)),
         );
         append(&list, &caption);
+    }
+}
+
+/// A heading and a list to fill.
+fn section(lists: &Element, name: &str, count: usize) -> Element {
+    append(
+        lists,
+        &labelled("h2", "", &format!("{name} \u{b7} {count}")),
+    );
+    let list = create("ul", "plate");
+    append(lists, &list);
+    list
+}
+
+fn person_row(name: &str, note: &str) -> Element {
+    let row = entry(name, note);
+    row.insert_before(&avatar(&named(name)), row.first_child().as_ref())
+        .expect("valid child");
+    row
+}
+
+/// Lets the owner choose who can invite others.
+fn inviter(person: &Person, inviting: Option<&Inviting>) -> Option<Element> {
+    let Some(Inviting::Selected(selected)) = inviting else {
+        return None;
+    };
+    let choice = create("label", "choice");
+    let check: HtmlInputElement = create("input", "").unchecked_into();
+    check.set_type("checkbox");
+    check.set_checked(selected.contains(&person.user));
+    set(&check, "data-inviter", &hex(&person.user));
+    append(&choice, &check);
+    append(&choice, &labelled("span", "", "Can invite"));
+    set(
+        &check,
+        "aria-label",
+        &format!("{} can invite others", person.name),
+    );
+    Some(choice)
+}
+
+fn list_people(
+    lists: &Element,
+    name: &str,
+    people: &[Person],
+    inviting: Option<&Inviting>,
+    is_candidate: impl Fn(&Person) -> bool,
+    is_removable: impl Fn(&Person) -> bool,
+) {
+    if people.is_empty() {
+        return;
+    }
+    let list = section(lists, name, people.len());
+    for person in people {
+        let you = if person.is_me { " (you)" } else { "" };
+        let row = person_row(&format!("{}{you}", person.name), person.note());
+        if is_candidate(person)
+            && let Some(choice) = inviter(person, inviting)
+        {
+            append(&row, &choice);
+        }
+        if !person.is_owner && is_removable(person) {
+            let button = labelled("button", "danger", "Remove");
+            set(&button, "data-user", &hex(&person.user));
+            set(&button, "data-name", &person.name);
+            set(&button, "aria-label", &format!("Remove {}", person.name));
+            append(&row, &button);
+        }
+        append(&list, &row);
+    }
+}
+
+fn list_inviters(lists: &Element, people: &[Person], inviting: Option<&Inviting>) {
+    let list = section(lists, "Who can invite", people.len());
+    for person in people {
+        let row = person_row(&person.name, person.note());
+        if let Some(choice) = inviter(person, inviting) {
+            append(&row, &choice);
+        }
+        append(&list, &row);
+    }
+}
+
+fn list_invites(lists: &Element, invites: &[OpenInvite]) {
+    if invites.is_empty() {
+        return;
+    }
+    let list = section(lists, "Open invites", invites.len());
+    let now = js_sys::Date::now() as u64;
+    for invite in invites {
+        // Enough to find it again in a message.
+        let code = invite.code.trim_start_matches("ch-");
+        let name = code.get(..8).unwrap_or(code);
+        let row = entry(&format!("Invite {name}"), &invite.note(now));
+        row.set_class_name(if invite.ends_soon(now) { "ending" } else { "" });
+        let copy = labelled("button", "", "Copy link");
+        set(&copy, "data-link", &invite.link);
+        set(&copy, "aria-label", &format!("Copy link of invite {name}"));
+        append(&row, &copy);
+        let cancel = labelled("button", "danger", "Cancel");
+        set(&cancel, "data-code", &invite.code);
+        set(&cancel, "aria-label", &format!("Cancel invite {name}"));
+        append(&row, &cancel);
+        append(&list, &row);
+    }
+}
+
+/// With what the user can do, given as action, label and class. Contacts can be
+/// written to.
+fn contact_row(contact: &Contact, note: &str, actions: &[(&str, &str, &str)]) -> Element {
+    let name = &contact.handle;
+    let is_contact = note.is_empty() && actions.is_empty();
+    let row = person_row(name, if contact.online { "Online" } else { note });
+    row.set_class_name(if contact.online { "present" } else { "" });
+    let user = hex(&contact.account);
+    for (action, label, class) in actions {
+        let button = labelled("button", class, label);
+        set(&button, "data-action", action);
+        set(&button, "data-user", &user);
+        set(&button, "data-name", name);
+        set(&button, "aria-label", &format!("{label}: {name}"));
+        append(&row, &button);
+    }
+    if is_contact {
+        let button = create("button", "");
+        set(&button, "data-handle", name);
+        set(&button, "title", "Write in private");
+        set(
+            &button,
+            "aria-label",
+            &format!("Write to {name} in private"),
+        );
+        append(&button, &create("i", "icon message"));
+        append(&row, &button);
+        let button = actions::button(&format!("Options for {name}"));
+        set(&button, "data-user", &user);
+        set(&button, "data-name", name);
+        append(&row, &button);
+    }
+    row
+}
+
+/// The policy with this label, keeping whoever was selected.
+pub fn chosen_inviting(label: &str, before: &Inviting) -> Inviting {
+    let selected = match before {
+        Inviting::Selected(selected) => selected.clone(),
+        _ => Default::default(),
+    };
+    let choices = [Inviting::Selected(selected), Inviting::Anyone];
+    let chosen = choices.into_iter().find(|it| it.label() == label);
+    chosen.unwrap_or_default()
+}
+
+pub fn toggle_inviter(inviting: &mut Inviting, user: [u8; 32]) {
+    if let Inviting::Selected(selected) = inviting
+        && !selected.remove(&user)
+    {
+        selected.insert(user);
     }
 }
 
@@ -1381,11 +1872,15 @@ pub fn take(id: &str) -> String {
     value
 }
 
-/// For how many people the next invite is. The one after is for one again.
-pub fn take_invited() -> u32 {
+/// For how many people the next invite is, and whether it shows what was said
+/// before. The one after is for one again, without that.
+pub fn take_invited() -> (u32, bool) {
     let people = value("invited").parse().unwrap_or(1);
     get::<HtmlInputElement>("invited").set_value("1");
-    people
+    let past = get::<HtmlInputElement>("past");
+    let history = past.checked() && !get::<HtmlElement>("with-past").hidden();
+    past.set_checked(false);
+    (people, history)
 }
 
 /// Offers these microphones, given as name and device id.

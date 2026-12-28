@@ -183,6 +183,34 @@ fn proof_through(
     })
 }
 
+/// What the account service says of contacts, by the first byte of their
+/// accounts.
+fn consent(issuer: &Issuer, url: &str, accounts: &[u8]) -> Vec<u8> {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let issued_ms = now.unwrap().as_millis() as u64;
+    let consent = pb::Consent {
+        accounts: accounts.iter().map(|it| vec![*it; 32].into()).collect(),
+        server: pb::address(url).unwrap(),
+        issued_ms,
+        expires_ms: issued_ms + 180_000,
+    };
+    issuer.seal(pb::CONSENT, &consent.encode_to_vec())
+}
+
+fn open_with(people: &[&str], consent: Vec<u8>) -> Body {
+    Body::DirectOpen(pb::DirectOpen {
+        people: people.iter().map(|it| it.to_string()).collect(),
+        consent: consent.into(),
+    })
+}
+
+fn invite(people: u32) -> Body {
+    Body::InviteCreate(pb::InviteCreate {
+        people,
+        ..Default::default()
+    })
+}
+
 fn subscribe(scope: &str) -> Body {
     let (scope, kinds) = (scope.into(), vec![]);
     Body::Subscribe(pb::Subscribe { scope, kinds })
@@ -220,6 +248,9 @@ async fn voice_keys_follow_membership_and_shares_have_one_recipient() {
     let mut eve = Client::join(&url, "other").await;
     assert_ne!(ann.voice_id, 0);
     assert_ne!(ann.voice_id, bob.voice_id);
+    for client in [&mut ann, &mut bob] {
+        client.request(publish_voice("room", "main")).await.unwrap();
+    }
     let key = pb::VoiceKey {
         scope: "room".into(),
         participant_id: ann.id.clone(),
@@ -266,14 +297,17 @@ async fn voice_keys_follow_membership_and_shares_have_one_recipient() {
         sealed: vec![4; 96].into(),
         signature: vec![5; 64].into(),
     };
-    assert_eq!(
-        ann.request(Body::VoiceShare(share.clone()))
-            .await
-            .unwrap_err(),
-        "not_in_scope"
-    );
+    // Nobody learns whether she only reads along.
+    ann.request(Body::VoiceShare(share.clone())).await.unwrap();
     eve.send(subscribe("room")).await;
     assert_eq!(receive(&mut eve).await, key);
+    ann.request(Body::VoiceShare(share.clone())).await.unwrap();
+    eve.send(publish_voice("room", "main")).await;
+    eve.until(|body| {
+        assert!(!matches!(body, Body::VoiceShare(_)));
+        matches!(body, Body::Ack(_)).then_some(())
+    })
+    .await;
     assert_eq!(
         bob.request(Body::VoiceShare(share.clone()))
             .await
@@ -345,30 +379,51 @@ async fn text_stays_within_its_scope() {
 
     // The first text Carol sees is her own, so "hello" never reached her.
     let refused = carol.request(text("lobby", "intrusion")).await;
-    assert_eq!(refused, Err("not_in_scope".into()));
+    assert_eq!(refused, Err("not_subscribed".into()));
     carol.send(text("other", "mine")).await;
     assert_eq!(carol.text().await.text, "mine");
 }
 
 #[tokio::test]
-async fn members_learn_who_is_there_and_who_leaves() {
+async fn only_people_in_voice_are_seen() {
     let url = start(Config::default()).await;
     let identity = Identity::generate().unwrap();
     let mut alice = Client::login(&url, &identity).await;
     alice.request(subscribe("lobby")).await.unwrap();
     let mut bob = Client::login(&url, &Identity::generate().unwrap()).await;
+    let quiet = async |client: &mut Client| {
+        client
+            .until(|body| {
+                assert!(!matches!(body, Body::PresenceEvent(_)), "{body:?}");
+                matches!(body, Body::TextEvent(_)).then_some(())
+            })
+            .await;
+    };
     bob.send(subscribe("lobby")).await;
+    bob.send(text("lobby", "hi")).await;
+    quiet(&mut bob).await;
+    quiet(&mut alice).await;
 
+    alice.request(publish_voice("lobby", "a")).await.unwrap();
     let seen = bob.presence().await;
     assert_eq!((&seen.participant_id, seen.present), (&alice.id, true));
     assert_eq!(seen.user.as_ref(), identity.public_key());
-
+    bob.request(publish_voice("lobby", "b")).await.unwrap();
     let joined = alice.presence().await;
     assert_eq!((&joined.participant_id, joined.present), (&bob.id, true));
-    let bob_id = bob.id.clone();
-    drop(bob);
-    let left = alice.presence().await;
-    assert_eq!((left.participant_id, left.present), (bob_id, false));
+
+    // They still read, but nobody learns that.
+    let stream_id = "a".into();
+    alice
+        .request(Body::VoiceStop(pb::VoiceStop { stream_id }))
+        .await
+        .unwrap();
+    let left = bob.presence().await;
+    assert_eq!((&left.participant_id, left.present), (&alice.id, false));
+    drop(alice);
+    let mut carol = Client::join(&url, "lobby").await;
+    carol.request(text("lobby", "hello")).await.unwrap();
+    quiet(&mut bob).await;
 }
 
 #[tokio::test]
@@ -405,6 +460,12 @@ async fn signals_need_a_shared_scope_and_name_their_real_sender() {
     let mut bob = Client::join(&url, "lobby").await;
     let carol = Client::join(&url, "other").await;
 
+    let refused = alice.request(offer(&bob.id)).await;
+    assert_eq!(refused, Err("not_in_scope".into()), "he only reads");
+    for client in [&mut alice, &mut bob] {
+        let voice = publish_voice("lobby", "main");
+        client.request(voice).await.unwrap();
+    }
     alice.request(offer(&bob.id)).await.unwrap();
     let signal = bob.until(|body| match body {
         Body::RtcSignal(signal) => Some(signal),
@@ -591,7 +652,8 @@ async fn floods_are_limited() {
 async fn a_client_that_stops_reading_is_disconnected() {
     let url = start(Config::default()).await;
     let mut watcher = Client::join(&url, "lobby").await;
-    let stuck = Client::join(&url, "lobby").await;
+    let mut stuck = Client::join(&url, "lobby").await;
+    stuck.request(publish_voice("lobby", "a")).await.unwrap();
 
     for _ in 0..30 {
         let url = url.clone();
@@ -979,6 +1041,7 @@ async fn aliases_reach_newcomers_and_those_already_here() {
     let mut ann = Client::login(&url, &Identity::generate().unwrap()).await;
     ann.request(profile("Ann")).await.unwrap();
     ann.request(subscribe("lobby")).await.unwrap();
+    ann.request(publish_voice("lobby", "a")).await.unwrap();
 
     let mut bob = Client::login(&url, &Identity::generate().unwrap()).await;
     bob.send(subscribe("lobby")).await;
@@ -1002,9 +1065,8 @@ async fn owners_invite_one_person_at_a_time() {
         ..Config::default()
     };
     let url = start(config().await).await;
-    let invite = || Body::InviteCreate(pb::InviteCreate { people: 0 });
     let mut host = Client::login(&url, &owner).await;
-    host.send(invite()).await;
+    host.send(invite(0)).await;
     let code = host
         .until(|body| match body {
             Body::Invite(invite) => Some(invite.code),
@@ -1024,7 +1086,7 @@ async fn owners_invite_one_person_at_a_time() {
         client.send(Body::AuthProof(proof)).await;
         match client.next().await {
             Some(Body::SessionReady(ready)) => {
-                assert!(!ready.can_invite);
+                assert!(!ready.can_manage);
                 Ok(client)
             }
             Some(Body::Error(error)) => Err(error.code),
@@ -1035,7 +1097,7 @@ async fn owners_invite_one_person_at_a_time() {
     let refused = attempt(&url, &guest, "").await.err();
     assert_eq!(refused.unwrap(), "invite_required");
     let mut client = attempt(&url, &guest, &code).await.ok().unwrap();
-    assert_eq!(client.request(invite()).await.unwrap_err(), "not_allowed");
+    assert_eq!(client.request(invite(0)).await.unwrap_err(), "not_allowed");
     let refused = attempt(&url, &stranger, &code).await.err();
     assert_eq!(refused.unwrap(), "invalid_invite");
 
@@ -1076,11 +1138,11 @@ async fn owners_invite_one_person_at_a_time() {
             .await;
         list
     };
-    host.request(invite()).await.unwrap();
+    host.request(invite(0)).await.unwrap();
     let listed = members(&mut host).await;
     let is_guest = |it: &pb::ServerMember| it.user == guest.public_key().to_vec();
     assert_eq!(listed.members.len(), 2);
-    assert!(listed.members[0].owner && !listed.members[0].present);
+    assert!(listed.members[0].owner && !listed.members[1].guest);
     assert!(is_guest(&listed.members[1]) && listed.members[1].alias == "Guest");
     let code_2 = listed.invites[0].code.clone();
     let cancel = || {
@@ -1095,8 +1157,7 @@ async fn owners_invite_one_person_at_a_time() {
     assert_eq!(refused.unwrap(), "invalid_invite");
 
     // One for two people.
-    let two = Body::InviteCreate(pb::InviteCreate { people: 2 });
-    host.request(two).await.unwrap();
+    host.request(invite(2)).await.unwrap();
     let listed = members(&mut host).await.invites;
     assert_eq!((listed.len(), listed[0].people), (1, 2));
     let code_3 = listed[0].code.clone();
@@ -1108,8 +1169,7 @@ async fn owners_invite_one_person_at_a_time() {
     let another = Identity::generate().unwrap();
     attempt(&url, &another, &code_3).await.ok().unwrap();
     assert!(members(&mut host).await.invites.is_empty());
-    let many = Body::InviteCreate(pb::InviteCreate { people: 101 });
-    assert_eq!(host.request(many).await.unwrap_err(), "no_invite");
+    assert_eq!(host.request(invite(101)).await.unwrap_err(), "no_invite");
 
     // Members stay members after a restart, with or without the spent code.
     let url = start(config().await).await;
@@ -1301,10 +1361,7 @@ async fn people_write_to_each_other_and_mention_each_other() {
         };
         (client, ready)
     };
-    let open = |people: &[&str]| {
-        let people = people.iter().map(|it| it.to_string()).collect();
-        Body::DirectOpen(pb::DirectOpen { people })
-    };
+    let open = |people: &[&str]| open_with(people, vec![]);
     let acked = async |client: &mut Client| {
         client
             .until(|body| matches!(body, Body::Ack(_)).then_some(()))
@@ -1344,15 +1401,24 @@ async fn people_write_to_each_other_and_mention_each_other() {
     let refused = nameless.request(open(&["Ann"])).await.unwrap_err();
     assert_eq!(refused, "no_handle");
     for (people, code) in [
-        (&["Zoe"][..], "unknown_person"),
-        (&["Bob/claude"], "unknown_person"),
+        (&["Zoe"][..], "contact_required"),
+        (&["Bob"], "contact_required"),
+        (&["Bob/claude"], "contact_required"),
+        (&["Ann/claude"], "unknown_person"),
         (&["Ann"], "nobody_else"),
         (&["Bob"; 10], "too_many_people"),
     ] {
         assert_eq!(ann.request(open(people)).await.unwrap_err(), code);
     }
 
-    ann.send(open(&["bob"])).await;
+    let elsewhere = consent(&issuer, "wss://elsewhere.example", &[1, 2]);
+    let forged = consent(&Issuer::from_seed([6; 32]), &url, &[1, 2]);
+    for useless in [elsewhere, forged, consent(&issuer, &url, &[1, 2, 3])] {
+        let refused = ann.request(open_with(&["Bob"], useless)).await;
+        assert_eq!(refused.unwrap_err(), "contact_required");
+    }
+    let accepted = consent(&issuer, &url, &[1, 2]);
+    ann.send(open_with(&["bob"], accepted)).await;
     let talk = direct(&mut ann).await;
     acked(&mut ann).await;
     let handles: Vec<_> = talk.people.iter().map(|it| &*it.handle).collect();
@@ -1366,7 +1432,7 @@ async fn people_write_to_each_other_and_mention_each_other() {
     );
     assert_eq!(
         eve.request(text(scope, "hi")).await.unwrap_err(),
-        "not_in_scope"
+        "not_subscribed"
     );
     assert_eq!(
         eve.request(subscribe(&bob_ready.inbox)).await.unwrap_err(),
@@ -1521,16 +1587,21 @@ async fn people_write_to_each_other_and_mention_each_other() {
     };
     bob.request(Body::KeepPublish(forget)).await.unwrap();
     assert!(history(&mut bob, scope).await.is_empty());
-    assert_eq!(
-        bob.request(Body::SealedText(sealed(scope, &[])))
-            .await
-            .unwrap_err(),
-        "keep_changed"
-    );
+    // The server has restarted since they last showed that they are contacts.
+    let refused = bob.request(Body::SealedText(sealed(scope, &[]))).await;
+    assert_eq!(refused.unwrap_err(), "contact_required");
+    let renewed = Body::DirectConsent(pb::DirectConsent {
+        scope: scope.into(),
+        consent: consent(&issuer, &url, &[1, 2]).into(),
+    });
+    bob.request(renewed).await.unwrap();
+    let refused = bob.request(Body::SealedText(sealed(scope, &[]))).await;
+    assert_eq!(refused.unwrap_err(), "keep_changed");
 
     let (mut ann, _) = login(&url, 1, "Ann").await;
     let (mut eve, _) = login(&url, 3, "Eve").await;
-    bob.send(open(&["Ann", "Eve"])).await;
+    let accepted = consent(&issuer, &url, &[1, 2, 3]);
+    bob.send(open_with(&["Ann", "Eve"], accepted)).await;
     let group = direct(&mut bob).await;
     acked(&mut bob).await;
     assert_eq!(group.people.len(), 3);
@@ -1889,7 +1960,7 @@ async fn agents_read_write_and_listen() {
     assert_eq!((&*heard.handle, &*heard.text), ("Ann/scout", "hi @Ann"));
     assert_eq!(heard.user, vec![1; 32]);
 
-    // While it listens, it is there, and hears what nobody keeps.
+    // While it listens, it hears what nobody keeps.
     let hidden = format!("beamspeak://directs/{}", "ab".repeat(32));
     let mentions = "beamspeak://mentions";
     let wanted = [
@@ -1908,8 +1979,7 @@ async fn agents_read_write_and_listen() {
         honored["resourceSubscriptions"],
         json!([lobby, mentions, "beamspeak://directs"])
     );
-    let arrival = ann.presence().await;
-    assert_eq!((&*arrival.handle, arrival.present), ("Ann/scout", true));
+    ann.request(publish_voice("lobby", "a")).await.unwrap();
     ann.send(text("lobby", "hello @Ann/scout")).await;
     let mut updates = [events.update().await, events.update().await];
     updates.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1921,15 +1991,21 @@ async fn agents_read_write_and_listen() {
     );
     assert_eq!(mention["in"], lobby);
     let content = scout.read(lobby).await;
-    assert_eq!(content["present"], json!(["@Ann", "@Ann/scout"]));
+    assert_eq!(content["present"], json!(["@Ann"]), "readers stay quiet");
     assert_eq!(content["messages"].as_array().unwrap().len(), 1);
     assert_eq!(
         scout.read(mentions).await["messages"][0]["text"],
         "hello @Ann/scout"
     );
 
-    // Agents of different people write to each other.
+    // Agents write to other people only once those have written to them.
     let written = json!({ "to": ["@Ann/scout", "Ann"], "text": "psst" });
+    let early = helper.call("send_direct", written.clone()).await;
+    let refused = "you can only do that with contacts who also use this server";
+    assert_eq!(early.unwrap_err(), refused);
+    let accepted = consent(&issuer, &url, &[1, 2]);
+    let people = ["Ann/scout", "Bob/helper"];
+    ann.request(open_with(&people, accepted)).await.unwrap();
     let talk = helper.call("send_direct", written).await.unwrap();
     let list = events.next().await;
     assert_eq!(list["method"], "notifications/resources/list_changed");
@@ -1960,7 +2036,7 @@ async fn agents_read_write_and_listen() {
     let nobody = json!({ "to": ["@Zoe"], "text": "hi" });
     assert_eq!(
         scout.call("send_direct", nobody).await.unwrap_err(),
-        "nobody here goes by @Zoe"
+        refused
     );
     let sneaky = json!({ "channel": "direct/ab", "text": "hi" });
     assert!(scout.call("send_message", sneaky).await.is_err());
@@ -2062,10 +2138,13 @@ async fn events_wake_agents() {
     say(&ann, "hm").await;
     say(&bob, "public").await;
     assert_eq!(channel.event("event").await["data"]["text"], "public");
-    let written = json!({ "to": ["@Bob/helper"], "text": "own" });
+    let other = Agent::new(&issuer, &url, 1, "Ann", "other", 60);
+    other.read("beamspeak://me").await;
+    let written = json!({ "to": ["@Ann/other"], "text": "own" });
     ann.call("send_direct", written).await.unwrap();
     let written = json!({ "to": ["@Ann/scout"], "text": "psst" });
-    let talk = bob.call("send_direct", written).await.unwrap();
+    assert!(bob.call("send_direct", written.clone()).await.is_err());
+    let talk = other.call("send_direct", written).await.unwrap();
     let event = directs.event("event").await;
     assert_eq!(
         (&event["data"]["text"], &event["data"]["in"]),
@@ -2145,8 +2224,7 @@ async fn an_agent_leaves_the_tower_when_its_person_is_removed() {
         client
     };
     let mut ann = enter(1, "Ann", String::new()).await;
-    ann.send(Body::InviteCreate(pb::InviteCreate { people: 1 }))
-        .await;
+    ann.send(invite(1)).await;
     let code = ann
         .until(|body| match body {
             Body::Invite(invite) => Some(invite.code),
@@ -2293,6 +2371,7 @@ async fn agents_walk_around_in_the_tower() {
 
     // They hear each other, and so does someone in the lobby without 3D.
     ann.request(subscribe("lobby")).await.unwrap();
+    ann.request(publish_voice("lobby", "a")).await.unwrap();
     let said = scout.call("say_nearby", json!({ "text": "hello" })).await;
     assert_eq!(said.unwrap(), around);
     let mut scopes = Vec::new();
@@ -2356,7 +2435,71 @@ struct Person {
     user: [u8; 32],
 }
 
+/// The error code, and what the invite was for.
+type TurnedAway = (String, Option<pb::InvitePreview>);
+
 impl Person {
+    /// With an invite, which may have been accepted already.
+    async fn enter(
+        issuer: &Issuer,
+        url: &str,
+        (account, name): (u8, &str),
+        invite: &str,
+        accept_invite: bool,
+    ) -> Result<(Self, pb::ChannelList), TurnedAway> {
+        let identity = Identity::generate().unwrap();
+        let expires = SystemTime::now() + Duration::from_secs(60);
+        let user = [account; 32];
+        let pass = issuer.issue(identity.public_key(), Some((user, name)), &[url], expires);
+        let mut client = Client::connect(url).await;
+        let hello = client.hello(&identity).await;
+        let Body::AuthProof(proof) = proof_with_pass(url, &identity, &hello, &pass) else {
+            unreachable!()
+        };
+        let proof = pb::AuthProof {
+            invite: invite.into(),
+            accept_invite,
+            ..proof
+        };
+        client.send(Body::AuthProof(proof)).await;
+        let mut preview = None;
+        let list = client.until(|body| match body {
+            Body::InvitePreview(it) => {
+                preview = Some(it);
+                None
+            }
+            Body::Error(error) => Some(Err(error.code)),
+            Body::ChannelList(list) => Some(Ok(list)),
+            _ => None,
+        });
+        match list.await {
+            Ok(list) => Ok((Self { client, user }, list)),
+            Err(code) => Err((code, preview)),
+        }
+    }
+
+    async fn channels(&mut self) -> pb::ChannelList {
+        let next = self.client.until(|body| match body {
+            Body::ChannelList(list) => Some(list),
+            _ => None,
+        });
+        next.await
+    }
+
+    /// Opens the conversation and enters it.
+    async fn writes_to(&mut self, people: &[&str], consent: Vec<u8>) -> String {
+        self.client.send(open_with(people, consent)).await;
+        let direct = self.client.until(|body| match body {
+            Body::Direct(direct) => Some(Ok(direct.scope)),
+            Body::Error(error) => Some(Err(error.code)),
+            _ => None,
+        });
+        let scope = direct.await.unwrap();
+        self.acked().await;
+        self.client.request(subscribe(&scope)).await.unwrap();
+        scope
+    }
+
     async fn arrive(issuer: &Issuer, url: &str, account: u8, name: &str) -> Self {
         let identity = Identity::generate().unwrap();
         let expires = SystemTime::now() + Duration::from_secs(60);
@@ -2447,11 +2590,8 @@ async fn a_renewed_name_reaches_the_conversation_and_the_call() {
     let Some(Body::SessionReady(ready)) = ann.next().await else {
         panic!()
     };
-    ann.request(Body::DirectOpen(pb::DirectOpen {
-        people: vec!["Bob".into()],
-    }))
-    .await
-    .unwrap();
+    let accepted = consent(&issuer, &url, &[1, 2]);
+    ann.request(open_with(&["Bob"], accepted)).await.unwrap();
     let room = bob
         .client
         .until(|body| match body {
@@ -2589,10 +2729,7 @@ async fn people_erase_report_and_block() {
     let refused = owner.client.request(erase(&told.scope, told.number)).await;
     assert_eq!(refused.unwrap_err(), "not_allowed");
 
-    let open = |name: &str| {
-        let people = vec![name.to_string()];
-        Body::DirectOpen(pb::DirectOpen { people })
-    };
+    let open = |name: &str| open_with(&[name], consent(&issuer, &url, &[2, 3]));
     assert_eq!(ann.blocks(bob.user, true).await, ["Bob"]);
     let itself = Body::Block(pb::Block {
         user: ann.user.to_vec().into(),
@@ -2600,7 +2737,7 @@ async fn people_erase_report_and_block() {
     });
     assert_eq!(ann.client.request(itself).await.unwrap_err(), "not_allowed");
     let refused = bob.client.request(open("Ann")).await;
-    assert_eq!(refused.unwrap_err(), "unknown_person");
+    assert_eq!(refused.unwrap_err(), "contact_required");
     bob.client.request(text("lobby", "@Ann?")).await.unwrap();
     assert_eq!(ann.hears().await.scope, "lobby");
     // Also on another device, and nothing came by way of the mention.
@@ -2720,4 +2857,428 @@ async fn deleted_accounts_leave_nothing_behind() {
     let left = ann.history("lobby").await;
     let left: Vec<_> = left.iter().map(|it| (it.erased, &*it.text)).collect();
     assert_eq!(left, [(true, ""), (false, "I will, @Bob")]);
+}
+
+/// By owner 1, for a server that needs invites.
+async fn start_for_members(issuer: &Issuer, store: Store, members: &[u8]) -> String {
+    let lines = members.iter();
+    let lines = lines.map(|it| format!("member {}\n", format!("{it:02x}").repeat(32)));
+    let lines: String = lines.collect();
+    let members = Members::open(store.clone(), &lines).await.unwrap();
+    start(Config {
+        members: Some(Arc::new(members)),
+        owners: [[1; 32]].into(),
+        ..with_agents(issuer, store)
+    })
+    .await
+}
+
+fn names(list: &pb::ChannelList) -> Vec<&str> {
+    list.channels.iter().map(|it| &*it.name).collect()
+}
+
+#[tokio::test]
+async fn a_guest_sees_only_the_channel_that_they_were_let_into() {
+    let issuer = Issuer::from_seed([5; 32]);
+    let url = start_for_members(&issuer, Store::memory().unwrap(), &[2]).await;
+    let (mut owner, _) = Person::enter(&issuer, &url, (1, "Olga"), "", false)
+        .await
+        .unwrap();
+    let (mut ann, list) = Person::enter(&issuer, &url, (2, "Ann"), "", false)
+        .await
+        .unwrap();
+    assert_eq!(names(&list), ["lobby"]);
+    assert!(!list.is_guest && !list.can_invite);
+
+    let set = |name: &str, private, who: pb::Inviting| {
+        let inviting = pb::InvitePolicy {
+            who: who.into(),
+            selected: vec![],
+        };
+        Body::ChannelSet(pb::ChannelSet {
+            name: name.into(),
+            private,
+            inviting: Some(inviting),
+            remove: false,
+        })
+    };
+    // Of the tower, so everyone hears it.
+    let refused = owner.client.request(set("lobby", true, Default::default()));
+    assert_eq!(refused.await.unwrap_err(), "not_allowed");
+    let refused = ann.client.request(set("den", true, Default::default()));
+    assert_eq!(refused.await.unwrap_err(), "not_allowed");
+    let den = set("den", true, Default::default());
+    owner.client.request(den).await.unwrap();
+    assert_eq!(names(&ann.channels().await), ["lobby"]);
+    let refused = ann.client.request(subscribe("den")).await;
+    assert_eq!(refused.unwrap_err(), "not_allowed");
+    owner.client.request(subscribe("den")).await.unwrap();
+    owner.client.request(keep_in("den")).await.unwrap();
+    let before = "before, @Ann and @Eve";
+    owner.client.request(text("den", before)).await.unwrap();
+
+    let make = async |person: &mut Person, history| {
+        let request = pb::InviteCreate {
+            people: 1,
+            channel: "den".into(),
+            history,
+        };
+        person.client.send(Body::InviteCreate(request)).await;
+        let made = person.client.until(|body| match body {
+            Body::Invite(invite) => Some(Ok(invite)),
+            Body::Error(error) => Some(Err(error.code)),
+            _ => None,
+        });
+        let made = made.await;
+        if made.is_ok() {
+            person.acked().await;
+        }
+        made
+    };
+    let refused = make(&mut ann, false).await.unwrap_err();
+    assert_eq!(refused, "no_invite");
+    let code = make(&mut owner, false).await.unwrap().code;
+
+    // Nothing happens before they have seen what it is for.
+    let eve = (3, "Eve");
+    let enter = async |code: &str, accept| Person::enter(&issuer, &url, eve, code, accept).await;
+    let (refused, preview) = enter(&code, false).await.err().unwrap();
+    let preview = preview.unwrap();
+    assert_eq!((&*refused, &*preview.channel), ("confirm_invite", "den"));
+    assert!(preview.guest && !preview.history);
+    assert_eq!(enter("", false).await.err().unwrap().0, "invite_required");
+    let (mut guest, list) = enter(&code, true).await.unwrap();
+    assert_eq!(names(&list), ["den"]);
+    assert!(list.is_guest && list.channels[0].granted && list.channels[0].private);
+    guest.client.request(subscribe("den")).await.unwrap();
+    assert!(guest.history("den").await.is_empty());
+    owner.client.request(text("den", "after")).await.unwrap();
+    assert_eq!(guest.hears().await.text, "after");
+    let seen = guest.history("den").await;
+    assert_eq!((seen.len(), &*seen[0].text), (1, "after"));
+    let search = Body::PeopleSearch(pb::PeopleSearch { text: "ann".into() });
+    for (body, code) in [
+        (subscribe("lobby"), "not_allowed"),
+        (subscribe("new"), "not_allowed"),
+        (Body::MembersRequest(pb::MembersRequest {}), "not_allowed"),
+        (invite(1), "not_allowed"),
+        (search, "not_allowed"),
+    ] {
+        assert_eq!(guest.client.request(body).await.unwrap_err(), code);
+    }
+    // A mention tells nobody outside.
+    guest.client.request(text("den", "@Ann?")).await.unwrap();
+    owner
+        .client
+        .request(text("lobby", "hi @Ann @Eve"))
+        .await
+        .unwrap_err();
+    owner.client.request(subscribe("lobby")).await.unwrap();
+    owner
+        .client
+        .request(text("lobby", "hi @Ann @Eve"))
+        .await
+        .unwrap();
+    assert_eq!(ann.hears().await.text, "hi @Ann @Eve");
+
+    // An owner can show a member everything, whom that costs nothing else.
+    let code = make(&mut owner, true).await.unwrap().code;
+    let look = Body::InviteLook(pb::InviteLook { code: code.clone() });
+    ann.client.send(look).await;
+    let preview = ann.client.until(|body| match body {
+        Body::InvitePreview(preview) => Some(preview),
+        _ => None,
+    });
+    let preview = preview.await;
+    assert!(preview.history && !preview.guest);
+    let accept = Body::InviteAccept(pb::InviteAccept { code });
+    ann.client.send(accept.clone()).await;
+    let list = ann
+        .client
+        .until(|body| match body {
+            Body::ChannelList(list) if names(&list) == ["lobby", "den"] => Some(list),
+            _ => None,
+        })
+        .await;
+    assert!(!list.is_guest && !list.channels[0].granted);
+    ann.acked().await;
+    let again = guest.client.request(accept).await;
+    assert_eq!(again.unwrap_err(), "invalid_invite", "it was for one");
+    ann.client.request(subscribe("den")).await.unwrap();
+    let texts: Vec<_> = ann.history("den").await;
+    let texts: Vec<_> = texts.iter().map(|it| &*it.text).collect();
+    assert_eq!(texts, [before, "after", "@Ann?"]);
+
+    let access = Body::ChannelAccessRequest(pb::ChannelAccessRequest { name: "den".into() });
+    let refused = ann.client.request(access.clone()).await;
+    assert_eq!(refused.unwrap_err(), "not_allowed");
+    owner.client.send(access).await;
+    let access = owner.client.until(|body| match body {
+        Body::ChannelAccess(access) => Some(access),
+        _ => None,
+    });
+    let access = access.await;
+    let people = access.people.iter();
+    let people: Vec<_> = people.map(|it| (&*it.handle, it.guest)).collect();
+    assert_eq!(people, [("Ann", false), ("Eve", true)]);
+    assert!(access.private && access.invites.is_empty());
+
+    // Members with that right can invite, but not show what was said before.
+    let anyone = set("den", true, pb::Inviting::Anyone);
+    owner.client.request(anyone).await.unwrap();
+    assert!(make(&mut ann, true).await.is_err());
+    let code = make(&mut ann, false).await.unwrap().code;
+
+    // Giving up access is up to them, and taking it back up to the owner.
+    let revoke = |user: &[u8]| {
+        Body::ChannelRevoke(pb::ChannelRevoke {
+            name: "den".into(),
+            user: user.to_vec().into(),
+        })
+    };
+    let refused = ann.client.request(revoke(&[3; 32])).await;
+    assert_eq!(refused.unwrap_err(), "not_allowed");
+    let gone = async |person: &mut Person| {
+        let gone = person.client.until(|body| match body {
+            Body::ChannelGone(gone) => Some(gone.scope),
+            _ => None,
+        });
+        assert_eq!(gone.await, "den");
+    };
+    ann.client.send(revoke(b"")).await;
+    gone(&mut ann).await;
+    ann.acked().await;
+    let refused = ann.client.request(text("den", "still here?")).await;
+    assert_eq!(refused.unwrap_err(), "not_subscribed");
+    let refused = guest.client.request(text("den", "one more")).await;
+    refused.unwrap();
+    owner.client.request(revoke(&[3; 32])).await.unwrap();
+    gone(&mut guest).await;
+    guest.client.assert_thrown_out("removed").await;
+    // With the right of its maker gone, so is the invite.
+    assert_eq!(enter(&code, true).await.err().unwrap().0, "invalid_invite");
+}
+
+#[tokio::test]
+async fn members_invite_to_the_server_if_the_owner_lets_them() {
+    let issuer = Issuer::from_seed([5; 32]);
+    let url = start_for_members(&issuer, Store::memory().unwrap(), &[2]).await;
+    let enter = async |who, code: &str| Person::enter(&issuer, &url, who, code, false).await;
+    let (mut owner, list) = enter((1, "Olga"), "").await.unwrap();
+    assert!(list.can_invite);
+    let (mut ann, _) = enter((2, "Ann"), "").await.unwrap();
+    let let_in = |who: pb::Inviting, selected: &[[u8; 32]]| {
+        let selected = selected.iter().map(|it| it.to_vec().into()).collect();
+        let who = who.into();
+        let policy = Some(pb::InvitePolicy { who, selected });
+        Body::InvitePolicySet(pb::InvitePolicySet { policy })
+    };
+    let everyone = let_in(pb::Inviting::Anyone, &[]);
+    let refused = ann.client.request(everyone.clone()).await;
+    assert_eq!(refused.unwrap_err(), "not_allowed");
+    owner.client.request(everyone).await.unwrap();
+    assert!(ann.channels().await.can_invite);
+    let code = async |person: &mut Person| {
+        person.client.send(invite(1)).await;
+        let made = person.client.until(|body| match body {
+            Body::Invite(invite) => Some(invite.code),
+            _ => None,
+        });
+        let code = made.await;
+        person.acked().await;
+        code
+    };
+    let first = code(&mut ann).await;
+    let second = code(&mut ann).await;
+    let (_bob, list) = enter((3, "Bob"), &first).await.unwrap();
+    assert!(!list.is_guest);
+    // She sees which of hers are open, and no others.
+    let codes = |list: &pb::ChannelList| -> Vec<String> {
+        list.invites.iter().map(|it| it.code.clone()).collect()
+    };
+    let only = async |person: &mut Person, open: &[&String]| {
+        let same = person.client.until(|body| match body {
+            Body::ChannelList(list) => codes(&list).iter().eq(open.iter().copied()).then_some(()),
+            _ => None,
+        });
+        same.await;
+    };
+    only(&mut ann, &[&second]).await;
+    code(&mut owner).await;
+    // It lasts as long as her right to invite.
+    let only_bob = let_in(pb::Inviting::Selected, &[[3; 32]]);
+    owner.client.request(only_bob).await.unwrap();
+    while ann.channels().await.can_invite {}
+    assert_eq!(
+        ann.client.request(invite(1)).await.unwrap_err(),
+        "not_allowed"
+    );
+    let refused = enter((4, "Eve"), &second).await.err().unwrap();
+    assert_eq!(refused.0, "invalid_invite");
+    let cancel = Body::InviteCancel(pb::InviteCancel { code: second });
+    ann.client.send(cancel).await;
+    only(&mut ann, &[]).await;
+}
+
+#[tokio::test]
+async fn no_other_link_brings_back_whom_the_owner_removed() {
+    let issuer = Issuer::from_seed([5; 32]);
+    let url = start_for_members(&issuer, Store::memory().unwrap(), &[2, 3]).await;
+    let enter = async |who, code: &str| Person::enter(&issuer, &url, who, code, true).await;
+    let (mut owner, _) = enter((1, "Olga"), "").await.unwrap();
+    let (mut ann, _) = enter((2, "Ann"), "").await.unwrap();
+    let (mut bob, _) = enter((3, "Bob"), "").await.unwrap();
+    let set = |remove| {
+        Body::ChannelSet(pb::ChannelSet {
+            name: "cafe".into(),
+            remove,
+            ..Default::default()
+        })
+    };
+    owner.client.request(set(false)).await.unwrap();
+    let mut make = async |channel: &str| {
+        let request = pb::InviteCreate {
+            people: 9,
+            channel: channel.into(),
+            ..Default::default()
+        };
+        owner.client.send(Body::InviteCreate(request)).await;
+        let made = owner.client.until(|body| match body {
+            Body::Invite(invite) => Some(invite.code),
+            _ => None,
+        });
+        made.await
+    };
+    let (to_server, to_cafe, dead) = (make("").await, make("cafe").await, make("").await);
+
+    // Members can enter an open channel with or without it.
+    let accept = Body::InviteAccept(pb::InviteAccept {
+        code: to_cafe.clone(),
+    });
+    bob.client.request(accept).await.unwrap();
+    let (_, list) = enter((3, "Bob"), "").await.unwrap();
+    assert_eq!(names(&list), ["lobby", "cafe"]);
+    assert!(list.channels.iter().all(|it| !it.granted));
+
+    let remove = |user: u8| {
+        let user = vec![user; 32].into();
+        Body::MemberRemove(pb::MemberRemove { user })
+    };
+    owner.client.request(remove(2)).await.unwrap();
+    ann.client.assert_thrown_out("removed").await;
+    let refused = enter((2, "Ann"), &to_cafe).await.err().unwrap();
+    assert_eq!(refused.0, "invalid_invite");
+
+    let (mut eve, list) = enter((4, "Eve"), &to_cafe).await.unwrap();
+    assert!(list.is_guest && list.channels[0].granted);
+    // An invite that no longer works costs a guest nothing.
+    let cancel = Body::InviteCancel(pb::InviteCancel { code: dead.clone() });
+    owner.client.request(cancel).await.unwrap();
+    let (mut again, list) = enter((4, "Eve"), &dead).await.unwrap();
+    assert!(list.is_guest);
+    assert_eq!(again.client.error().await, "invalid_invite");
+    owner.client.request(remove(4)).await.unwrap();
+    eve.client.assert_thrown_out("removed").await;
+    for code in [&to_cafe, &to_server] {
+        assert!(enter((4, "Eve"), code).await.is_err());
+    }
+
+    // Agents do not wait for news of a channel that is gone.
+    let helper = Agent::new(&issuer, &url, 3, "Bob", "helper", 600);
+    let wanted = json!({ "channel": "cafe" });
+    let mut events = helper.watch("channel_message", wanted, Value::Null).await;
+    events.event("active").await;
+    owner.client.request(set(true)).await.unwrap();
+    events.event("terminated").await;
+}
+
+#[tokio::test]
+async fn private_words_and_calls_end_with_the_contact() {
+    let issuer = Issuer::from_seed([5; 32]);
+    let url = start(with_agents(&issuer, Store::memory().unwrap())).await;
+    let mut ann = Person::arrive(&issuer, &url, 1, "Ann").await;
+    let mut bob = Person::arrive(&issuer, &url, 2, "Bob").await;
+    let both = || consent(&issuer, &url, &[1, 2]);
+    let helper = Agent::new(&issuer, &url, 2, "Bob", "helper", 60);
+    // The server has to know it.
+    helper.read("beamspeak://me").await;
+    let scope = ann.writes_to(&["Bob", "Bob/helper"], both()).await;
+    let direct = |person: &str| json!({ "to": [person, "@Bob"], "text": "ok" });
+    bob.client.request(subscribe(&scope)).await.unwrap();
+    let sealed_text = || Body::SealedText(sealed(&scope, &[]));
+    ann.client.request(sealed_text()).await.unwrap_err();
+    helper.call("send_direct", direct("@Ann")).await.unwrap();
+    assert_eq!(ann.hears().await.handle, "Bob/helper");
+    for person in [&mut ann, &mut bob] {
+        let voice = publish_voice(&scope, "main");
+        person.client.request(voice).await.unwrap();
+    }
+
+    let user = vec![1; 32].into();
+    let end = Body::ContactEnd(pb::ContactEnd { user });
+    bob.client.send(end).await;
+    for person in [&mut ann, &mut bob] {
+        let gone = person.client.until(|body| match body {
+            Body::ChannelGone(gone) => Some(gone.scope),
+            _ => None,
+        });
+        assert_eq!(gone.await, scope);
+    }
+    bob.acked().await;
+    let refused = helper.call("send_direct", direct("@Ann")).await;
+    assert!(refused.unwrap_err().contains("contacts"));
+    // The history stays, but nobody can add to it.
+    sleep(Duration::from_millis(2500)).await;
+    ann.client.request(subscribe(&scope)).await.unwrap();
+    assert_eq!(ann.history(&scope).await.len(), 1);
+    for body in [text(&scope, "hello?"), publish_voice(&scope, "main")] {
+        let refused = ann.client.request(body).await;
+        assert_eq!(refused.unwrap_err(), "contact_required");
+    }
+    let renew = |consent: Vec<u8>| {
+        Body::DirectConsent(pb::DirectConsent {
+            scope: scope.clone(),
+            consent: consent.into(),
+        })
+    };
+    ann.client.request(renew(both())).await.unwrap();
+    let voice = publish_voice(&scope, "main");
+    ann.client.request(voice).await.unwrap();
+    // A block here holds even against the account service.
+    bob.blocks([1; 32], true).await;
+    let refused = ann.client.request(renew(both())).await;
+    assert_eq!(refused.unwrap_err(), "contact_required");
+}
+
+#[tokio::test]
+async fn people_are_found_only_if_they_want_to() {
+    let issuer = Issuer::from_seed([5; 32]);
+    let url = start(with_agents(&issuer, Store::memory().unwrap())).await;
+    let mut ann = Person::arrive(&issuer, &url, 1, "Ann").await;
+    let mut bob = Person::arrive(&issuer, &url, 2, "Bobby").await;
+    let search = async |person: &mut Person, text: &str| {
+        let text = text.into();
+        let search = Body::PeopleSearch(pb::PeopleSearch { text });
+        person.client.send(search).await;
+        let found = person.client.until(|body| match body {
+            Body::PeopleFound(found) => Some(found.people),
+            _ => None,
+        });
+        let found = found.await;
+        person.acked().await;
+        found.into_iter().map(|it| it.handle).collect::<Vec<_>>()
+    };
+    assert!(search(&mut ann, "bob").await.is_empty());
+    let on = |on| Body::Discoverable(pb::Discoverable { on });
+    bob.client.request(on(true)).await.unwrap();
+    assert_eq!(search(&mut ann, "@BOB").await, ["Bobby"]);
+    assert!(search(&mut ann, "obb").await.is_empty());
+    assert!(search(&mut bob, "bob").await.is_empty(), "not oneself");
+    let short = Body::PeopleSearch(pb::PeopleSearch { text: "b".into() });
+    assert_eq!(ann.client.request(short).await.unwrap_err(), "too_short");
+    bob.blocks([1; 32], true).await;
+    assert!(search(&mut ann, "bob").await.is_empty());
+    bob.blocks([1; 32], false).await;
+    bob.client.request(on(false)).await.unwrap();
+    assert!(search(&mut ann, "bob").await.is_empty());
 }

@@ -4,6 +4,7 @@ default:
 check:
     cargo fmt --all --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
+    cargo clippy -p beamspeak-web -p beamspeak-spatial -p beamspeak-media --target wasm32-unknown-unknown --locked -- -D warnings
     cargo test --workspace --locked
     packaging/tests/publish.sh
 

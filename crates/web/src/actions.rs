@@ -14,6 +14,11 @@ const MENU: &str = "actions";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Copy,
+    Write,
+    Ask,
+    Accept,
+    Withdraw,
+    Remove,
     Report,
     Block,
     Unblock,
@@ -21,8 +26,13 @@ pub enum Action {
 }
 
 impl Action {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 10] = [
         Self::Copy,
+        Self::Write,
+        Self::Ask,
+        Self::Accept,
+        Self::Withdraw,
+        Self::Remove,
         Self::Report,
         Self::Block,
         Self::Unblock,
@@ -32,6 +42,11 @@ impl Action {
     fn label(self) -> &'static str {
         match self {
             Self::Copy => "Copy text",
+            Self::Write => "Write in private",
+            Self::Ask => "Ask to be a contact",
+            Self::Accept => "Accept as a contact",
+            Self::Withdraw => "Take back contact request",
+            Self::Remove => "Remove contact",
             Self::Report => "Report",
             Self::Block => "Block",
             Self::Unblock => "Unblock",

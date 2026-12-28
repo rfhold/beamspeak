@@ -10,9 +10,12 @@ mod screen;
 mod sound;
 mod speech;
 
-pub use app::{Listener, Phone};
+pub use app::{ContactAct, Listener, Phone};
 pub use log::Line;
-pub use screen::{Caption, Conversation, Face, Group, Place, Room, Screen, Site, Voice};
+pub use screen::{
+    Book, Caption, Conversation, Face, Group, Invitation, Invite, Place, Relation, Room, Screen,
+    Site, Voice,
+};
 pub use sound::{Sound, SoundLine};
 pub use speech::Speech;
 

@@ -119,6 +119,11 @@ impl Open {
         }
     }
 
+    /// The number that the next message gets.
+    pub fn next(&mut self) -> u64 {
+        self.channel().numbers.end
+    }
+
     /// Saves a message, which gets its number here. Returns what to send out:
     /// also any messages before it that were saved without anyone hearing of
     /// it, such as when the connection to the store broke.
@@ -150,15 +155,17 @@ impl Open {
     }
 
     /// The messages after `after`, or else before `before`, or else the latest.
-    /// And whether there are more.
+    /// And whether there are more. None from before `since`.
     pub async fn page(
         &mut self,
+        since: u64,
         after: u64,
         before: u64,
         now_ms: i64,
     ) -> Result<(Vec<pb::TextEvent>, bool)> {
         let channel = self.channel();
         let Range { start, end } = channel.numbers;
+        let start = since.clamp(start, end);
         let mut wanted = if after > 0 {
             let from = after.saturating_add(1).clamp(start, end);
             from..(from + PAGE).min(end)
@@ -240,8 +247,9 @@ impl Open {
         self.channel().erase_one(number, now_ms, &|_| true).await
     }
 
-    /// Deletes every message, and how long to keep them.
-    pub async fn clear(&mut self) -> Result<()> {
+    /// Deletes every message, and how long to keep them. Nobody else can use the
+    /// channel until the result is dropped.
+    pub async fn clear(mut self) -> Result<impl Sized> {
         let channel = self.channel();
         let keys = channel
             .store
@@ -253,8 +261,9 @@ impl Open {
                 channel.store.delete(&key, entry.revision).await?;
             }
         }
-        channel.numbers.start = channel.numbers.end;
-        Ok(())
+        // Whoever comes next begins anew.
+        *self.0 = None;
+        Ok(self.0)
     }
 
     /// Has the channel keep messages like this from now on. Those it has never
@@ -532,7 +541,7 @@ mod tests {
     }
 
     async fn texts(open: &mut Open, after: u64, before: u64) -> (Vec<String>, bool) {
-        let (messages, more) = open.page(after, before, now_ms()).await.unwrap();
+        let (messages, more) = open.page(0, after, before, now_ms()).await.unwrap();
         (messages.into_iter().map(|it| it.text).collect(), more)
     }
 
@@ -597,7 +606,7 @@ mod tests {
             (numbers[0], 0, 1..3, true),
             (numbers[2], 0, 3..5, false),
         ] {
-            let (messages, has_more) = open.page(after, before, now_ms()).await.unwrap();
+            let (messages, has_more) = open.page(0, after, before, now_ms()).await.unwrap();
             assert_eq!(has_more, more);
             assert_eq!(
                 messages.iter().map(|it| it.number).collect::<Vec<_>>(),
@@ -649,7 +658,7 @@ mod tests {
             let histories = Histories::new(store.clone());
             let mut open = histories.open(scope, end).await.unwrap();
             assert_eq!(open.newest(), copy.number);
-            let (left, more) = open.page(0, 0, end).await.unwrap();
+            let (left, more) = open.page(0, 0, 0, end).await.unwrap();
             assert!(!more);
             assert_eq!(left.len(), 2);
             assert_eq!(left[0], first[0]);
@@ -679,7 +688,7 @@ mod tests {
         assert_eq!(left, ["older", "new"]);
         open.set_keep(keep(30 * DAY), now_ms()).await.unwrap();
         let later = now_ms() + 3 * DAY as i64 * 1000;
-        let (messages, _) = open.page(0, 0, later).await.unwrap();
+        let (messages, _) = open.page(0, 0, 0, later).await.unwrap();
         assert_eq!(messages.len(), 1, "it was only to stay for a week");
 
         let newest = open.newest();
@@ -717,7 +726,8 @@ mod tests {
         assert_eq!(open.erase_one(gone.number, now).await.unwrap(), None);
         let (left, _) = texts(&mut open, 0, 0).await;
         assert_eq!(left, ["one", "", "three"]);
-        open.clear().await.unwrap();
+        drop(open.clear().await.unwrap());
+        let mut open = histories.open("lobby", now).await.unwrap();
         assert_eq!(texts(&mut open, 0, 0).await, (vec![], false));
         assert_eq!(histories.scopes().await.unwrap().len(), 2);
     }

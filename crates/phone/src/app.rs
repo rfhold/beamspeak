@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use beamspeak_core::{
-    Client, Entry, Identity, Object, State, Status, Talk, hex, parse_hex, parse_server, put_first,
+    Channel, Client, ContactAction, Entry, Erase, Identity, Object, State, Status, Talk, hex,
+    parse_contact, parse_hex, parse_server, put_first,
 };
 use beamspeak_native::{Config, Engine, Profile, Recognizer};
 use beamspeak_tower::{CHANNEL, LAYOUT, Layout};
@@ -14,12 +15,10 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::Problem;
 use crate::log::{Line, Log};
-use crate::screen::{Place, Room, Screen, Site};
+use crate::screen::{Book, Place, Room, Screen, Site};
 use crate::sound::{PhoneAudio, Sound};
 use crate::speech::{PhoneRecognizer, Speech};
 
-/// Where users begin on a server that says nothing about its channels.
-const LOBBY: &str = "lobby";
 /// Where the account service sends users after signing in.
 const SIGNED_IN: &str = "io.beamspeak:/signed-in?code=";
 
@@ -59,7 +58,51 @@ enum Order {
     SignedIn(String),
     /// Whether captions are on, for later engines too.
     Captions(bool),
+    /// Whether to look at the first page rather than at the channel.
+    Home(bool),
+    DeclineInvite,
     Update(Box<dyn FnOnce(&mut Client) + Send>),
+}
+
+/// What the user can do about their contacts. Others are named by
+/// [`crate::Face::user`].
+#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
+pub enum ContactAct {
+    /// Asks them, or accepts what they asked.
+    Ask {
+        user: String,
+    },
+    Decline {
+        user: String,
+    },
+    /// Also takes back a request.
+    Remove {
+        user: String,
+    },
+    /// Asks whoever is in [`crate::Book::invited`].
+    AskInvited,
+    Dismiss,
+    /// Makes a new link, or ends the last one.
+    Link {
+        on: bool,
+    },
+    ShareStatus {
+        on: bool,
+    },
+}
+
+impl ContactAct {
+    fn read(self) -> Option<ContactAction> {
+        Some(match self {
+            Self::Ask { user } => ContactAction::Ask(parse_user(&user)?),
+            Self::Decline { user } => ContactAction::Decline(parse_user(&user)?),
+            Self::Remove { user } => ContactAction::Remove(parse_user(&user)?),
+            Self::AskInvited => ContactAction::AskInvited,
+            Self::Dismiss => ContactAction::Dismiss,
+            Self::Link { on } => ContactAction::Link(on),
+            Self::ShareStatus { on } => ContactAction::ShareStatus(on),
+        })
+    }
 }
 
 #[uniffi::export]
@@ -95,9 +138,10 @@ impl Phone {
             arriving: None,
             captions: false,
             home: String::new(),
+            at_home: false,
             problem: None,
             layout: Layout::default(),
-            seen: BTreeMap::new(),
+            channels: BTreeMap::new(),
             unread: BTreeSet::new(),
             log_version: 0,
             recent: profile.servers(),
@@ -165,8 +209,54 @@ impl Phone {
         code.is_some()
     }
 
-    pub fn use_invite(&self, link: String) {
-        self.update(move |client| client.use_invite(&link));
+    /// Takes an invite, or a link of someone who can be a contact.
+    pub fn open_link(&self, link: String) {
+        self.update(move |client| match parse_contact(&link) {
+            Some(_) => client.contact(ContactAction::Look(link)),
+            None => client.use_invite(&link),
+        });
+    }
+
+    /// Enters the channel in [`Screen::preview`].
+    pub fn accept_invite(&self) {
+        self.order(Order::Home(false));
+        self.update(Client::accept_invite);
+    }
+
+    pub fn decline_invite(&self) {
+        self.order(Order::DeclineInvite);
+    }
+
+    pub fn contact(&self, act: ContactAct) {
+        if let Some(action) = act.read() {
+            self.update(move |client| client.contact(action));
+        }
+    }
+
+    /// Whether members of the server in view can find the user by name.
+    pub fn set_discoverable(&self, on: bool) {
+        self.update(move |client| client.set_discoverable(on));
+    }
+
+    /// Finds members who allow that. Nothing ends it.
+    pub fn search_people(&self, text: String) {
+        self.update(move |client| client.search_people(text.trim()));
+    }
+
+    /// Looks at the first page. The channel stays open.
+    pub fn show_home(&self) {
+        self.update(Client::close_direct);
+        self.order(Order::Home(true));
+    }
+
+    /// Leaves the channel in view, and stays on the server.
+    pub fn close_channel(&self) {
+        self.update(|client| client.join(""));
+    }
+
+    /// Gives up the user's own access to a channel.
+    pub fn give_up(&self, channel: String) {
+        self.update(move |client| client.revoke(&channel, None));
     }
 
     /// Looks at a channel of the server at `url`.
@@ -175,6 +265,7 @@ impl Phone {
             let shared = self.shared.lock().unwrap();
             shared.state.as_ref().is_none_or(|it| it.server != url)
         };
+        self.order(Order::Home(false));
         self.update(move |client| {
             client.close_direct();
             if elsewhere {
@@ -194,11 +285,19 @@ impl Phone {
         let names = people.split([' ', ',']);
         let names = names.map(|it| it.trim_start_matches('@').to_string());
         let people: Vec<_> = names.filter(|it| !it.is_empty()).collect();
-        self.update(move |client| {
-            // The channel is where it says if there is no such person.
-            client.close_direct();
-            client.open_direct(&people);
-        });
+        self.update(move |client| client.open_direct(&people));
+    }
+
+    /// As [`Self::write_to`], to one of the user's contacts.
+    pub fn write_to_contact(&self, user: String) {
+        let shared = self.shared.lock().unwrap();
+        let state = shared.state.iter();
+        let mut people = state.flat_map(|it| &it.contacts.people);
+        let contact = people.find(|it| hex(&it.account) == user);
+        if let Some(handle) = contact.map(|it| it.handle.clone()) {
+            drop(shared);
+            self.write_to(handle);
+        }
     }
 
     /// Says this in `place`, if that is still in view. Returns whether it is.
@@ -285,13 +384,24 @@ impl Phone {
         self.order(Order::Captions(on));
     }
 
-    /// Asks for a link that lets so many people in.
-    pub fn create_invite(&self, people: u32) {
-        self.update(move |client| client.create_invite(people));
+    /// Asks for a link that lets so many people into a channel, or without one
+    /// into the server. Owners can show them what was said there before.
+    pub fn create_invite(&self, people: u32, channel: String, history: bool) {
+        self.update(move |client| client.create_invite(people, &channel, history));
     }
 
     pub fn dismiss_invite(&self) {
         self.update(|client| client.dismiss_invite());
+    }
+
+    /// Ends the invite whose link is shown.
+    pub fn cancel_invite(&self) {
+        self.update(|client| {
+            if let Some(code) = client.state().invite.as_ref().map(|it| it.code.clone()) {
+                client.cancel_invite(&code);
+                client.dismiss_invite();
+            }
+        });
     }
 
     /// Handles of whom the user may mean who has typed this much of a mention.
@@ -324,6 +434,8 @@ struct Worker {
     engine: Option<Engine>,
     /// The URL of the server that the user chose.
     home: String,
+    /// Whether they look at the first page although they are in a channel.
+    at_home: bool,
     /// The server to remember once the user gets in.
     arriving: Option<String>,
     /// Why there is no engine, if there should be one.
@@ -332,8 +444,9 @@ struct Worker {
     alias: String,
     captions: bool,
     layout: Layout,
-    /// Channels that the layout does not have, by server.
-    seen: BTreeMap<String, Vec<String>>,
+    /// Those that the user may enter, as far as the servers said, and others
+    /// where they were.
+    channels: BTreeMap<String, Vec<Channel>>,
     /// Servers with messages that the user has not looked at.
     unread: BTreeSet<String>,
     log_version: u64,
@@ -372,6 +485,8 @@ impl Worker {
                 self.captions = on;
                 self.update(move |client| client.set_captions(on));
             }
+            Order::Home(on) => self.at_home = on,
+            Order::DeclineInvite => self.decline(),
             Order::Update(change) => self.update(change),
         }
     }
@@ -382,13 +497,34 @@ impl Worker {
         }
     }
 
+    fn decline(&mut self) {
+        let Some(engine) = &self.engine else {
+            return;
+        };
+        let (admitted, at_home) = {
+            let state = engine.state.borrow();
+            (state.is_admitted(), state.server == self.home)
+        };
+        engine.update(Client::decline_invite);
+        match (admitted, at_home) {
+            (true, _) => {}
+            // There is nothing else for a stranger.
+            (false, true) => self.leave(),
+            (false, false) => {
+                let home = self.home.clone();
+                engine.update(move |client| client.show(&home, ""));
+            }
+        }
+    }
+
     fn leave(&mut self) {
         // Lets go of the sound devices before they are opened again.
         self.engine = None;
         self.arriving = None;
         self.problem = None;
         self.layout = Layout::default();
-        self.seen.clear();
+        self.at_home = false;
+        self.channels.clear();
         self.unread.clear();
         let mut shared = self.shared.lock().unwrap();
         shared.logs.clear();
@@ -420,10 +556,7 @@ impl Worker {
             hearing: None,
         });
         match engine {
-            Ok(engine) => {
-                engine.update(|client| client.join(LOBBY));
-                self.engine = Some(engine);
-            }
+            Ok(engine) => self.engine = Some(engine),
             Err(err) => self.problem = Some(format!("{err:#}")),
         }
     }
@@ -447,6 +580,11 @@ impl Worker {
                     changed |= log.erase(&erase, server, channel);
                 }
                 self.log_version += u64::from(changed);
+                if let Erase::Channel { server, channel } = &erase
+                    && let Some(channels) = self.channels.get_mut(server)
+                {
+                    channels.retain(|it| it.name != *channel);
+                }
             }
             News::Talk(Talk::Chat(chat)) => {
                 let mut shared = self.shared.lock().unwrap();
@@ -475,15 +613,26 @@ impl Worker {
             put_first(&mut self.recent, &state.server);
             let _ = self.profile.save_server(&state.server);
         }
-        let sites = self.layout.list(&self.home);
-        let site = sites.iter().find(|it| it.url == state.server);
-        let seen = self.seen.entry(state.server.clone()).or_default();
-        for channel in state.mentioned.iter().chain([&state.channel]) {
-            let listed = site.is_some_and(|it| it.channels().any(|it| it == channel));
-            if !channel.is_empty() && !listed && !seen.contains(channel) {
-                seen.push(channel.clone());
+        if state.is_online() {
+            let entry = self.channels.entry(state.server.clone()).or_default();
+            let before = std::mem::replace(entry, state.channels.clone());
+            // Not listed, but the user may be there.
+            let more = state.mentioned.iter().chain([&state.channel]).cloned();
+            let more = more.filter(|it| !it.is_empty()).map(|name| Channel {
+                name,
+                ..Default::default()
+            });
+            let was_free = |it: &Channel| !it.private && !it.granted && !state.is_guest;
+            for channel in before.into_iter().filter(was_free).chain(more) {
+                if !entry.iter().any(|it| it.name == channel.name) {
+                    entry.push(channel);
+                }
             }
         }
+        let shared = self.shared.lock().unwrap();
+        let known = shared.state.as_ref().map(|it| &it.contacts);
+        // Messages offer what fits their authors.
+        self.log_version += u64::from(known != Some(&state.contacts));
     }
 
     fn draw(&self) {
@@ -501,6 +650,10 @@ impl Worker {
             let voice = engine.voice.borrow();
             let phone = engine.phone.borrow().clone();
             screen.show(&state, phone.as_ref(), &voice);
+            if phone.is_none() && (self.at_home || state.channel.is_empty()) {
+                screen.show_home(&state);
+            }
+            screen.book = Book::of(&state);
             screen.sites = self.sites(&state, &voice);
             shared.view = phone.or_else(|| Some(state.clone()));
             shared.state = Some(state);
@@ -515,12 +668,23 @@ impl Worker {
     fn sites(&self, state: &State, voice: &State) -> Vec<Site> {
         let site = |site: beamspeak_tower::Site| {
             let shown = site.url == state.server;
-            let seen = self.seen.get(&site.url).into_iter().flatten();
-            let rooms = site.channels().chain(seen).map(|name| Room {
-                name: name.clone(),
-                shown: shown && *name == state.channel,
-                mentioned: shown && state.mentioned.contains(name),
-                talking: voice.in_voice && (&voice.server, &voice.channel) == (&site.url, name),
+            let layout = || {
+                let names = site.channels().cloned();
+                let channels = names.map(|name| Channel {
+                    name,
+                    ..Default::default()
+                });
+                channels.collect()
+            };
+            let known = self.channels.get(&site.url).cloned();
+            let rooms = known.unwrap_or_else(layout).into_iter().map(|it| Room {
+                shown: shown && it.name == state.channel,
+                mentioned: shown && state.mentioned.contains(&it.name),
+                talking: voice.in_voice && (&voice.server, &voice.channel) == (&site.url, &it.name),
+                private: it.private,
+                can_invite: shown && (state.is_owner || it.can_invite),
+                granted: it.granted,
+                name: it.name,
             });
             Site {
                 shown,

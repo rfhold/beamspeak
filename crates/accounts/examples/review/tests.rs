@@ -37,7 +37,7 @@ async fn a_reviewer_hears_robin_without_a_microphone() -> Result<()> {
     let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
         .local_addr()?
         .port();
-    let options = Options { port, seconds: 45 };
+    let options = Options { port, seconds: 90 };
     let (ready, start) = oneshot::channel();
     let dir = tempfile::tempdir()?;
     let service = serve(options, dir.path(), move |url, _, accounts, file| {
@@ -55,9 +55,18 @@ async fn a_reviewer_hears_robin_without_a_microphone() -> Result<()> {
             .await?;
         let code = tokio::task::spawn_blocking(move || sign_in(&accounts, &key, &file)).await??;
         client.signed_in(code);
+        client.state.wait_for(|s| s.is_online()).await?;
+        let robin = loop {
+            if let Talk::Chat(chat) = client.chat.recv().await.context("stopped")?
+                && let Entry::Message { user, .. } = chat.entry
+            {
+                break user;
+            }
+        };
+        client.update(move |c| c.contact(ContactAction::Ask(robin)));
         client
             .state
-            .wait_for(|s| s.is_online() && !s.directs.is_empty())
+            .wait_for(|s| !s.directs.is_empty() && !s.contacts.people.is_empty())
             .await?;
         client.update(|c| {
             c.set_muted(true);

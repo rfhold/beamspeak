@@ -17,6 +17,15 @@ final class AppTests: XCTestCase {
         fill("Server address or invite link", server)
         app.buttons["Connect"].firstMatch.tap()
 
+        // Nobody enters a channel without choosing one.
+        XCTAssert(text(containing: "Choose a channel").waitForExistence(timeout: 20))
+        keep("home")
+        openPlaces()
+        let lobby = app.buttons["lobby"].firstMatch
+        XCTAssert(lobby.waitForExistence(timeout: 10))
+        keep("places")
+        lobby.tap()
+
         let message = app.descendants(matching: .any)
             .matching(NSPredicate(format: "label == 'Message #lobby' OR placeholderValue == 'Message #lobby'")).firstMatch
         XCTAssert(message.waitForExistence(timeout: 20))
@@ -39,6 +48,12 @@ final class AppTests: XCTestCase {
         let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Don’t Allow"].firstMatch
         if allow.waitForExistence(timeout: 3) { allow.tap() }
         XCTAssert(app.buttons["Leave voice"].waitForExistence(timeout: 20))
+        people()
+        XCTAssert(text(containing: "Ada").waitForExistence(timeout: 5))
+        XCTAssert(app.buttons["Close channel"].exists)
+        keep("people")
+        app.swipeDown(velocity: .fast)
+        app.swipeDown(velocity: .fast)
         let joining = app.staticTexts["Joining lobby"]
         let linked = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: joining)
         XCTAssertEqual(XCTWaiter.wait(for: [linked], timeout: 15), .completed)
@@ -61,25 +76,30 @@ final class AppTests: XCTestCase {
         keep("report")
         app.alerts.buttons["Cancel"].tap()
         greeting.press(forDuration: 1.2)
-        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Block '")).firstMatch.tap()
+        app.buttons["Block"].firstMatch.tap()
         XCTAssert(app.alerts.buttons["Block"].waitForExistence(timeout: 5))
         app.alerts.buttons["Block"].tap()
         XCTAssert(greeting.waitForNonExistence(timeout: 10))
 
-        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'People:'")).firstMatch.tap()
-        sleep(1)
-        XCTAssert(app.staticTexts["Ada"].exists)
-        keep("people")
-        app.swipeDown(velocity: .fast)
-        app.swipeDown(velocity: .fast)
-        let unblock = app.buttons["Unblock"].firstMatch
-        if !unblock.waitForExistence(timeout: 2) {
-            app.navigationBars.buttons.firstMatch.tap()
-        }
+        people()
+        app.buttons["Close channel"].tap()
+        let unblock = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Unblock '")).firstMatch
         XCTAssert(unblock.waitForExistence(timeout: 5))
-        keep("places")
+        keep("blocked")
         unblock.tap()
         XCTAssert(unblock.waitForNonExistence(timeout: 10))
+    }
+
+    @MainActor private func people() {
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'People:'")).firstMatch.tap()
+        sleep(1)
+    }
+
+    /// On small screens, the list is behind the page.
+    @MainActor private func openPlaces() {
+        if !app.buttons["lobby"].firstMatch.waitForExistence(timeout: 2) {
+            app.navigationBars.buttons.firstMatch.tap()
+        }
     }
 
     @MainActor private func fill(_ label: String, _ text: String) {

@@ -1,6 +1,6 @@
 //! What users enter to say where to connect.
 
-use beamspeak_protocol::INVITE_MARK;
+use beamspeak_protocol::{CONTACT_MARK, INVITE_MARK};
 
 /// Reads what users enter as a server: its address, with or without a scheme,
 /// or an invite link. Returns its URL and the invite's code.
@@ -19,6 +19,12 @@ pub fn parse_server(text: &str) -> (String, Option<String>) {
         _ => server.into(),
     };
     (url, code)
+}
+
+/// The code in a link that asks someone to be a contact, if this is one.
+pub fn parse_contact(text: &str) -> Option<&str> {
+    let (_, code) = text.trim().split_once(CONTACT_MARK)?;
+    (!code.is_empty()).then_some(code)
 }
 
 /// How many servers clients remember.
@@ -48,6 +54,14 @@ mod tests {
             put_first(&mut servers, &number.to_string());
         }
         assert_eq!(servers.len(), REMEMBERED);
+    }
+
+    #[test]
+    fn contact_links_are_told_apart() {
+        let link = beamspeak_protocol::contact_link("https://id.example/", "c0de");
+        assert_eq!(link, "https://id.example/#contact=c0de");
+        assert_eq!(parse_contact(&link), Some("c0de"));
+        assert_eq!(parse_contact("https://a.example/#invite=1"), None);
     }
 
     #[test]

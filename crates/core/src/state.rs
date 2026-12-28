@@ -45,12 +45,35 @@ pub struct State {
     pub accounts: String,
     /// Whom the user has blocked, here or elsewhere, with their handles.
     pub blocked: BTreeMap<[u8; 32], String>,
-    /// Whether the user may invite others to this server.
+    /// Whether the user may invite others to the whole server.
     pub can_invite: bool,
+    /// Whether they may manage who has access.
+    pub can_manage: bool,
+    /// Whether they were only let into some channels.
+    pub is_guest: bool,
+    /// Whether others on this server can find the user by name.
+    pub discoverable: bool,
+    /// Those that the user may enter.
+    pub channels: Vec<Channel>,
+    /// What the user has to accept before an invite lets them into a channel.
+    pub preview: Option<Preview>,
+    /// Who may enter one of the channels, for owners who asked.
+    pub access: Option<ChannelAccess>,
+    /// What came of looking for people by name.
+    pub found: Option<Vec<Contact>>,
+    /// The user's contacts, at the service with their account.
+    pub contacts: Contacts,
+    /// Why the user cannot write or talk in this conversation, if they cannot.
+    pub closed: Option<String>,
+    /// Something to tell the user for a moment, wherever they look.
+    pub tip: Option<String>,
     /// The one that the user just made, to send its link to others.
     pub invite: Option<OpenInvite>,
     /// Everyone with access to the server, for owners who asked.
     pub roster: Option<Roster>,
+    /// The open invites that the user made, unless they own the server.
+    pub made: Vec<OpenInvite>,
+    /// Empty at home, where the user is in no channel.
     pub channel: String,
     /// What this channel keeps of what is said. `None` if it is not known, or
     /// if the server cannot keep anything.
@@ -70,8 +93,162 @@ pub struct State {
     pub audio: String,
     /// The connection to the server's voice relay, unless voice is direct.
     pub relay: Option<Link>,
-    /// Everyone else in the channel, by participant id.
+    /// Everyone else in voice or nearby in the channel, by participant id.
+    /// Nobody learns who only reads.
     pub members: BTreeMap<String, Member>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Channel {
+    pub name: String,
+    /// Whether only those who were let in may enter.
+    pub private: bool,
+    /// Whether the user may let others in.
+    pub can_invite: bool,
+    /// Whether the user was let in themselves, and so can give that up.
+    pub granted: bool,
+}
+
+/// What an invite to a channel leads to.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Preview {
+    pub code: String,
+    pub channel: String,
+    /// Whether it shows what was said before.
+    pub history: bool,
+    /// Whether the user gets access to nothing else on the server.
+    pub guest: bool,
+    /// Whether the user can enter it already.
+    pub known: bool,
+}
+
+impl Preview {
+    pub fn title(&self) -> String {
+        format!("You are invited to #{}", self.channel)
+    }
+
+    /// For the user to read before they accept.
+    pub fn explain(&self) -> String {
+        let scope = match (self.known, self.guest) {
+            (true, _) => "You can enter this channel already.",
+            (_, true) => "You can enter this channel only, and nothing else on this server.",
+            _ => "It adds this channel to those that you can enter.",
+        };
+        let past = match self.history {
+            true => "You can read everything that the channel has kept.",
+            false => "You can read what is written from now on.",
+        };
+        format!("{scope} {past} Others see you once you write or join voice.")
+    }
+}
+
+/// Who can let others in, apart from the owners.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Inviting {
+    #[default]
+    Owners,
+    /// These users.
+    Selected(BTreeSet<[u8; 32]>),
+    Anyone,
+}
+
+impl Inviting {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Owners => "Owners only",
+            Self::Selected(_) => "Selected members",
+            Self::Anyone => "Any member",
+        }
+    }
+
+    /// What to offer, given what is so now.
+    pub fn choices(&self) -> [Self; 3] {
+        let selected = match self {
+            Self::Selected(users) => users.clone(),
+            _ => BTreeSet::new(),
+        };
+        [Self::Owners, Self::Selected(selected), Self::Anyone]
+    }
+
+    /// Selects this user, or no longer.
+    pub fn toggle(&mut self, user: [u8; 32]) {
+        if let Self::Selected(users) = self
+            && !users.remove(&user)
+        {
+            users.insert(user);
+        }
+    }
+}
+
+/// Who may enter a channel.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ChannelAccess {
+    pub name: String,
+    pub private: bool,
+    pub inviting: Inviting,
+    /// Those who were let in here.
+    pub people: Vec<Person>,
+    pub invites: Vec<OpenInvite>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Contact {
+    pub account: [u8; 32],
+    pub handle: String,
+    /// Whether they are online somewhere, if they share that.
+    pub online: bool,
+}
+
+/// Those who may write to the user in private, and who wants to.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Contacts {
+    /// Whether the account service has told yet.
+    pub known: bool,
+    /// Both accept each other.
+    pub people: Vec<Contact>,
+    /// Who waits for the user's answer.
+    pub asking: Vec<Contact>,
+    /// Whose answer the user waits for.
+    pub asked: Vec<Contact>,
+    pub blocked: Vec<Contact>,
+    /// What to send to someone who may ask. Empty for none.
+    pub link: String,
+    /// Whether contacts see when the user is online.
+    pub shares_status: bool,
+    /// Whose link the user has opened, and its code.
+    pub invited: Option<(Contact, String)>,
+    /// Why the last thing that the user wanted did not work.
+    pub problem: Option<String>,
+}
+
+/// What someone is to the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relation {
+    Stranger,
+    Contact,
+    Asking,
+    Asked,
+    Blocked,
+}
+
+impl Contacts {
+    pub fn relation(&self, account: &[u8; 32]) -> Relation {
+        let is_in = |list: &[Contact]| list.iter().any(|it| it.account == *account);
+        match () {
+            () if is_in(&self.people) => Relation::Contact,
+            () if is_in(&self.asking) => Relation::Asking,
+            () if is_in(&self.asked) => Relation::Asked,
+            () if is_in(&self.blocked) => Relation::Blocked,
+            () => Relation::Stranger,
+        }
+    }
+
+    /// By their handle, or that of one of their agents.
+    pub fn find(&self, handle: &str) -> Option<&Contact> {
+        let name = handle.split('/').next()?;
+        let mut people = self.people.iter();
+        people.find(|it| it.handle.eq_ignore_ascii_case(name))
+    }
 }
 
 /// A private conversation.
@@ -220,26 +397,31 @@ pub struct Member {
     pub link: Option<Link>,
 }
 
-/// Who may use a server, whether or not they are there.
+/// Who may use a server.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Roster {
     /// The owners first, then by name.
     pub people: Vec<Person>,
     /// The latest first.
     pub invites: Vec<OpenInvite>,
+    /// Who can invite others to the whole server.
+    pub inviting: Inviting,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Person {
     pub user: [u8; 32],
     /// The alias they used last, as in [`State::name`].
     pub name: String,
     pub is_owner: bool,
     pub is_me: bool,
-    pub present: bool,
+    /// Whether they were only let into some channels.
+    pub is_guest: bool,
+    /// Empty for none.
+    pub handle: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct OpenInvite {
     pub code: String,
     /// What to send to others.
@@ -248,16 +430,19 @@ pub struct OpenInvite {
     pub expires_ms: u64,
     /// How many it still lets in.
     pub people: u32,
+    /// The only channel that it is for. Empty for the whole server.
+    pub channel: String,
+    /// Whether it shows what was said there before.
+    pub history: bool,
 }
 
 impl Person {
     /// One line about them.
     pub fn note(&self) -> &'static str {
-        match (self.is_owner, self.present) {
-            (true, true) => "Owner, here now",
-            (true, false) => "Owner",
-            (false, true) => "Here now",
-            (false, false) => "Not here",
+        match (self.is_owner, self.is_guest) {
+            (true, _) => "Owner",
+            (_, true) => "Guest in some channels",
+            _ => "Member",
         }
     }
 }
@@ -273,10 +458,19 @@ impl OpenInvite {
 
     /// What to do with the link.
     pub fn instructions(&self) -> String {
-        match self.people {
+        let who = match self.people {
             1 => "Send this link to one person. It works once, within 7 days.".into(),
             n => format!("Send this link to up to {n} people. It works within 7 days."),
-        }
+        };
+        let channel = &self.channel;
+        let scope = match (channel.as_str(), self.history) {
+            ("", _) => "It leads to this server, not to its private channels.".into(),
+            (_, true) => {
+                format!("It leads to #{channel} only, with everything that is kept there.")
+            }
+            (_, false) => format!("It leads to #{channel} only, from the moment they accept."),
+        };
+        format!("{who} {scope}")
     }
 
     pub fn note(&self, now_ms: u64) -> String {
@@ -340,12 +534,31 @@ pub fn is_direct(channel: &str) -> bool {
 }
 
 impl State {
+    /// The open invites to one of the channels, or to the server if that is
+    /// empty, as far as the user may cancel them.
+    pub fn open_invites(&self, channel: &str) -> Vec<OpenInvite> {
+        if !self.is_owner {
+            let mut made = self.made.clone();
+            made.retain(|it| it.channel == channel);
+            return made;
+        }
+        let access = self.access.as_ref().filter(|it| it.name == channel);
+        match channel {
+            "" => self.roster.as_ref().map(|it| it.invites.clone()),
+            _ => access.map(|it| it.invites.clone()),
+        }
+        .unwrap_or_default()
+    }
+
     /// How the next message in a conversation will be sent.
     pub fn privacy(&self) -> &'static str {
         use crate::letters::Audience;
         let Some(direct) = self.directs.get(&self.channel) else {
             return "";
         };
+        if self.closed.is_some() {
+            return "Read only";
+        }
         match direct.audience(&self.channel, &self.user, &self.handle) {
             Some(Audience::Agents(_)) => "Server can read messages",
             Some(Audience::People(_)) => "End-to-end encrypted",
@@ -355,9 +568,16 @@ impl State {
     }
 
     pub fn can_call(&self) -> bool {
-        self.directs
-            .get(&self.channel)
-            .is_some_and(|it| it.people.iter().any(|name| !name.contains('/')))
+        self.closed.is_none()
+            && self
+                .directs
+                .get(&self.channel)
+                .is_some_and(|it| it.people.iter().any(|name| !name.contains('/')))
+    }
+
+    /// The channel in view, as far as the server lists it.
+    pub fn listed_channel(&self) -> Option<&Channel> {
+        self.channels.iter().find(|it| it.name == self.channel)
     }
 
     /// What to call the current channel or conversation.
@@ -461,13 +681,14 @@ impl State {
         }
     }
 
-    /// Everyone in the channel, under headings, those in voice first.
+    /// Everyone to be seen in the channel, under headings, those in voice first.
     pub fn groups(&self) -> Vec<(&'static str, Vec<Member>)> {
         let mut me = self.me();
         me.name.push_str(YOU);
-        let everyone = std::iter::once(me).chain(self.members.values().cloned());
-        let (talking, here) = everyone.partition(|member| member.in_voice);
-        let mut groups = vec![("In voice", talking), ("Text only", here)];
+        let me = Some(me).filter(|it| it.in_voice);
+        let everyone = me.into_iter().chain(self.members.values().cloned());
+        let (talking, near) = everyone.partition(|member| member.in_voice);
+        let mut groups = vec![("In voice", talking), ("Nearby", near)];
         groups.retain(|(_, members): &(_, Vec<_>)| !members.is_empty());
         groups
     }
@@ -496,7 +717,12 @@ impl State {
                 },
             };
         }
-        match self.members.values().filter(|m| m.in_voice).count() {
+        self.voice_count()
+    }
+
+    pub fn voice_count(&self) -> String {
+        let others = self.members.values().filter(|it| it.in_voice).count();
+        match others + usize::from(self.in_voice) {
             0 => "Nobody is in voice".into(),
             1 => "1 person is in voice".into(),
             n => format!("{n} people are in voice"),
@@ -511,14 +737,6 @@ impl State {
         others
             .filter(|member| connected(member.link) || connected(self.relay))
             .count()
-    }
-
-    /// How many are in this channel.
-    pub fn head_count(&self) -> String {
-        match self.members.len() + 1 {
-            1 => "Only you".into(),
-            n => format!("{n} people"),
-        }
     }
 }
 
@@ -634,8 +852,7 @@ mod tests {
                 .map(|(name, members)| (name, names(members)))
                 .collect()
         };
-        let me = vec![format!("{} (you)", state.name)];
-        assert_eq!(summary(&state), [("Text only", me.clone())]);
+        assert_eq!(summary(&state), [], "nobody has to learn who reads");
 
         let talking = Member {
             name: "ann".into(),
@@ -643,8 +860,12 @@ mod tests {
             ..Default::default()
         };
         state.members.insert("z".into(), talking);
-        let ann = vec!["ann".into()];
-        assert_eq!(summary(&state), [("In voice", ann), ("Text only", me)]);
+        let ann = "ann".to_string();
+        assert_eq!(summary(&state), [("In voice", vec![ann.clone()])]);
+        state.in_voice = true;
+        let me = format!("{} (you)", state.name);
+        assert_eq!(summary(&state), [("In voice", vec![me, ann])]);
+        assert_eq!(state.voice_count(), "2 people are in voice");
     }
 
     #[test]
@@ -676,10 +897,9 @@ mod tests {
     #[test]
     fn invites_say_how_long_they_last() {
         let invite = |hours: f64| OpenInvite {
-            code: String::new(),
-            link: String::new(),
             expires_ms: (hours * 3_600_000.) as u64,
             people: 1,
+            ..Default::default()
         };
         let day = 24.;
         assert_eq!(invite(7. * day).note(1000), "Expires in 7 days");

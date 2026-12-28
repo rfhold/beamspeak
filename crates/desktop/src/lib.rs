@@ -6,6 +6,7 @@
 mod app;
 mod assets;
 mod chat;
+mod contacts;
 mod dots;
 mod log;
 mod matter;
@@ -17,7 +18,7 @@ mod sidebar;
 mod theme;
 mod welcome;
 
-use beamspeak_core::{Limit, State, Talk};
+use beamspeak_core::{ContactAction, Inviting, Limit, State, Talk};
 use beamspeak_tower::Layout;
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use gpui_kit::prelude::*;
@@ -31,7 +32,6 @@ pub enum Command {
     Connect {
         /// Or an invite link.
         server: String,
-        channel: String,
         /// What others should call the user.
         alias: String,
         /// Whether others in voice may see the user's IP address, on servers
@@ -43,14 +43,24 @@ pub enum Command {
     Show {
         /// Its URL.
         server: String,
-        /// Where to begin there.
+        /// Empty for wherever the user was there last.
         channel: String,
     },
     /// Get into the server in view with this link.
     UseInvite(String),
     /// Offer these servers to everyone.
     SetServers(Layout),
+    /// Empty to leave the channel in view and stay on the server.
     Join(String),
+    /// Accept what [`State::preview`] shows.
+    AcceptInvite,
+    DeclineInvite,
+    Contact(ContactAction),
+    /// Whether members of the server in view can find the user by name.
+    SetDiscoverable(bool),
+    /// Look for people who can be found. Empty to stop.
+    Search(String),
+    CloseDirect,
     /// Look at the private conversation with this scope.
     ShowDirect(String),
     /// Look at the one with these people, by handle.
@@ -77,8 +87,30 @@ pub enum Command {
     WatchMembers(bool),
     /// Take back someone's membership.
     RemoveMember([u8; 32]),
-    /// Ask for a link that lets so many people in.
-    Invite(u32),
+    /// Whether to keep [`State::access`] of a channel, for owners.
+    WatchChannel(Option<String>),
+    /// Ask for a link that lets people in.
+    Invite {
+        people: u32,
+        /// Empty for the whole server.
+        channel: String,
+        /// Whether to show what was said there before.
+        history: bool,
+    },
+    /// Decide who can let others into the server.
+    SetInviting(Inviting),
+    SetChannel {
+        name: String,
+        private: bool,
+        inviting: Inviting,
+    },
+    /// Delete a channel with all that it kept.
+    RemoveChannel(String),
+    /// Take back someone's access to a channel, or give up one's own.
+    Revoke {
+        channel: String,
+        user: Option<[u8; 32]>,
+    },
     /// Stop showing that link.
     DismissInvite,
     /// Have nothing to do with someone and their agents any more, or again.
@@ -133,8 +165,6 @@ pub struct Start {
     pub direct_voice: bool,
     /// Whether the 3D client is installed.
     pub has_3d: bool,
-    /// The first is joined on connecting.
-    pub channels: Vec<String>,
 }
 
 pub fn open(

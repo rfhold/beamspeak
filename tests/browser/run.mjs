@@ -56,6 +56,13 @@ const join = async (page) => {
   await page.selectAll();
   await page.keys(url, "Enter");
   await online(page);
+  await enterLobby(page);
+};
+const enterLobby = async (page) => {
+  await until("no channel at first", () => page.eval(`document.getElementById("chat").hidden`));
+  await until("lobby", () => page.count(`[data-channel="lobby"]`));
+  await page.click(`[data-channel="lobby"]`);
+  await until("channel", async () => (await page.text("title")) === "lobby");
 };
 const online = (page, seconds) =>
   until("connection", async () => (await page.text("status")) === "Connected", seconds);
@@ -197,7 +204,7 @@ async function interfaceTests(page) {
   // The accessibility checks only need the real messages.
   await scroll(`void log.querySelectorAll("[data-fixture]").forEach(row => row.remove())`);
   for (const [role, name] of [
-    ["textbox", "Message"], ["textbox", "Join a channel"], ["button", "lobby"],
+    ["textbox", "Message"], ["textbox", "Open a channel by name"], ["button", "lobby"],
     ["button", "Join voice"], ["button", "Send"], ["button", "Leave this server"],
     ["log", "Messages"], ["navigation", "Channels"], ["complementary", "People"],
   ]) {
@@ -229,6 +236,7 @@ async function interfaceTests(page) {
   await page.selectAll();
   await page.keys(url, "Enter");
   await online(page);
+  await enterLobby(page);
   step("leaving works and a bad address is explained");
 }
 
@@ -246,7 +254,7 @@ async function directTests(page) {
   for (let middling = false; !middling; ) {
     await peer?.stop();
     peer = probe("--direct-voice");
-    const own = await until("probe", () => peer.log.match(/^joined .* me=(\S)/m));
+    const own = await until("probe", () => peer.log.match(/^me (\S)/m));
     middling = "456789ab".includes(own[1]);
   }
   const roles = new Set();
@@ -330,12 +338,11 @@ async function inviteTests(web) {
   await online(guest);
   assert.equal(await nameOf(guest), "Ann");
   assert.equal(await guest.eval(`document.getElementById("managing").hidden`), true);
-  await until("alias", async () => (await page.text("people")).includes("Ann"));
-  const listed = (note) => async () => /Ann(.*)Remove/s.exec(await page.text("roster-lists"))?.[1].includes(note);
-  await until("Ann among the members", listed("Here now"));
+  const listed = async () => /Ann(.*)Remove/s.exec(await page.text("roster-lists"))?.[1].includes("Member");
+  await until("Ann among the members", listed, 30);
+  assert.ok(!(await page.text("roster-lists")).includes("Here now"), "nobody learns who is there");
   await instructions("one person");
   await guest.reload();
-  await until("Ann still there when away", listed("Not here"));
 
   await join(guest);
   assert.equal(await nameOf(guest), "Ann", "the alias is remembered");
@@ -373,7 +380,8 @@ try {
 
   const markup = "<img src=x onerror=window.pwned=1>";
   const first = probe("--greet", markup);
-  await until("probe", () => /^joined/m.test(first.log));
+  await until("probe", async () => (await page.count("#people li")) === 1);
+  assert.ok(!/^joined/m.test(first.log), "nobody learns who only reads");
   await page.keys("hello from the browser", "Enter");
   await until("text at probe", () => /^chat .*: hello from the browser$/m.test(first.log));
   step("browser text reaches the native client");
@@ -433,9 +441,12 @@ try {
   await page.reload();
   await join(page);
   assert.equal(await nameOf(page), identity);
+  // They greet whoever they see.
+  await page.keys("F2");
   await until("greeting", async () => (await page.text("logs")).includes(markup));
   assert.equal(await page.eval("window.pwned ?? null"), null);
   assert.equal(await page.count("#logs img"), 0);
+  await page.keys("F2");
   step("identity survives reload and remote text stays text");
   await first.stop();
 
