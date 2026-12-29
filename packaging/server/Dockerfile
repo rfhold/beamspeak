@@ -1,4 +1,4 @@
-FROM rust:1-trixie AS build
+FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
     clang cmake libclang-dev openssl pkg-config python3
 WORKDIR /src
@@ -16,7 +16,8 @@ COPY packaging/tests/encryption.sh packaging/tests/
 RUN PATH="/src/target/release:$PATH" packaging/tests/encryption.sh
 
 FROM debian:trixie-slim AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3t64 libstdc++6 && \
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    age bash ca-certificates coreutils diffutils findutils libssl3t64 libstdc++6 tar && \
     rm -rf /var/lib/apt/lists/* && install -d -o 10001 -g 10001 /data
 COPY --from=build /src/target/release/beamspeak-server /src/target/release/beamspeak-accounts /src/target/release/beamspeak-store /usr/bin/beamspeak-backup /usr/bin/
 COPY --from=build /src/target/web/ /usr/share/beamspeak/web/
@@ -26,5 +27,5 @@ USER 10001:10001
 WORKDIR /data
 RUN beamspeak-server --help >/dev/null && beamspeak-accounts serve --help >/dev/null && \
     beamspeak-store --help >/dev/null && test -x /usr/bin/beamspeak-backup && \
-    test -r /usr/share/beamspeak/web/index.html
+    test -r /usr/share/beamspeak/web/index.html && age --version && tar --version
 ENTRYPOINT ["/usr/bin/beamspeak-server"]
