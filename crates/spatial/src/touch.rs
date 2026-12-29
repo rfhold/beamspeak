@@ -6,6 +6,7 @@ use bevy::prelude::*;
 use crate::camera::Zoom;
 use crate::look::{MUTED, PANEL, RAISED};
 use crate::phone::Phone;
+use crate::screens::Viewing;
 
 const RADIUS: f32 = 60.0;
 const KNOB: f32 = 26.0;
@@ -87,13 +88,15 @@ fn push(
     touches: Res<Touches>,
     window: Single<&Window>,
     phone: Res<Phone>,
+    viewing: Res<Viewing>,
     mut stick: ResMut<Stick>,
 ) {
     let middle = Vec2::new(LEFT + RADIUS, window.height() - bottom(&window) - RADIUS);
     let landed = touches
         .iter_just_pressed()
-        // The phone covers it.
+        // The phone or a picture covers it.
         .filter(|_| !(phone.is_out() && window.width() < window.height()))
+        .filter(|_| !viewing.is_filled())
         .find(|touch| touch.start_position().distance(middle) < RADIUS + SLACK);
     if let (None, Some(touch)) = (stick.finger, landed) {
         stick.finger = Some(touch.id());

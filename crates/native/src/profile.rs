@@ -57,6 +57,20 @@ impl Profile {
         )?)
     }
 
+    /// Whether the desktop client goes on when its window is closed.
+    pub fn keeps_running(&self) -> bool {
+        self.read("running").trim() == "yes"
+    }
+
+    pub fn save_keep_running(&self, on: bool) -> Result<()> {
+        let value = if on { "yes" } else { "no" };
+        Ok(fs::write(self.0.with_extension("running"), value)?)
+    }
+
+    pub fn door(&self) -> PathBuf {
+        self.0.with_extension("door")
+    }
+
     fn read(&self, extension: &str) -> String {
         fs::read_to_string(self.0.with_extension(extension)).unwrap_or_default()
     }

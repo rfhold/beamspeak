@@ -4,7 +4,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::future::pending;
 use std::net::SocketAddr;
 use std::pin::pin;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -45,6 +44,9 @@ const MAX_TUNNELS: usize = 24;
 const MAX_OBJECT_BYTES: usize = 64 * 1024;
 const MESSAGES_PER_SECOND: f64 = 100.0;
 const MESSAGE_BURST: f64 = 300.0;
+/// Pieces of files wait for the disk and the network anyway.
+const PIECES_PER_SECOND: f64 = 400.0;
+const PIECE_BURST: f64 = 800.0;
 
 type Socket = WebSocketStream<TcpStream>;
 
@@ -264,7 +266,7 @@ async fn login(
     let standing = shared.standing(&user);
     let is_owner = standing == Standing::Owner;
     let id = Uuid::new_v4().to_string();
-    let voice_id = shared.last_voice_id.fetch_add(1, Ordering::Relaxed) + 1;
+    let voice_id = shared.next_voice_id();
     let ready = pb::SessionReady {
         participant_id: id.clone(),
         voice_id,
@@ -290,6 +292,15 @@ async fn login(
         hub.connect(&talker.member, standing);
         let list = talker.shared.channel_list(&hub, &user);
         outbox.send(0, Body::ChannelList(list));
+        let allowances = talker.shared.allowances(&user);
+        outbox.send(0, Body::Allowances(allowances));
+    }
+    // Only those with a name have anything to mute.
+    if talker.directory().is_ok() {
+        match talker.mute_list().await {
+            Ok(list) => outbox.send(0, Body::MuteList(list)),
+            Err(refusal) => eprintln!("cannot tell what someone muted: {}", refusal.message),
+        }
     }
     if let Some(problem) = problem {
         outbox.send(0, problem.into());
@@ -350,15 +361,14 @@ impl Drop for Client {
         }
         hub.disconnect(&self.talker.member.id);
         drop(hub);
-        if let Some(relay) = &self.talker.shared.relay {
-            relay.leave(self.talker.member.voice_id);
-        }
+        self.talker.shared.hang_up(self.talker.member.voice_id);
     }
 }
 
 impl Client {
     async fn run(mut self, mut inbox: Inbox) -> Result<(), Refusal> {
         let mut limiter = RateLimiter::new(MESSAGES_PER_SECOND, MESSAGE_BURST);
+        let mut pieces = RateLimiter::new(PIECES_PER_SECOND, PIECE_BURST);
         let mut check = interval(MEMBER_CHECK);
         loop {
             let request = tokio::select! {
@@ -378,7 +388,12 @@ impl Client {
             // Poses are frequent and soon replaced, so only errors reply.
             let quiet = matches!(body, Body::SpatialUpdate(_) | Body::GatewayData(_));
             // The other server has its own limits.
-            let result = if matches!(body, Body::GatewayData(_)) || limiter.allow() {
+            let may_go_on = match &body {
+                Body::GatewayData(_) => true,
+                Body::FileData(_) | Body::FileRequest(_) => pieces.allow(),
+                _ => limiter.allow(),
+            };
+            let result = if may_go_on {
                 self.handle(body).await
             } else {
                 refuse("rate_limited", "slow down")
@@ -467,10 +482,22 @@ impl Client {
                     .await?;
             }
             Body::Subscribe(pb::Subscribe { scope, .. }) => self.enter(scope).await?,
-            Body::TextPublish(pb::TextPublish { scope, text }) => {
-                self.check_there(&scope)?;
-                self.talker.say(&scope, text).await?;
+            Body::TextPublish(pb::TextPublish { scope, text, files }) => {
+                // Files take a while, and people go elsewhere meanwhile.
+                if files.is_empty() {
+                    self.check_there(&scope)?;
+                }
+                self.talker.say_with(&scope, text, files).await?;
             }
+            Body::FileStart(file) => self.talker.start_file(file).await?,
+            Body::FileData(piece) => self.talker.take_piece(piece).await?,
+            Body::FileRequest(request) => self.talker.send_piece(request).await?,
+            Body::FileDrop(pb::FileDrop { id }) => self.talker.drop_file(&id).await?,
+            Body::CallRing(pb::CallRing { scope }) => self.talker.ring(&scope).await?,
+            Body::CallDecline(pb::CallDecline { scope }) => self.talker.decline(&scope),
+            Body::Mute(pb::Mute { scope, muted }) => self.talker.mute(&scope, muted).await?,
+            Body::ServerRulesRequest(_) => self.talker.show_rules().await?,
+            Body::ServerRules(rules) => self.talker.set_rules(rules).await?,
             Body::SealedText(sealed) => {
                 self.check_there(&sealed.scope)?;
                 self.talker.say_sealed(sealed).await?;
@@ -499,6 +526,12 @@ impl Client {
                 self.talker.member.outbox.send(0, list);
                 for call in calls {
                     self.talker.member.outbox.send(0, Body::DirectCall(call));
+                }
+                let Talker { member, shared } = &self.talker;
+                // With the hub's lock, or one could end before it is told.
+                let _hub = shared.hub.lock().unwrap();
+                for call in shared.calls.ringing(&member.user) {
+                    member.outbox.send(0, Body::CallEvent(call));
                 }
             }
             Body::DirectRead(pb::DirectRead { scope, number }) => {
@@ -599,11 +632,26 @@ impl Client {
                     self.tell_call(&hub, &scope);
                 }
                 drop(hub);
-                if let Some(relay) = &shared.relay {
-                    relay.leave(self.talker.member.voice_id);
+                shared.hang_up(self.talker.member.voice_id);
+                Ok(())
+            }
+            Body::SharePublish(share) => {
+                check_name(&share.share_id)?;
+                if !shared.allowances(&self.talker.member.user).share {
+                    return refuse("not_allowed", "you cannot share anything on this server");
+                }
+                hub.share(id, share, shared.next_voice_id())
+            }
+            Body::ShareStop(pb::ShareStop { share_id }) => {
+                if let Some(scope) = &self.voice_scope {
+                    hub.stop_share(scope, id, &share_id);
                 }
                 Ok(())
             }
+            Body::ShareWatch(watch) => match &self.voice_scope {
+                Some(scope) => hub.watch(scope, id, watch),
+                None => refuse("not_in_voice", "join voice there first"),
+            },
             Body::VoiceKey(key) => hub.voice_key(id, key),
             Body::VoiceShare(share) => hub.voice_share(id, share),
             Body::VoiceShares(batch) => {
@@ -634,7 +682,7 @@ impl Client {
                     }
                     _ => return refuse("invalid_caption", "captions must be encrypted"),
                 }
-                hub.utter(update, id, shared.config.range())
+                hub.utter(update, id)
             }
             Body::RtcSignal(signal) => hub.pass_on(&self.scopes, id, signal),
             _ => refuse("unexpected", "clients do not send that"),
@@ -714,6 +762,7 @@ impl Client {
     fn tell_call(&self, hub: &Hub, scope: &str) {
         if let Some(people) = self.people.get(scope) {
             hub.tell_people(people, Body::DirectCall(hub.call(scope)));
+            self.talker.shared.follow_call(hub, scope);
         }
     }
 
@@ -821,13 +870,17 @@ impl Client {
         if self.voice_scope.is_none() {
             return refuse("not_in_voice", "publish a voice stream first");
         }
-        let relay = self.talker.shared.relay.as_ref();
-        let answer = relay.and_then(|relay| relay.join(self.talker.member.voice_id, offer).ok());
-        let Some(answer) = answer else {
+        let (shared, id) = (&self.talker.shared, self.talker.member.voice_id);
+        let answer = match signal.video {
+            true => shared.video.as_ref().map(|it| it.join(id, offer)),
+            false => shared.relay.as_ref().map(|it| it.join(id, offer)),
+        };
+        let Some(Ok(answer)) = answer else {
             return refuse("invalid_signal", "the relay cannot answer that offer");
         };
         let answer = pb::RtcSignal {
             signal: Some(Signal::AnswerSdp(answer)),
+            video: signal.video,
             ..Default::default()
         };
         self.talker.member.outbox.send(0, Body::RtcSignal(answer));

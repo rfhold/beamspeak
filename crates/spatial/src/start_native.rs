@@ -17,6 +17,7 @@ use bevy::winit::WinitPlugin;
 use clap::Parser;
 
 use crate::camera::Zoom;
+use crate::screens::Viewing;
 use crate::world::Start;
 
 /// BeamSpeak in 3D: a tower of servers
@@ -30,6 +31,10 @@ struct Args {
     /// Join voice immediately.
     #[arg(long)]
     voice: bool,
+
+    /// Watch whatever people nearby share, without being asked.
+    #[arg(long)]
+    watch: bool,
 
     /// Save a picture to this PNG file after a few seconds, without opening
     /// a window, and exit.
@@ -59,7 +64,7 @@ pub fn run() -> Result<()> {
     if args.client.alias.is_some() {
         args.client.save_alias(&args.client.load_alias())?;
     }
-    let engine = Engine::start(args.client.config(identity, Some(HEARING)))?;
+    let mut engine = Engine::start(args.client.config(identity, Some(HEARING)))?;
     engine.update(move |client| {
         client.join(CHANNEL);
         client.set_voice(args.voice);
@@ -79,6 +84,7 @@ pub fn run() -> Result<()> {
                 ..default()
             }));
             app.world_mut().spawn(Camera3d::default());
+            crate::notices::start(&mut app, &mut engine);
         }
     }
     if let Some(at) = args.at {
@@ -87,6 +93,7 @@ pub fn run() -> Result<()> {
     if let Some(distance) = args.zoom {
         app.insert_resource(Zoom(distance));
     }
+    app.insert_resource(Viewing::new(args.watch));
     crate::add_client(&mut app, engine, true);
     match app.run() {
         AppExit::Success => Ok(()),

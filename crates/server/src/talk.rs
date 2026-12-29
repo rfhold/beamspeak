@@ -9,12 +9,16 @@ use uuid::Uuid;
 use crate::Shared;
 use crate::connection::{Refusal, check_name, describe_keep, now_ms, parse_user, refuse};
 use crate::contacts::MAX_PEOPLE;
+use crate::files::{self, State};
 use crate::history::{self, Keep};
 use crate::hub::Member;
 use crate::people::{DIRECT, Directory, People, Principal, is_inbox, is_private};
 
 /// How many people one message can mention.
 const MAX_MENTIONS: usize = 20;
+/// Of an encrypted message, with what encryption adds.
+const MAX_SEALED_TEXT: usize = 4608;
+const MAX_SEALED_FILE: usize = 512;
 /// How much of a message, and of the reason, goes into a report.
 const MAX_QUOTE: usize = 2000;
 const SUPPORT: &str = "https://beamspeak.io/support";
@@ -28,9 +32,9 @@ pub struct Talker {
 }
 
 enum Content {
-    Plain(String),
+    Plain(String, Vec<pb::Attachment>),
     Sealed(Box<pb::SealedText>),
-    Report(String),
+    Report(String, Vec<pb::Attachment>),
 }
 
 fn mentions(event: &pb::TextEvent) -> Vec<&str> {
@@ -54,11 +58,18 @@ fn check_sealed(sealed: &pb::SealedText) -> Result<(), Refusal> {
                 .iter()
                 .any(|other| other.eq_ignore_ascii_case(handle))
     };
+    // Descriptions of files come on top of the text.
+    let most = match (sealed.format, sealed.files.len()) {
+        (0 | 1, 0) => MAX_SEALED_TEXT,
+        (1, files) if files <= 2 * pb::MAX_FILES => MAX_SEALED_TEXT + files * MAX_SEALED_FILE,
+        _ => 0,
+    };
     if sealed.session.len() != 32
         || sealed.device.len() != 32
         || sealed.signature.len() != 64
         || !(1..=8192).contains(&sealed.pass.len())
-        || !(1..=4608).contains(&sealed.message.len())
+        || !(1..=most).contains(&sealed.message.len())
+        || !sealed.files.iter().all(|it| it.len() == 16)
         || !(1..=499).contains(&sealed.keys.len())
         || !sealed.keys.iter().all(valid_key)
         || sealed.mentions.len() > MAX_PEOPLE
@@ -73,16 +84,35 @@ fn check_sealed(sealed: &pb::SealedText) -> Result<(), Refusal> {
 impl Talker {
     /// Says something in a scope that they may use.
     pub async fn say(&self, scope: &str, text: String) -> Result<(), Refusal> {
-        check_text(&text)?;
+        self.say_with(scope, text, Vec::new()).await
+    }
+
+    /// As [`Self::say`], with files that they have uploaded.
+    pub async fn say_with(
+        &self,
+        scope: &str,
+        text: String,
+        files: Vec<pb::Attachment>,
+    ) -> Result<(), Refusal> {
+        if files.is_empty() || !text.is_empty() {
+            check_text(&text)?;
+        }
         self.shared.config.check_words(&text)?;
+        files::check(&files, &self.shared.config)?;
+        if !files.is_empty() {
+            self.check_may_send()?;
+        }
         if is_inbox(scope) {
             return refuse("not_allowed", "mention someone, or write to them");
         }
-        self.deliver(scope, Content::Plain(text)).await
+        self.deliver(scope, Content::Plain(text, files)).await
     }
 
     pub async fn say_sealed(&self, sealed: pb::SealedText) -> Result<(), Refusal> {
         check_sealed(&sealed)?;
+        if !sealed.files.is_empty() {
+            self.check_may_send()?;
+        }
         self.deliver(&sealed.scope.clone(), Content::Sealed(Box::new(sealed)))
             .await
     }
@@ -94,7 +124,7 @@ impl Talker {
             false => None,
         };
         if let Some(people) = &people
-            && !matches!(content, Content::Report(_))
+            && !matches!(content, Content::Report(..))
         {
             self.check_contact(scope, people).await?;
         }
@@ -102,8 +132,8 @@ impl Talker {
             && people
                 .as_ref()
                 .is_some_and(|group| group.iter().all(|person| person.agent.is_none()));
-        let (text, sealed) = match content {
-            Content::Plain(_) if human_direct => {
+        let (text, files, sealed) = match content {
+            Content::Plain(..) if human_direct => {
                 return refuse("encryption_required", "encrypt private messages");
             }
             Content::Sealed(_) if !human_direct => {
@@ -112,8 +142,8 @@ impl Talker {
                     "only private conversations between people accept encrypted messages",
                 );
             }
-            Content::Plain(text) | Content::Report(text) => (text, None),
-            Content::Sealed(sealed) => (String::new(), Some(sealed)),
+            Content::Plain(text, files) | Content::Report(text, files) => (text, files, None),
+            Content::Sealed(sealed) => (String::new(), Vec::new(), Some(sealed)),
         };
         let mut history = self.history(scope).await?;
         // The channel may be gone by now.
@@ -131,6 +161,7 @@ impl Talker {
             participant_id: id.clone(),
             timestamp_ms: now_ms(),
             text,
+            files,
             sealed,
             // Those whom it reaches elsewhere may not know the sender.
             user: user.to_vec().into(),
@@ -154,11 +185,24 @@ impl Talker {
                 );
             }
         }
+        let claim = self.claim_files(&event).await?;
         let news = match history.as_mut().filter(|_| keeps) {
             // Locked until everyone has it, so that numbers arrive in order.
-            Some(history) => or_unsaved(history.add(event).await)?,
+            Some(history) => match or_unsaved(history.add(event).await) {
+                Ok(news) => news,
+                Err(refusal) => {
+                    // So that they can try again.
+                    self.settle_files(claim, State::Upload).await;
+                    return Err(refusal);
+                }
+            },
             None => vec![event],
         };
+        let state = match news.last().filter(|_| keeps) {
+            Some(event) => State::Sent(event.number),
+            None => State::Brief,
+        };
+        self.settle_files(claim, state).await;
         let copy = news
             .last()
             .filter(|event| {
@@ -286,6 +330,7 @@ impl Talker {
         let news = erased.into_iter().collect();
         or_unsaved(self.shared.announce(scope, news).await)?;
         drop(history);
+        self.shared.erase_files(&event).await;
         if mentions(&event).is_empty() {
             return Ok(());
         }
@@ -324,6 +369,27 @@ impl Talker {
             self.end_contact(&user).await?;
         }
         Ok(())
+    }
+
+    /// Remembers whether they want to be notified of a scope.
+    pub async fn mute(&self, scope: &str, muted: bool) -> Result<(), Refusal> {
+        if muted {
+            self.check_entry(scope).await?;
+        }
+        let directory = self.directory()?;
+        let me = &self.member.user;
+        if !or_unsaved(directory.mute(me, scope, muted).await)? {
+            return refuse("too_many_muted", "you cannot mute even more");
+        }
+        let list = Body::MuteList(self.mute_list().await?);
+        self.shared.hub.lock().unwrap().tell_user(me, list);
+        Ok(())
+    }
+
+    pub async fn mute_list(&self) -> Result<pb::MuteList, Refusal> {
+        let muted = self.directory()?.muted(&self.member.user).await;
+        let scopes = or_unsaved(muted)?.into_iter().collect();
+        Ok(pb::MuteList { scopes })
     }
 
     /// Whom they have blocked, if this server can remember that.
@@ -416,8 +482,21 @@ impl Talker {
         if !quote.is_empty() {
             text += &format!("\n\n{note}:\n\n> {}", quote.replace('\n', "\n> "));
         }
+        let shown = match &said {
+            Some(said) if said.sealed.is_none() => said.files.clone(),
+            Some(_) => report.files,
+            None => Vec::new(),
+        };
+        if let Some(said) = &said {
+            files::check_report(said, &shown)?;
+        }
         let direct = self.begin(directory, people).await?;
-        self.deliver(&direct.scope, Content::Report(text)).await
+        let files = match &said {
+            Some(said) => self.copy_files(said, shown, &direct.scope).await?,
+            None => Vec::new(),
+        };
+        self.deliver(&direct.scope, Content::Report(text, files))
+            .await
     }
 
     /// Opens the conversation of these people, and tells them if it is new.

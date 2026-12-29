@@ -12,6 +12,7 @@ driver = ["gpui-kit/driver"]
 
 [dependencies]
 anyhow.workspace = true
+beamspeak-capture.workspace = true
 beamspeak-core.workspace = true
 beamspeak-native.workspace = true
 beamspeak-tower.workspace = true
@@ -20,7 +21,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap.workspace = true
 futures-channel = "0.3"
 futures-util.workspace = true
+getrandom.workspace = true
 gpui-kit = { version = "1.1", default-features = false, features = ["component", "gpui-pre", "x11"] }
+image = { version = "0.25", default-features = false }
 tokio.workspace = true
 
 [dev-dependencies]

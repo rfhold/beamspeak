@@ -1,7 +1,7 @@
-# BeamSpeak protocol, version 6
+# BeamSpeak protocol, version 7
 
 Clients and server exchange one `beamspeak.v1.Envelope` per binary WebSocket
-message. Voice travels separately, over WebRTC. Use `wss` and `https` except
+message. Voice and video travel separately, over WebRTC. Use `wss` and `https` except
 on loopback. Media and private text between people are always encrypted.
 Upgrade clients, servers and the account service together. A server refuses
 every other version, and there is no negotiation back.
@@ -141,6 +141,36 @@ goes only to devices in voice. A separate caption key goes to readers.
 See `crates/core/src/session/voice_keys.rs` for the signed fields and
 `crates/media` for the frame format and replay window.
 
+## Sharing
+
+Someone in voice offers a screen, a window or a camera with `SharePublish`, and ends
+it with `ShareStop`. Leaving voice ends it too. A scope can have four shares, and one
+person two. `Allowances.share` says whether the user may share here. `ShareEvent`
+reports each share with its `video_id`.
+
+Shares have a second WebRTC connection, whose `RtcSignal`s have `video` set. Its offer
+always has the same sections, so that nothing is negotiated again:
+
+1. For place 0 and then 1, to send: the full video, the small one and the sound.
+2. For each of four shares, to receive: a video and a sound.
+
+`SharePublish.place` says which of the places carries the share. The only CSRC of each
+packet is the `video_id`. A receiving section can change to another share or size, at a
+key frame.
+
+Nothing of a share arrives before `ShareWatch` asks for it, in one of two sizes. One
+with `SHARE_SIZE_UNSPECIFIED` ends that. `ShareWatchers` tells the one who shares who
+watches, after every change.
+
+Video is VP9. The sender encrypts each encoded frame as a whole with SFrame, before it
+becomes packets, and the sound in the same way. Both use the same key and counter, and
+the `video_id` as the key ID. The key goes only to those in `ShareWatchers`, in a
+`VoiceShare` whose `video_id` is set and whose `MediaSecrets` have only `video`.
+Generate a new one when someone stops watching. Ask for a key frame after receiving a
+key, as the frame before it could not be read.
+
+The relay reads the VP9 payload descriptor, which is not encrypted, to find key frames.
+
 ## Positions
 
 Meters in a right-handed space with +Y up and -Z forward. `sequence` must
@@ -226,6 +256,45 @@ for accounts that are not contacts.
 `Discoverable` lets others find the sender with `PeopleSearch` on this server. It is
 off until they turn it on.
 
+## Calls
+
+`CallRing` has the devices of everyone else in a private conversation ring. The sender
+has to be in voice there first. Each device gets a `CallEvent`, which names the caller
+and says when it stops. Answering means joining voice there, and `CallDecline` declines.
+All devices of that person then get the new state. The caller learns that someone
+declined or did not answer. A call that rings when a device connects comes after the
+`DirectList`.
+
+If nobody answers, the server adds a `TextEvent` with `missed_call` to the conversation.
+Calls need the same consent as text. Agents neither ring nor are rung.
+
+`Mute` turns the notifications of a scope off or on, and `MuteList` has all that are off.
+Clients decide themselves what to notify of. Nothing else depends on it.
+
+## Files
+
+`Allowances` says whether the user may send files, and how large they may be. Owners read
+and change the rules of the server with `ServerRulesRequest` and `ServerRules`.
+
+1. Choose a random `id` and `key` for each file. Split it into pieces of 65,520 bytes. An
+   empty file has one empty piece.
+2. Encrypt each piece with ChaCha20-Poly1305. The nonce is three zero bytes, the number of
+   the piece as eight bytes, big-endian, and a last byte that is 1 for the last piece and
+   otherwise 0.
+3. Send `FileStart` with the encrypted size. `FileState` says how many bytes the server
+   has already, so uploads go on after a break. Send `FileData` from there, in order.
+4. Send the message. In a scope that the server can read, `TextPublish.files` has the
+   `Attachment`s. In a `SealedText` they are in the encrypted `Letter`, `format` is 1, and
+   `files` has only the ids of the files and previews.
+
+`FileRequest` asks for a piece of a file whose message the user may read. The server
+deletes files with their message, and uploads without one after an hour. `FileDrop`
+deletes such an upload at once.
+
+Everything in an `Attachment` comes from the sender. Check the size, never use the name as
+a path, and draw only formats that cannot run code. Remove metadata from photos before
+sending them.
+
 ## Private conversations
 
 `DirectOpen` names people by handle and is answered with a `Direct`. Its `scope`
@@ -255,5 +324,8 @@ the selected text. Agent conversations use `text` because the agent runs on
 the server. Older stored messages remain readable as unencrypted history.
 
 ## Unused so far
+
+`WakeAddress`, `Wake`, `WakeNews` and the `Push` messages are for waking phones through
+Apple and Google. No server or client uses them yet.
 
 `capabilities` and `kinds` are reserved for extensions and currently ignored.

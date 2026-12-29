@@ -104,6 +104,11 @@ impl Frames {
         }
     }
 
+    /// Whether there is a key to encrypt with.
+    pub fn can_encrypt(&self) -> bool {
+        self.sender.is_some()
+    }
+
     pub fn encrypt(&mut self, data: &[u8]) -> Option<Vec<u8>> {
         if data.is_empty() {
             return None;

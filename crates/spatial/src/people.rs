@@ -7,6 +7,7 @@ use bevy::prelude::*;
 
 use crate::look::{Dotted, LINE, PLATE, Paint, SYSTEM, YOU, glowing, matte, name_color, part};
 use crate::phone::Phone;
+use crate::screens::Screens;
 use crate::world::{Person, Player};
 
 /// How far people move before a step is complete.
@@ -17,7 +18,7 @@ const NECK: f32 = 1.06;
 
 pub fn plugin(app: &mut App) {
     app.init_resource::<Shared>()
-        .add_systems(Update, (dress, show_speaking, animate, pulse));
+        .add_systems(Update, (dress, show_speaking, show_heads, animate, pulse));
 }
 
 /// How wide a face is, and the space between its dots.
@@ -109,6 +110,8 @@ fn merged(meshes: impl Iterator<Item = Mesh>) -> Mesh {
 struct Figure {
     body: Entity,
     head: Entity,
+    /// Their face, on the chest of those without a head.
+    badge: Entity,
     /// The phone in their hands.
     device: Entity,
     ring: Entity,
@@ -155,6 +158,11 @@ fn dress(
             head.spawn(piece(&shared.grid, &shared.unlit, middle, 0.08));
             head.spawn(piece(&dots, &lit, middle, 0.08));
         });
+        let chest = Transform::from_xyz(0.0, 0.72, 0.26).with_scale(Vec3::splat(0.45));
+        let badge = commands.spawn((chest, Visibility::Hidden)).id();
+        commands.entity(badge).with_children(|badge| {
+            badge.spawn(piece(&dots, &lit, 0.0, 0.0));
+        });
         // Below their eyes, with its screen toward them and its back to others.
         let held = Transform::from_xyz(0.0, 0.12, 0.44).with_rotation(Quat::from_rotation_x(0.25));
         let device = commands.spawn((held, Visibility::Hidden)).id();
@@ -163,7 +171,7 @@ fn dress(
             device.spawn(piece(&shared.screen, &shared.own, 0.0, -0.03));
         });
         commands.entity(head).add_child(device);
-        commands.entity(body).add_child(head);
+        commands.entity(body).add_children(&[head, badge]);
         let ring = commands
             .spawn((
                 Mesh3d(shared.ring.clone()),
@@ -176,6 +184,7 @@ fn dress(
         commands.entity(entity).insert(Figure {
             body,
             head,
+            badge,
             device,
             ring,
             facing: Quat::IDENTITY,
@@ -210,6 +219,28 @@ fn show_speaking(
         } else {
             shared.own.clone()
         };
+    }
+}
+
+/// Those who share something have a screen instead.
+fn show_heads(
+    people: Query<(&Figure, Has<Screens>)>,
+    mut parts: Query<&mut Visibility, Without<Figure>>,
+) {
+    for (figure, has_screen) in &people {
+        let hidden = if has_screen {
+            figure.head
+        } else {
+            figure.badge
+        };
+        for part in [figure.head, figure.badge] {
+            if let Ok(mut visibility) = parts.get_mut(part) {
+                visibility.set_if_neq(match part == hidden {
+                    true => Visibility::Hidden,
+                    false => Visibility::Inherited,
+                });
+            }
+        }
     }
 }
 

@@ -4,22 +4,28 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use beamspeak_browser::{
-    Config, Engine, SignIn, Standing, leave, load_alias, load_identity, look_up, returned,
+    Capture, Config, Engine, Notices, Ringer, SignIn, Standing, accept_files, is_attentive, leave,
+    load_alias, load_identity, look_up, on_attention, on_seen, pick_files, read_file, returned,
     save_alias, window,
 };
 use beamspeak_core::{
-    Client, ContactAction, Identity, Status, TICK, Talk, hex, is_direct, parse_hex, parse_server,
+    Allowed, Attachment, Client, ContactAction, Identity, Sound, Status, TICK, Talk, hex,
+    is_direct, parse_hex, parse_server,
 };
 use beamspeak_tower::{CHANNEL, LAYOUT, Layout};
 use gloo_timers::callback::{Interval, Timeout};
-use wasm_bindgen::JsCast;
+use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
-use web_sys::{Element, Event, HtmlElement, HtmlInputElement, KeyboardEvent};
+use web_sys::{
+    Element, Event, File, HtmlDialogElement, HtmlElement, HtmlInputElement, KeyboardEvent,
+};
 
 use crate::actions::{self, Action};
 use crate::dom::{get, listen, set_text};
+use crate::files::{self, Use};
+use crate::notices;
 use crate::page::{self, Page, View};
-use crate::{mention, menu};
+use crate::{mention, menu, shares};
 
 /// How long to wait in milliseconds for a server to say what it wants, before
 /// showing the first page without that.
@@ -34,6 +40,8 @@ struct App {
     sign_in: bool,
     /// How the user stands with the server at this URL.
     standing: Option<(String, Standing)>,
+    ringer: Ringer,
+    notices: Notices,
 }
 
 #[derive(Clone)]
@@ -46,8 +54,14 @@ pub fn start() -> Result<(), String> {
         engine: None,
         sign_in: false,
         standing: None,
+        ringer: Ringer::default(),
+        notices: Notices::default(),
     })));
     app.listen();
+    notices::offer();
+    let opener = app.clone();
+    let open = move |server: &str, scope: &str| opener.go_to(server, scope);
+    app.0.borrow_mut().notices.on_open(open);
     if let Some(sign_in) = returned() {
         page::restore_form();
         app.connect(Some(sign_in));
@@ -65,7 +79,14 @@ pub fn start() -> Result<(), String> {
 }
 
 impl Handle {
+    /// Follows whether the user looks at the page.
+    fn attend(&self) {
+        let app = self.clone();
+        on_attention(move || app.update(|client| client.set_attentive(is_attentive())));
+    }
+
     fn listen(&self) {
+        self.attend();
         let on_submit = |id, action: fn(&Self)| {
             let app = self.clone();
             page::on_submit(id, move || action(&app));
@@ -186,20 +207,32 @@ impl Handle {
             }
         });
         on("voice", "click", Self::toggle_voice);
+        on("share", "click", |app| app.share(Capture::screen()));
+        on("camera", "click", |app| app.share(Capture::camera()));
+        let app = self.clone();
+        listen("shares", "click", move |event: Event| {
+            let target = event.target().map(|it| it.unchecked_into::<Element>());
+            match target.as_ref().and_then(shares::use_of) {
+                Some(shares::Use::Enlarge(number)) => app.update(|client| client.enlarge(number)),
+                Some(shares::Use::Leave(number)) => app.update(|client| client.watch(number, None)),
+                Some(shares::Use::Fill(number)) => shares::fill(number),
+                Some(shares::Use::End(place)) => app.update(|client| client.stop_share(place)),
+                None => {}
+            }
+        });
         on("talk-here", "click", |app| {
             app.update(|client| client.set_voice(true))
         });
         on("return", "click", |app| {
             let place = app.0.borrow().page.talking_at();
             if let Some((server, channel)) = place {
-                if !is_direct(&channel) {
-                    app.show(&server, &channel);
-                    return;
-                }
-                if server != app.0.borrow().page.server() {
-                    app.show(&server, "");
-                }
-                app.show_direct(&channel);
+                app.go_to(&server, &channel);
+            }
+        });
+        on("silence", "click", |app| {
+            let silenced = app.0.borrow().page.silenced();
+            if let Some((scope, is_silent)) = silenced {
+                app.update(|client| client.silence(&scope, !is_silent));
             }
         });
         on("mute", "click", Self::toggle_mute);
@@ -248,7 +281,7 @@ impl Handle {
             app.0.borrow().page.scroll_to_latest();
         });
 
-        for id in ["voice", "mute", "call", "send", "latest"] {
+        for id in ["voice", "mute", "call", "attach", "send", "latest"] {
             // Whoever is typing can go on.
             listen(id, "mousedown", |event: Event| event.prevent_default());
         }
@@ -279,6 +312,10 @@ impl Handle {
             app.write_to(&[button.get_attribute("data-handle").unwrap_or_default()]);
         });
         on_button("logs", |app, button| {
+            if let Some(usage) = files::use_of(button) {
+                let file = app.0.borrow().page.file_of(button);
+                return file.into_iter().for_each(|it| app.use_file(&it, usage));
+            }
             if button.class_list().contains("more") {
                 return app.0.borrow_mut().page.offer_actions(button);
             }
@@ -287,7 +324,18 @@ impl Handle {
                 None => client.load_earlier(),
             });
         });
+        on_button("calls", |app, button| {
+            let get = |name| button.get_attribute(name).unwrap_or_default();
+            let (server, scope) = (get("data-server"), get("data-scope"));
+            if get("data-action") == "Decline" {
+                return app.update(|client| client.decline(&server, &scope));
+            }
+            app.turn_to(View::Chat);
+            app.update(|client| client.answer(&server, &scope));
+            page::focus("text");
+        });
         on_button("server-list", Self::manage_server);
+        self.listen_files();
         on_button("roster-lists", |app, button| {
             if let Some(link) = button.get_attribute("data-link") {
                 if page::copy(&link) {
@@ -386,8 +434,16 @@ impl Handle {
         match started {
             Ok(engine) => {
                 app.page.open(&parse_server(&url).0);
+                engine.update(|client| client.set_attentive(is_attentive()));
+                let (mut changes, handle) = (engine.state.clone(), self.clone());
                 app.engine = Some(engine);
                 app.refresh();
+                // Timers can be a minute late in the background, too late for a call.
+                spawn_local(async move {
+                    while changes.changed().await.is_ok() {
+                        handle.0.borrow_mut().refresh();
+                    }
+                });
             }
             Err(err) => app.page.close(&format!("Cannot connect: {err}")),
         }
@@ -396,7 +452,11 @@ impl Handle {
     fn leave(&self) {
         let mut app = self.0.borrow_mut();
         app.engine = None;
+        app.ringer.play(None);
+        app.notices.close_all();
         app.page.close("");
+        shares::clear();
+        files::clear();
         drop(app);
         self.look_up();
     }
@@ -471,6 +531,20 @@ impl Handle {
         self.turn_to(View::Chat);
         self.update(|client| client.show(server, channel));
         page::focus("text");
+    }
+
+    /// Goes to a channel or private conversation, or to the user's contacts.
+    fn go_to(&self, server: &str, scope: &str) {
+        if scope.is_empty() {
+            return self.turn_to(View::Contacts);
+        }
+        if !is_direct(scope) {
+            return self.show(server, scope);
+        }
+        if server != self.0.borrow().page.server() {
+            self.show(server, "");
+        }
+        self.show_direct(scope);
     }
 
     fn turn_to(&self, view: View) {
@@ -552,6 +626,7 @@ impl Handle {
             user,
             number,
             text,
+            files,
         }) = matter
         else {
             return;
@@ -560,6 +635,7 @@ impl Handle {
         let contact = |action| self.update(|client| client.contact(action));
         match action {
             Action::Copy => drop(page::copy(&text)),
+            Action::Save => files.iter().for_each(|it| self.use_file(it, Use::Save)),
             Action::Write => {
                 let handle = self.0.borrow().page.contact_handle(&user);
                 self.write_to(&[handle]);
@@ -576,7 +652,7 @@ impl Handle {
                 }
             }
             Action::Report => {
-                let what = if text.is_empty() {
+                let what = if number == 0 && text.is_empty() && files.is_empty() {
                     "your report"
                 } else {
                     "your report and this message"
@@ -586,7 +662,8 @@ impl Handle {
                      They can answer only if they are your contacts.\n\nWhat is wrong? (optional)"
                 );
                 if let Ok(Some(reason)) = window().prompt_with_message(&question) {
-                    self.update(|client| client.report(&channel, user, number, &text, &reason));
+                    let said = (&*text, &*files);
+                    self.update(|client| client.report(&channel, user, number, said, &reason));
                 }
             }
             Action::Block => {
@@ -611,13 +688,123 @@ impl Handle {
     fn say(&self) {
         // As the user saw it: private words must never get into a channel.
         let private = self.0.borrow().page.is_private();
-        let text = self.0.borrow().page.take_message();
-        if let Some(text) = text {
+        let channel = self.0.borrow().page.channel();
+        let message = self.0.borrow_mut().page.take_message();
+        if let Some((text, files)) = message {
             self.update(|client| match private {
+                _ if !files.is_empty() => client.send_files(&channel, &text, files),
                 true => client.say_direct(&text),
                 false => client.say(&text),
             });
         }
+    }
+
+    fn listen_files(&self) {
+        let app = self.clone();
+        let take = move |files: Vec<File>| app.attach(files);
+        accept_files(take.clone());
+        listen("attach", "click", move |_: Event| pick_files(take.clone()));
+        let app = self.clone();
+        on_seen(move |picture| {
+            let file = app.0.borrow().page.file_of(&picture);
+            // It is only watched until it is there.
+            if let Some(file) = file.filter(|_| picture.has_attribute("data-glimpse"))
+                && let Some(glimpse) = file.glimpse()
+            {
+                app.update(|client| client.load_file(&file, glimpse));
+            }
+        });
+        let on_item = |id, action: fn(&Self, u64)| {
+            let app = self.clone();
+            listen(id, "click", move |event: Event| {
+                let target = event.target().map(|it| it.unchecked_into::<Element>());
+                let button = target.and_then(|it| it.closest("button").ok()?);
+                let item = button.and_then(|it| it.closest("[data-id]").ok()?);
+                let item = item.and_then(|it| it.get_attribute("data-id")?.parse().ok());
+                item.into_iter().for_each(|item| action(&app, item));
+            });
+        };
+        on_item("attached", |app, id| {
+            app.0.borrow_mut().page.attached.remove(id as u32);
+            app.0.borrow().page.check_message();
+            page::focus("text");
+        });
+        on_item("sending", |app, id| {
+            let channel = app.0.borrow().page.channel();
+            app.update(|client| client.cancel_sending(&channel, id));
+            page::focus("text");
+        });
+        let app = self.clone();
+        listen("viewer", "click", move |event: Event| {
+            let target = event.target().map(|it| it.unchecked_into::<Element>());
+            let button = target.and_then(|it| it.closest("button").ok()?);
+            match button.as_ref().and_then(files::use_of) {
+                Some(usage) => {
+                    let file = files::viewed();
+                    file.into_iter().for_each(|it| app.use_file(&it, usage));
+                }
+                // Anywhere else closes it.
+                None => get::<HtmlDialogElement>("viewer").close(),
+            }
+        });
+        let on_rule = |id, change: fn(&mut beamspeak_core::Rules, &str)| {
+            let app = self.clone();
+            menu::on_choose(id, move |choice| {
+                app.update(|client| {
+                    if let Some(mut rules) = client.state().rules {
+                        change(&mut rules, &choice);
+                        client.set_rules(rules);
+                    }
+                });
+            });
+        };
+        fn allowed(choice: &str) -> Allowed {
+            let mut choices = Allowed::CHOICES.into_iter();
+            choices.find(|it| it.label() == choice).unwrap_or_default()
+        }
+        on_rule("files", |rules, it| rules.files = allowed(it));
+        on_rule("sharing", |rules, it| rules.sharing = allowed(it));
+        on_rule("space", |rules, it| {
+            rules.file_space = it.parse().unwrap_or(rules.file_space);
+        });
+    }
+
+    fn use_file(&self, file: &Attachment, usage: Use) {
+        if files::want(file, usage) {
+            self.update(|client| client.load_file(file, &file.content));
+        }
+    }
+
+    /// Adds these to the message that the user is writing.
+    fn attach(&self, files: Vec<File>) {
+        if !self.0.borrow().page.is_writing() {
+            return;
+        }
+        page::attach_problem("");
+        for file in files {
+            let added = self
+                .0
+                .borrow_mut()
+                .page
+                .attach(&file.name(), file.size() as u64);
+            let Some(id) = added else {
+                continue;
+            };
+            let app = self.clone();
+            spawn_local(async move {
+                let read = read_file(&file).await;
+                let page = &mut app.0.borrow_mut().page;
+                match read {
+                    Ok(content) => page.attached.put(id, content),
+                    Err(why) => {
+                        page.attached.remove(id);
+                        page::attach_problem(&format!("{} {why}", file.name()));
+                    }
+                }
+                page.check_message();
+            });
+        }
+        page::focus("text");
     }
 
     fn toggle_voice(&self) {
@@ -627,6 +814,35 @@ impl Handle {
                 client.set_call(true);
             } else {
                 client.set_voice(in_voice);
+            }
+        });
+    }
+
+    /// Shows others what the user is about to choose.
+    fn share(&self, choice: impl Future<Output = Result<Capture, String>> + 'static) {
+        page::share_problem("");
+        let app = self.clone();
+        let place = move || {
+            let app = app.0.borrow();
+            let voice = app.engine.as_ref().map(|it| it.voice.borrow());
+            voice.and_then(|it| it.voice_place())
+        };
+        let before = place();
+        let app = self.clone();
+        spawn_local(async move {
+            match choice.await {
+                // Those who are there now may be others.
+                Ok(_) if place() != before => {
+                    page::share_problem("Nothing is shared, as you went elsewhere.");
+                }
+                Ok(capture) => {
+                    let remote = app.0.borrow().engine.as_ref().map(Engine::remote);
+                    if let Some(remote) = remote {
+                        remote.share(capture);
+                    }
+                }
+                Err(why) if why.is_empty() => {}
+                Err(why) => page::share_problem(&format!("Nothing is shared. {why}")),
             }
         });
     }
@@ -782,7 +998,14 @@ impl App {
             match talk {
                 Talk::Chat(chat) => self.page.add_chat(chat),
                 Talk::Erase(erase) => self.page.erase(&erase),
+                Talk::Alert(alert) => self.notices.alert(&alert),
+                Talk::Calm(tag) => self.notices.close(&tag),
+                Talk::File(loaded) => files::loaded(&loaded),
             }
+        }
+        let has_pictures = engine.pictures.has_changed().unwrap_or(false);
+        if has_pictures || engine.voice.has_changed().unwrap_or(false) {
+            shares::show(&engine.voice.borrow(), &engine.pictures.borrow_and_update());
         }
         // Fails only without an engine.
         let changed = engine.state.has_changed().unwrap_or(false)
@@ -793,6 +1016,9 @@ impl App {
             let phone = engine.phone.borrow_and_update().clone();
             let voice = engine.voice.borrow_and_update();
             self.page.show(&state, &voice, phone.as_ref());
+            self.ringer.play(Sound::of(&voice));
+            let is_attentive = is_attentive();
+            self.notices.follow_calls(&voice.ringing, is_attentive);
             drop(voice);
             match state.status {
                 Status::Online => self.sign_in = false,

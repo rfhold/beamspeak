@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use beamspeak_core::{
     ContactAction, Earlier, Entry, Erase, Inviting, Limit, LinkPhase, MAX_INVITED, MAX_TEXT_BYTES,
-    Member, State, Talk, is_direct, parse_server, put_first,
+    Member, State, Talk, parse_server, put_first,
 };
 use beamspeak_tower::{Layout, Site};
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -13,13 +13,17 @@ use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, KeyBinding, Subscription, Task, UniformListScrollHandle, Window, px,
+    AnyWindowHandle, App, Context, Entity, KeyBinding, SharedString, Subscription, Task,
+    UniformListScrollHandle, Window, WindowId, px,
 };
 
+use crate::calls::RUNNING;
+use crate::files::Files;
 use crate::log::Log;
 use crate::matter::{Act, Matter};
 use crate::mention::Completion;
 use crate::people::{Row, rows};
+use crate::shares::Shares;
 use crate::{Command, Start, Update};
 
 gpui_kit::actions!(beamspeak, [ToggleVoice, ToggleMute, ToggleCaptions]);
@@ -69,48 +73,64 @@ pub struct BeamSpeak {
     pub(crate) logs: HashMap<(String, String), Log>,
     /// Servers with messages that the user has not seen.
     pub(crate) unread: HashSet<String>,
-    pub(crate) server: Entity<InputState>,
-    pub(crate) alias: Entity<InputState>,
+    /// What the system shows for this window, and where that leads: a server and
+    /// a channel or conversation. By tag.
+    pub(crate) notices: HashMap<String, (String, String)>,
+    /// Whether the user looks at the window.
+    pub(crate) attentive: bool,
+    pub(crate) inputs: Inputs,
+    pub(crate) files: Files,
+    pub(crate) shares: Shares,
     pub(crate) direct_voice: bool,
     /// Whether to show the options that few people need.
     pub(crate) options: bool,
     pub(crate) has_3d: bool,
-    pub(crate) new_channel: Entity<InputState>,
-    /// Whom to write to in private.
-    pub(crate) new_person: Entity<InputState>,
-    /// Lets the user into the server in view.
-    pub(crate) invite_link: Entity<InputState>,
-    /// For how many people the next invite is.
-    pub(crate) invited: Entity<InputState>,
-    /// Whether that shows what was said before.
+    /// Whether the next invite shows what was said before.
     pub(crate) past: bool,
     /// Whose access the user looks at, in [`View::Channel`].
     pub(crate) managed: String,
-    /// From someone who wants to be a contact.
-    pub(crate) contact_link: Entity<InputState>,
-    /// Whom to look for on the server in view.
-    pub(crate) wanted: Entity<InputState>,
-    pub(crate) new_name: Entity<InputState>,
-    pub(crate) new_server: Entity<InputState>,
-    /// The new name of the server that is being renamed.
-    pub(crate) other_name: Entity<InputState>,
     pub(crate) renaming: Option<String>,
     /// Why the servers cannot be changed like that.
     pub(crate) servers_problem: Option<String>,
-    pub(crate) message: Entity<TextareaState>,
     pub(crate) completion: Completion,
     /// Whom or what to remove if the user confirms it.
     pub(crate) removing: Option<Removal>,
     /// What to do about whom if the user confirms it.
     pub(crate) asking: Option<(Act, Matter)>,
-    /// Why the user reports someone.
-    pub(crate) reason: Entity<InputState>,
     pub(crate) people_scroll: UniformListScrollHandle,
     pub(crate) view: View,
     /// For what moves by itself.
     started: Instant,
     ticking: Option<Task<()>>,
-    _subscriptions: [Subscription; 11],
+    /// Absent while the client goes on without one.
+    window: Option<AnyWindowHandle>,
+    /// Whether to do that once the user closes the window.
+    pub(crate) keeps_running: bool,
+}
+
+/// What the user types into. All of it belongs to one window.
+pub(crate) struct Inputs {
+    pub server: Entity<InputState>,
+    pub alias: Entity<InputState>,
+    pub new_channel: Entity<InputState>,
+    /// Whom to write to in private.
+    pub new_person: Entity<InputState>,
+    /// Lets the user into the server in view.
+    pub invite_link: Entity<InputState>,
+    /// For how many people the next invite is.
+    pub invited: Entity<InputState>,
+    /// From someone who wants to be a contact.
+    pub contact_link: Entity<InputState>,
+    /// Whom to look for on the server in view.
+    pub wanted: Entity<InputState>,
+    pub new_name: Entity<InputState>,
+    pub new_server: Entity<InputState>,
+    /// The new name of the server that is being renamed.
+    pub other_name: Entity<InputState>,
+    pub message: Entity<TextareaState>,
+    /// Why the user reports someone.
+    pub reason: Entity<InputState>,
+    _subscriptions: [Subscription; 12],
 }
 
 /// What the user looks at.
@@ -146,24 +166,22 @@ pub enum Removal {
     Link(bool),
 }
 
-impl BeamSpeak {
-    pub fn new(
-        start: Start,
-        commands: UnboundedSender<Command>,
-        mut updates: UnboundedReceiver<Update>,
+impl Inputs {
+    fn new(
+        server: SharedString,
+        alias: SharedString,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        cx: &mut Context<BeamSpeak>,
     ) -> Self {
         let server = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("wss://host")
-                .default_value(start.server)
+                .default_value(server)
         });
-        let options = start.direct_voice;
         let alias = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("What others call you")
-                .default_value(start.alias)
+                .default_value(alias)
         });
         let new_channel = cx.new(|cx| InputState::new(window, cx).placeholder("Join a channel"));
         let mut input = |hint| cx.new(|cx| InputState::new(window, cx).placeholder(hint));
@@ -186,11 +204,11 @@ impl BeamSpeak {
                 .auto_grow(1, 8)
                 .submit_on_enter(true)
         });
-        let on_enter = |action: fn(&mut Self, &mut Window, &mut Context<Self>)| {
-            move |this: &mut Self,
+        let on_enter = |action: fn(&mut BeamSpeak, &mut Window, &mut Context<BeamSpeak>)| {
+            move |this: &mut BeamSpeak,
                   event: &InputEvent,
                   window: &mut Window,
-                  cx: &mut Context<Self>| {
+                  cx: &mut Context<BeamSpeak>| {
                 if let InputEvent::PressEnter { shift: false, .. } = event {
                     action(this, window, cx);
                 }
@@ -198,17 +216,18 @@ impl BeamSpeak {
             }
         };
         let (connect, connect_as, enter, write, say, redeem, add, rename, confirm) = (
-            on_enter(Self::connect),
-            on_enter(Self::connect),
-            on_enter(Self::enter_channel),
-            on_enter(Self::write_to_entered),
-            on_enter(Self::say),
-            on_enter(Self::use_invite),
-            on_enter(Self::add_server),
-            on_enter(Self::rename_server),
-            on_enter(Self::confirm),
+            on_enter(BeamSpeak::connect),
+            on_enter(BeamSpeak::connect),
+            on_enter(BeamSpeak::enter_channel),
+            on_enter(BeamSpeak::write_to_entered),
+            on_enter(BeamSpeak::say),
+            on_enter(BeamSpeak::use_invite),
+            on_enter(BeamSpeak::add_server),
+            on_enter(BeamSpeak::rename_server),
+            on_enter(BeamSpeak::confirm),
         );
         let subscriptions = [
+            cx.observe_window_activation(window, BeamSpeak::attend),
             cx.subscribe_in(&server, window, move |this, _, event, window, cx| {
                 connect(this, event, window, cx)
             }),
@@ -250,10 +269,54 @@ impl BeamSpeak {
                 say(this, event, window, cx)
             }),
         ];
+        Self {
+            server,
+            alias,
+            new_channel,
+            new_person,
+            invite_link,
+            invited,
+            contact_link,
+            wanted,
+            new_name,
+            new_server,
+            other_name,
+            message,
+            reason,
+            _subscriptions: subscriptions,
+        }
+    }
+}
 
-        cx.spawn_in(window, async move |this, cx| {
+impl BeamSpeak {
+    pub fn new(
+        start: Start,
+        commands: UnboundedSender<Command>,
+        mut updates: UnboundedReceiver<Update>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let inputs = Inputs::new(start.server.into(), start.alias.into(), window, cx);
+        let this = cx.weak_entity();
+        cx.on_system_notification_response(move |response, cx| {
+            let shows = this.update(cx, |this, cx| this.respond(&response, cx));
+            if shows.unwrap_or_default() {
+                crate::show(cx);
+            }
+        });
+        cx.spawn(async move |this, cx| {
             while let Some(update) = updates.next().await {
-                let applied = this.update_in(cx, |this, window, cx| this.apply(update, window, cx));
+                let Ok(window) = this.read_with(cx, |this, _| this.window) else {
+                    break;
+                };
+                let applied = match window {
+                    Some(window) => window
+                        .update(cx, |_, window, cx| {
+                            this.update(cx, |this, cx| this.apply(update, Some(window), cx))
+                        })
+                        .flatten(),
+                    None => this.update(cx, |this, cx| this.apply(update, None, cx)),
+                };
                 if applied.is_err() {
                     break;
                 }
@@ -278,51 +341,103 @@ impl BeamSpeak {
             sites: Vec::new(),
             logs: HashMap::new(),
             unread: HashSet::new(),
-            server,
-            alias,
+            inputs,
+            files: Files::new(cx),
+            shares: Shares::new(cx),
             direct_voice: start.direct_voice,
-            options,
+            options: start.direct_voice,
             has_3d: start.has_3d,
             removing: None,
             asking: None,
-            reason,
-            new_channel,
-            new_person,
-            invite_link,
-            invited,
             past: false,
             managed: String::new(),
-            contact_link,
-            wanted,
-            new_name,
-            new_server,
-            other_name,
             renaming: None,
             servers_problem: None,
-            message,
             completion: Completion::default(),
             people_scroll: UniformListScrollHandle::new(),
             view: View::Chat,
+            notices: HashMap::new(),
+            attentive: window.is_window_active(),
             started: Instant::now(),
             ticking: None,
-            _subscriptions: subscriptions,
+            window: Some(window.window_handle()),
+            keeps_running: start.keep_running,
         };
         if start.connect {
             this.connect(window, cx);
         } else {
-            this.server
+            this.inputs
+                .server
                 .update(cx, |server, cx| server.focus(window, cx));
         }
         this
     }
 
-    fn apply(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
+    /// Moves into another window, with what the user has typed.
+    pub(crate) fn enter_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let old = &self.inputs;
+        let (server, alias) = (old.server.read(cx).value(), old.alias.read(cx).value());
+        let draft = old.message.read(cx).value();
+        self.inputs = Inputs::new(server, alias, window, cx);
+        (self.renaming, self.removing, self.asking) = (None, None, None);
+        self.completion = Completion::default();
+        self.window = Some(window.window_handle());
+        self.inputs
+            .message
+            .update(cx, |message, cx| message.insert(draft, window, cx));
+        self.name_message(window, cx);
+        self.show_pictures(cx);
+        match self.connected {
+            true => (self.inputs.message).update(cx, |message, cx| message.focus(window, cx)),
+            false => (self.inputs.server).update(cx, |server, cx| server.focus(window, cx)),
+        }
+        self.send(Command::Hidden(false));
+        self.attend(window, cx);
+        self.calm(RUNNING, cx);
+        cx.notify();
+    }
+
+    /// The user closed this window. Returns whether the client goes on.
+    pub(crate) fn leave_window(&mut self, closed: WindowId, cx: &mut Context<Self>) -> bool {
+        if self.window.is_some_and(|it| it.window_id() != closed) {
+            return true;
+        }
+        self.window = None;
+        self.show_pictures(cx);
+        // Otherwise there is nothing to wait for.
+        if !self.keeps_running || !self.connected {
+            return false;
+        }
+        self.ticking = None;
+        self.attentive = false;
+        self.send(Command::Hidden(true));
+        self.send(Command::Attend(false));
+        self.follow_calls(cx);
+        self.tell_of_running(cx);
+        true
+    }
+
+    pub(crate) fn window(&self) -> Option<AnyWindowHandle> {
+        self.window
+    }
+
+    pub(crate) fn keep_running(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.keeps_running = on;
+        self.send(Command::KeepRunning(on));
+        cx.notify();
+    }
+
+    fn apply(&mut self, update: Update, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let mut window = window;
         match update {
             // Whatever was still on its way when the user left is ignored.
             _ if !self.connected => return,
             Update::State(state, voice) => {
-                if self.state.is_none() {
-                    self.message
+                if self.state.is_none()
+                    && let Some(window) = window.as_deref_mut()
+                {
+                    self.inputs
+                        .message
                         .update(cx, |message, cx| message.focus(window, cx));
                 }
                 self.unread.remove(&state.server);
@@ -335,8 +450,14 @@ impl BeamSpeak {
                     }
                 }
                 let before = self.place();
+                let was_online = self.state.as_ref().is_some_and(State::is_online);
+                let is_back = state.is_online() && !was_online;
                 self.state = Some(*state);
+                if is_back {
+                    self.load_again();
+                }
                 self.voice = Some(*voice);
+                self.follow_calls(cx);
                 self.arrive(before, window, cx);
             }
             Update::Phone(phone) => {
@@ -369,11 +490,16 @@ impl BeamSpeak {
                     log.add(chat.entry, cx);
                 }
             }
+            Update::Talk(Talk::Alert(alert)) => self.alert(alert, cx),
+            Update::Talk(Talk::Calm(tag)) => self.calm(&tag, cx),
+            Update::Talk(Talk::File(loaded)) => self.file_loaded(loaded, cx),
             Update::Servers(layout, writable) => {
                 self.sites = layout.list(&self.home);
                 self.layout = layout;
                 self.writable = writable;
             }
+            Update::Pictures(pictures) => self.follow_pictures(pictures, cx),
+            Update::ShareProblem(why) => self.share_failed(why),
             Update::Problem(problem) => {
                 self.disconnect(window, cx);
                 self.problem = Some(problem);
@@ -397,7 +523,7 @@ impl BeamSpeak {
     fn arrive(
         &mut self,
         before: Option<(String, String, String)>,
-        window: &mut Window,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         self.people = self.in_view().map(rows).unwrap_or_default().into();
@@ -413,11 +539,21 @@ impl BeamSpeak {
             self.removing = None;
         }
         self.asking = None;
+        self.load_again();
         self.completion = Completion::default();
-        if let Some((server, channel, title)) = now.filter(|it| !it.1.is_empty()) {
+        if let Some((server, channel, _)) = now.filter(|it| !it.1.is_empty()) {
             self.log((server, channel), cx);
+            if let Some(window) = window {
+                self.name_message(window, cx);
+            }
+        }
+    }
+
+    /// Says where the next message goes.
+    fn name_message(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, _, title)) = self.place().filter(|it| !it.1.is_empty()) {
             let mark = if self.phone.is_some() { "" } else { "#" };
-            self.message.update(cx, |message, cx| {
+            self.inputs.message.update(cx, |message, cx| {
                 message.set_placeholder(format!("Message {mark}{title}"), window, cx);
             });
         }
@@ -503,7 +639,7 @@ impl BeamSpeak {
 /// What the user does.
 impl BeamSpeak {
     pub(crate) fn connect(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let server = self.server.read(cx).value().trim().to_string();
+        let server = self.inputs.server.read(cx).value().trim().to_string();
         if server.is_empty() {
             return;
         }
@@ -518,9 +654,10 @@ impl BeamSpeak {
         self.writable = false;
         self.send(Command::Connect {
             server,
-            alias: self.alias.read(cx).value().trim().to_string(),
+            alias: self.inputs.alias.read(cx).value().trim().to_string(),
             direct_voice: self.direct_voice,
         });
+        self.send(Command::Attend(self.attentive));
         cx.notify();
     }
 
@@ -531,28 +668,40 @@ impl BeamSpeak {
         self.phone = None;
         self.moving = None;
         self.view = View::Chat;
-        self.server
+        self.inputs
+            .server
             .update(cx, |input, cx| input.set_value(server, window, cx));
         self.connect(window, cx);
     }
 
-    pub(crate) fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn disconnect(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.leave_with(Command::Disconnect, window, cx);
     }
 
     pub(crate) fn visit_in_3d(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.leave_with(Command::VisitIn3d, window, cx);
+        self.leave_with(Command::VisitIn3d, Some(window), cx);
     }
 
-    fn leave_with(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+    fn leave_with(
+        &mut self,
+        command: Command,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         self.connected = false;
+        self.files.leave(window.as_deref_mut(), cx);
+        self.leave_shares(cx);
+        self.calm_all(cx);
         self.state = None;
         self.voice = None;
         self.phone = None;
         self.view = View::Chat;
         self.send(command);
-        self.server
-            .update(cx, |server, cx| server.focus(window, cx));
+        if let Some(window) = window {
+            self.inputs
+                .server
+                .update(cx, |server, cx| server.focus(window, cx));
+        }
         cx.notify();
     }
 
@@ -586,16 +735,18 @@ impl BeamSpeak {
     ) {
         self.turn_to(View::Chat, cx);
         self.send(Command::WriteTo(people));
-        self.message
+        self.inputs
+            .message
             .update(cx, |message, cx| message.focus(window, cx));
     }
 
     fn write_to_entered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let entered = self.new_person.read(cx).value();
+        let entered = self.inputs.new_person.read(cx).value();
         let names = entered.split([' ', ',']).filter(|name| !name.is_empty());
         let people: Vec<_> = names.map(String::from).collect();
         if !people.is_empty() {
-            self.new_person
+            self.inputs
+                .new_person
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.write_to(people, window, cx);
         }
@@ -603,18 +754,10 @@ impl BeamSpeak {
 
     /// Goes to where the user is in voice.
     pub(crate) fn go_to_voice(&mut self, cx: &mut Context<Self>) {
-        let (Some(state), Some(voice)) = (&self.state, &self.voice) else {
-            return;
-        };
-        let (server, channel) = (voice.server.clone(), voice.channel.clone());
-        if !is_direct(&channel) {
-            self.turn_to(View::Chat, cx);
-            return self.send(Command::Show { server, channel });
+        if let Some(voice) = &self.voice {
+            let (server, channel) = (voice.server.clone(), voice.channel.clone());
+            self.go_to(&server, &channel, cx);
         }
-        if server != state.server {
-            self.show(&server, cx);
-        }
-        self.show_direct(&channel, cx);
     }
 
     /// Goes to the server at this URL, wherever the user was there.
@@ -628,7 +771,7 @@ impl BeamSpeak {
 
     /// Joins the channel typed below the list, adding it to the list.
     fn enter_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.new_channel.read(cx).value();
+        let name = self.inputs.new_channel.read(cx).value();
         let name = name.trim().trim_start_matches('#').to_string();
         if name.is_empty() {
             return;
@@ -640,26 +783,40 @@ impl BeamSpeak {
             self.list_channel(&server, &name);
         }
         self.join(&name, cx);
-        self.new_channel
+        self.inputs
+            .new_channel
             .update(cx, |input, cx| input.set_value("", window, cx));
-        self.message
+        self.inputs
+            .message
             .update(cx, |message, cx| message.focus(window, cx));
     }
 
     pub(crate) fn say(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.message.read(cx).value().trim().to_string();
+        let text = self.inputs.message.read(cx).value().trim().to_string();
         let is_open = |it: &State| it.is_online() && it.closed.is_none();
         let online = self.in_view().is_some_and(is_open);
         // What cannot be sent stays, so that it can be sent later.
-        if text.is_empty() || text.len() > MAX_TEXT_BYTES || !online {
+        let has_files = self.files.has_attached();
+        if text.is_empty() && !has_files || text.len() > MAX_TEXT_BYTES || !online {
             return;
         }
+        if has_files && !(self.files.is_ready() && self.may_send_files(cx)) {
+            return;
+        }
+        let files = self.files.take_attached();
+        let channel = self.in_view().map(|it| it.channel.clone());
         // Named here, so that private words never get into a channel.
         self.send(match self.phone {
+            _ if has_files => Command::SendFiles {
+                channel: channel.unwrap_or_default(),
+                text,
+                files,
+            },
             Some(_) => Command::SayDirect(text),
             None => Command::Say(text),
         });
-        self.message
+        self.inputs
+            .message
             .update(cx, |message, cx| message.set_value("", window, cx));
         let place = self
             .in_view()
@@ -806,22 +963,31 @@ impl BeamSpeak {
     }
 
     pub(crate) fn use_invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let link = self.invite_link.read(cx).value().trim().to_string();
+        let link = self.inputs.invite_link.read(cx).value().trim().to_string();
         if !link.is_empty() {
             self.send(Command::UseInvite(link));
-            self.invite_link
+            self.inputs
+                .invite_link
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
     }
 
     pub(crate) fn invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let people = self.invited.read(cx).value().trim().parse().unwrap_or(1);
+        let people = self
+            .inputs
+            .invited
+            .read(cx)
+            .value()
+            .trim()
+            .parse()
+            .unwrap_or(1);
         self.send(Command::Invite {
             people: people.clamp(1, MAX_INVITED),
             channel: self.managed.clone(),
             history: self.past,
         });
-        self.invited
+        self.inputs
+            .invited
             .update(cx, |input, cx| input.set_value("1", window, cx));
     }
 
@@ -833,7 +999,7 @@ impl BeamSpeak {
             return;
         }
         if state.is_some_and(|it| it.server == self.home) {
-            self.disconnect(window, cx);
+            self.disconnect(Some(window), cx);
         } else {
             let home = self.home.clone();
             self.show(&home, cx);
@@ -842,16 +1008,17 @@ impl BeamSpeak {
 
     /// Finds out whose contact link that is.
     pub(crate) fn look_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let link = self.contact_link.read(cx).value().trim().to_string();
+        let link = self.inputs.contact_link.read(cx).value().trim().to_string();
         if !link.is_empty() {
             self.send(Command::Contact(ContactAction::Look(link)));
-            self.contact_link
+            self.inputs
+                .contact_link
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
     }
 
     pub(crate) fn search(&mut self, cx: &mut Context<Self>) {
-        let text = self.wanted.read(cx).value().trim().to_string();
+        let text = self.inputs.wanted.read(cx).value().trim().to_string();
         self.send(Command::Search(text));
     }
 
@@ -923,11 +1090,11 @@ impl BeamSpeak {
 
     pub(crate) fn add_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (name, server) = (
-            self.new_name.read(cx).value(),
-            self.new_server.read(cx).value(),
+            self.inputs.new_name.read(cx).value(),
+            self.inputs.new_server.read(cx).value(),
         );
         if self.change_servers(|layout, _| layout.add(&name, &server)) {
-            for input in [&self.new_name, &self.new_server] {
+            for input in [&self.inputs.new_name, &self.inputs.new_server] {
                 input.update(cx, |input, cx| input.set_value("", window, cx));
             }
         }
@@ -942,7 +1109,7 @@ impl BeamSpeak {
         cx: &mut Context<Self>,
     ) {
         self.renaming = Some(site.url.clone());
-        self.other_name.update(cx, |input, cx| {
+        self.inputs.other_name.update(cx, |input, cx| {
             input.set_value(site.name.clone(), window, cx);
             input.focus(window, cx);
         });
@@ -950,7 +1117,7 @@ impl BeamSpeak {
     }
 
     pub(crate) fn rename_server(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let name = self.other_name.read(cx).value();
+        let name = self.inputs.other_name.read(cx).value();
         if let Some(url) = self.renaming.clone()
             && self.change_servers(|layout, _| layout.rename(&url, &name))
         {
@@ -963,7 +1130,9 @@ impl BeamSpeak {
 impl Render for BeamSpeak {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.keep_moving(cx);
+        self.begin_messages();
         let page = v_flex()
+            .relative()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -984,6 +1153,8 @@ impl Render for BeamSpeak {
             .flex_1()
             .min_w_0()
             .h_full()
+            .children(self.calls(voice, cx))
+            .children(self.shares(voice, window, cx))
             .children(self.tip(state, cx))
             .children(self.trouble(troubled, cx));
         page.child(
@@ -1003,5 +1174,7 @@ impl Render for BeamSpeak {
                     row.child(self.list_people(cx))
                 }),
         )
+        .children(self.viewer(cx))
+        .children(self.filled(voice, cx))
     }
 }

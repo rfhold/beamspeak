@@ -6,14 +6,17 @@ use beamspeak_protocol::{Body, Envelope, Message, Signal, clean_alias, invite_li
 use beamspeak_voice::proximity::{Gains, Hearing, Pose};
 
 use crate::accounts::{self, Grant, PassProblem};
+use crate::client::Alert;
+use crate::files::{self, Attachment, Loaded, NewFile, StoredFile, Transfers};
 use crate::identity::{self, Identity};
 use crate::letters::{self, Audience};
 use crate::state::{
-    Channel, ChannelAccess, Contact, Contacts, Direct, Earlier, Inviting, Keep, Limit, Link,
-    LinkPhase, Member, OpenInvite, Person, Preview, Relation, Remark, Roster, State, Status,
-    is_direct,
+    Allowed, Channel, ChannelAccess, Contact, Contacts, Direct, Earlier, Inviting, Keep, Limit,
+    Link, LinkPhase, Member, OpenInvite, Person, Preview, Relation, Remark, Roster, Rules,
+    ShareSize, State, Status, is_direct,
 };
 
+mod news;
 mod voice_keys;
 
 /// How often to call [`Session::tick`].
@@ -90,10 +93,26 @@ pub enum Output {
         voice_id: u32,
         key: MediaKey,
     },
+    /// As [`Self::Media`], for something shared. An empty key means that there
+    /// is none any more.
+    Video {
+        link: u64,
+        /// Where the user's own goes, or `None` for what others share.
+        place: Option<usize>,
+        /// Marks its packets from the relay, as in [`crate::Share::number`].
+        number: u32,
+        key: MediaKey,
+    },
     /// Add this to the chat history.
     Chat(Chat),
     /// Remove this from the chat history.
     Erase(Erase),
+    /// Tell the user of this outside of the window.
+    Alert(Alert),
+    /// Take back the alert with this tag.
+    Calm(String),
+    /// How it goes with a file that the user wants to see.
+    File(Loaded),
     /// Something shared was there already, or has changed.
     Object(Object),
     /// Get a pass from the service at this URL, for [`crate::Client::got_pass`].
@@ -121,6 +140,10 @@ pub enum Call {
     /// Make an offer to the server's relay, to send one voice and receive
     /// this many. Their packets name who is speaking.
     Relay { voices: usize },
+    /// Make an offer to the server's relay for what people share. It sends the
+    /// full video, the small one and the sound for each of two places, and
+    /// receives four times a video and a sound, whose packets name the share.
+    Shares,
     /// Make an offer to another participant.
     Offer,
     /// Answer another participant's offer.
@@ -182,11 +205,18 @@ impl Erase {
     }
 }
 
-/// A change of the chat history, for whoever shows it.
+/// A change of the chat history, or something else to tell, for whoever shows
+/// it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Talk {
     Chat(Chat),
     Erase(Erase),
+    /// See [`Output::Alert`].
+    Alert(Alert),
+    /// See [`Output::Calm`].
+    Calm(String),
+    /// See [`Output::File`].
+    File(Loaded),
 }
 
 /// Something that everyone in a channel shares, or everyone on the server.
@@ -214,11 +244,25 @@ pub enum Entry {
         number: u64,
         /// Who wrote it, as in [`Member::user`].
         user: [u8; 32],
+        /// Whether this is a call that nobody answered. The text says so too.
+        missed_call: bool,
+        files: Vec<Attachment>,
     },
     Notice(String),
 }
 
 impl Entry {
+    /// Whether this is about a call that nobody answered.
+    pub fn is_missed_call(&self) -> bool {
+        matches!(
+            self,
+            Self::Message {
+                missed_call: true,
+                ..
+            }
+        )
+    }
+
     /// Whether this can go under the same heading as the entry before it.
     pub fn continues(&self, previous: &Entry) -> bool {
         match (previous, self) {
@@ -359,7 +403,9 @@ pub struct Session {
     /// The tick at which to get the next consent. `None` while that happens.
     consent_due: Option<u64>,
     /// What waits for the first one, since this tick.
-    unsent: (u64, Vec<String>),
+    unsent: (u64, Vec<pb::Letter>),
+    files: Transfers,
+    shares: voice_keys::Shares,
     /// Whom the server knows not to be contacts any more.
     ended: BTreeSet<[u8; 32]>,
     /// The last question about contacts before each of them was seen in a
@@ -378,6 +424,7 @@ pub struct Session {
     opened: Option<String>,
     /// Whom the server says that the user has blocked, if it remembers that.
     listed_blocks: Option<BTreeMap<[u8; 32], String>>,
+    news: news::News,
     /// The user's conversations with nobody but them.
     hidden: BTreeMap<String, Direct>,
     /// The number of the last report, until the server has taken it.
@@ -437,8 +484,17 @@ impl Session {
             channel: String::new(),
             keep: None,
             earlier: Earlier::Nothing,
+            file_limit: 0,
+            can_share: false,
+            shares: Vec::new(),
+            video: None,
+            sending: Vec::new(),
+            rules: None,
             in_voice: false,
             muted: false,
+            calling: BTreeSet::new(),
+            ringing: Vec::new(),
+            silenced: BTreeSet::new(),
             speaking: false,
             captioning: false,
             caption_problem: None,
@@ -473,6 +529,8 @@ impl Session {
             managed: BTreeSet::new(),
             consent_due: Some(0),
             unsent: (0, Vec::new()),
+            files: Transfers::default(),
+            shares: voice_keys::Shares::default(),
             ended: BTreeSet::new(),
             met: HashMap::new(),
             tip_until: 0,
@@ -482,6 +540,7 @@ impl Session {
             wanted: None,
             opened: None,
             listed_blocks: None,
+            news: Default::default(),
             hidden: BTreeMap::new(),
             report: None,
             volume: 1.0,
@@ -526,18 +585,25 @@ impl Session {
         }
     }
 
-    /// How loud everyone's voice should play. Voices are known by the number
-    /// that the relay marks them with, or else by their link's.
+    /// How loud everyone's voice should play, and what they share. Both are
+    /// known by the number that the relay marks them with, or else voices by
+    /// their link's.
     pub fn gains(&self) -> impl Iterator<Item = (u64, Gains)> {
-        self.state.members.values().filter_map(|member| {
-            let gains = match (&self.hearing, &self.pose, &member.pose) {
-                _ if member.blocked => Gains::SILENT,
-                (None, ..) => Gains::FULL,
-                (Some(hearing), Some(own), Some(other)) => hearing.gains(own, other.position),
-                _ => Gains::SILENT,
-            };
-            Some((self.source(member)?, gains * member.volume.unwrap_or(1.0)))
-        })
+        let members = self.state.members.values();
+        let voices = members.filter_map(|it| Some((self.source(it)?, self.gains_of(it))));
+        let shares = self.state.shown();
+        let shares = shares.filter(|(share, _)| share.watching == Some(ShareSize::Full));
+        voices.chain(shares.map(|(share, sharer)| (share.number.into(), self.gains_of(sharer))))
+    }
+
+    fn gains_of(&self, member: &Member) -> Gains {
+        let gains = match (&self.hearing, &self.pose, &member.pose) {
+            _ if member.blocked => Gains::SILENT,
+            (None, ..) => Gains::FULL,
+            (Some(hearing), Some(own), Some(other)) => hearing.gains(own, other.position),
+            _ => Gains::SILENT,
+        };
+        gains * member.volume.unwrap_or(1.0)
     }
 }
 
@@ -581,10 +647,83 @@ impl Session {
             return self.notice("not sent: no connection");
         }
         let scope = self.state.channel.clone();
+        let letter = pb::Letter {
+            text: text.into(),
+            ..Default::default()
+        };
+        self.publish(scope, letter);
+    }
+
+    /// Sends a message to the channel once its files are there. Goes on with
+    /// that after a lost connection.
+    pub fn send_files(&mut self, text: &str, files: Vec<NewFile>) {
+        if files.is_empty() {
+            return self.say(text);
+        }
+        if self.state.channel.is_empty() {
+            return;
+        }
+        if text.len() > pb::MAX_TEXT_BYTES {
+            return self.notice("not sent: check the length of the message");
+        }
+        let scope = self.state.channel.clone();
+        match files::prepare(files, self.state.file_limit) {
+            Ok(prepared) => self.files.send(&scope, text, prepared),
+            Err(why) => self.notice(&format!("not sent: {why}")),
+        }
+        self.follow_files();
+    }
+
+    pub(crate) fn cancel_sending(&mut self, id: u64) {
+        self.files.cancel(id);
+        self.follow_files();
+    }
+
+    pub(crate) fn load_file(&mut self, from: &Attachment, file: &StoredFile) {
+        self.files.load(from, file);
+        self.follow_files();
+    }
+
+    pub(crate) fn cancel_file(&mut self, id: &files::FileId) {
+        self.files.cancel_load(id);
+        self.follow_files();
+    }
+
+    /// Sends what is next, and deals with what has happened.
+    fn follow_files(&mut self) {
+        loop {
+            while self.state.is_online()
+                && let Some(body) = self.files.next(self.last_id + 1)
+            {
+                self.send(body);
+            }
+            let Some(event) = self.files.poll() else {
+                break;
+            };
+            match event {
+                files::Event::Ready(parcel) => {
+                    let (text, files) = (parcel.text, parcel.files);
+                    self.publish(parcel.scope, pb::Letter { text, files });
+                }
+                files::Event::Failed(why) => self.delivery_failed(&why),
+                files::Event::Loaded(loaded) => self.outputs.push_back(Output::File(loaded)),
+            }
+        }
+        let sending = self.files.sending();
+        if self.state.sending != sending {
+            self.state.sending = sending;
+        }
+    }
+
+    fn publish(&mut self, scope: String, letter: pb::Letter) {
         if scope.is_empty() {
             return;
         }
         if is_direct(&scope) {
+            // Everything else about it is only known in there.
+            if scope != self.state.channel {
+                return self.delivery_failed("you left the conversation");
+            }
             if let Some(why) = &self.state.closed {
                 return self.notice(&format!("not sent: {why}"));
             }
@@ -594,7 +733,7 @@ impl Session {
                     *since = self.ticks;
                 }
                 if unsent.len() < 32 {
-                    unsent.push(text.into());
+                    unsent.push(letter);
                 } else {
                     self.notice("not sent: still waiting for the account service");
                 }
@@ -602,7 +741,7 @@ impl Session {
             }
             let direct = self.state.directs.get(&scope);
             match direct.and_then(|it| it.audience(&scope, &self.user, &self.state.handle)) {
-                Some(Audience::People(people)) => return self.private(text, people),
+                Some(Audience::People(people)) => return self.private(letter, people),
                 Some(Audience::Agents(_)) => {}
                 None => return self.notice("not sent: cannot verify this conversation"),
             }
@@ -610,15 +749,17 @@ impl Session {
         let private = is_direct(&scope);
         self.send(Body::TextPublish(pb::TextPublish {
             scope,
-            text: text.into(),
+            text: letter.text,
+            files: letter.files,
         }));
         if private {
             self.unconfirmed.insert(self.last_id, self.ticks);
         }
     }
 
-    fn private(&mut self, text: &str, people: letters::People) {
-        if text.trim().is_empty() || text.len() > pb::MAX_TEXT_BYTES {
+    fn private(&mut self, letter: pb::Letter, people: letters::People) {
+        let is_empty = letter.text.trim().is_empty() && letter.files.is_empty();
+        if is_empty || letter.text.len() > pb::MAX_TEXT_BYTES {
             return self.notice("not sent: check the length of the message");
         }
         let Some(grant) = &self.grant else {
@@ -629,11 +770,11 @@ impl Session {
             && let Some(sender) = &mut self.sender
             && sender.current(scope, &self.address, grant, &people)
         {
-            return self.send_letter(text);
+            return self.send_letter(&letter);
         }
         if let Some(waiting) = &mut self.waiting {
             if waiting.messages.len() < 32 && waiting.scope == *scope && waiting.people == people {
-                waiting.messages.push(text.into());
+                waiting.messages.push(letter);
             } else {
                 self.notice("not sent: still waiting for encryption keys");
             }
@@ -647,7 +788,7 @@ impl Session {
         self.waiting = Some(letters::Waiting {
             scope: scope.clone(),
             people,
-            messages: vec![text.into()],
+            messages: vec![letter],
             id,
             started: self.ticks,
             request: Some(request.encode_to_vec()),
@@ -675,9 +816,9 @@ impl Session {
         });
     }
 
-    fn send_letter(&mut self, text: &str) {
+    fn send_letter(&mut self, content: &pb::Letter) {
         if let Some(sender) = &mut self.sender
-            && let Some(letter) = sender.encrypt(&self.identity, &self.address, text)
+            && let Some(letter) = sender.encrypt(&self.identity, &self.address, content)
         {
             self.send(Body::SealedText(letter));
             self.unconfirmed.insert(self.last_id, self.ticks);
@@ -687,7 +828,10 @@ impl Session {
     }
 
     pub(crate) fn sending(&self) -> bool {
-        self.waiting.is_some() || !self.unconfirmed.is_empty() || !self.unsent.1.is_empty()
+        self.waiting.is_some()
+            || !self.unconfirmed.is_empty()
+            || !self.unsent.1.is_empty()
+            || self.files.is_sending()
     }
 
     /// The accounts in this conversation, if they have to accept each other.
@@ -730,8 +874,8 @@ impl Session {
                 if self.state.in_voice {
                     self.publish_voice();
                 }
-                for text in std::mem::take(&mut self.unsent.1) {
-                    self.say(&text);
+                for letter in std::mem::take(&mut self.unsent.1) {
+                    self.publish(self.state.channel.clone(), letter);
                 }
             }
             // It lasts longer than one failure.
@@ -1004,6 +1148,16 @@ impl Session {
             }
         }
         self.hide_directs();
+        // They would go on seeing the user as someone who watches.
+        let members = &self.state.members;
+        let shares = self.state.shares.iter().filter(|it| {
+            let sharer = members.get(&it.sharer);
+            it.watching.is_some() && sharer.is_some_and(|it| it.blocked)
+        });
+        let hidden: Vec<_> = shares.map(|it| it.number).collect();
+        for number in hidden {
+            self.watch(number, None);
+        }
     }
 
     fn is_blocked(&self, user: &[u8]) -> bool {
@@ -1019,13 +1173,21 @@ impl Session {
 
     /// Tells the server's owners about someone here, and what they said, if
     /// that is the matter.
-    pub(crate) fn report(&mut self, user: [u8; 32], number: u64, text: &str, reason: &str) {
+    pub(crate) fn report(
+        &mut self,
+        user: [u8; 32],
+        number: u64,
+        text: &str,
+        files: &[Attachment],
+        reason: &str,
+    ) {
         self.send(Body::Report(pb::Report {
             scope: self.state.channel.clone(),
             number,
             user: user.to_vec().into(),
             text: text.into(),
             reason: reason.into(),
+            files: files.iter().map(Attachment::write).collect(),
         }));
         self.report = Some(self.last_id);
     }
@@ -1036,9 +1198,13 @@ impl Session {
             return;
         }
         let own = event.handle == self.state.handle;
-        if let Some(direct) = self.state.directs.get_mut(&event.scope) {
-            direct.newest = direct.newest.max(event.number);
-            direct.fresh |= event.number == 0 && !own;
+        let Some(direct) = self.state.directs.get_mut(&event.scope) else {
+            return;
+        };
+        direct.newest = direct.newest.max(event.number);
+        direct.fresh |= event.number == 0 && !own;
+        if !own && (event.number == 0 || event.number > direct.read) {
+            self.alert_message(event);
         }
     }
 
@@ -1147,6 +1313,8 @@ impl Session {
             }
         } else {
             self.leave_audio();
+            self.leave_shares();
+            self.stop_calling();
             self.state.speaking = false;
             self.state.audio.clear();
             self.close_relay();
@@ -1313,6 +1481,16 @@ impl Session {
         }));
     }
 
+    /// Decides what people may do on the server, for owners.
+    pub fn set_rules(&mut self, rules: Rules) {
+        self.manage(Body::ServerRules(pb::ServerRules {
+            sharing: write_allowed(rules.sharing),
+            files: write_allowed(rules.files),
+            file_space: rules.file_space,
+            file_space_used: 0,
+        }));
+    }
+
     /// Decides who can invite others to the whole server, for owners.
     pub fn set_inviting(&mut self, inviting: &Inviting) {
         let policy = Some(write_policy(inviting));
@@ -1408,6 +1586,9 @@ impl Session {
         if self.watching && self.state.can_manage {
             self.send(Body::MembersRequest(pb::MembersRequest {}));
         }
+        if self.watching && self.state.is_owner {
+            self.send(Body::ServerRulesRequest(pb::ServerRulesRequest {}));
+        }
         if let Some(name) = self.watched.clone().filter(|_| self.state.is_owner) {
             self.send(Body::ChannelAccessRequest(pb::ChannelAccessRequest {
                 name,
@@ -1481,6 +1662,8 @@ impl Session {
 
     /// Returns how long to wait before connecting again, if that is worth it.
     pub fn closed(&mut self, reason: &str) -> Option<Duration> {
+        let mut members = self.state.members.values();
+        let was_ringing = !self.state.calling.is_empty() && !members.any(|it| it.in_voice);
         self.grant = None;
         self.sender = None;
         if self.waiting.take().is_some() {
@@ -1497,19 +1680,31 @@ impl Session {
         if !std::mem::take(&mut self.unsent.1).is_empty() {
             self.delivery_failed("not sent: lost the connection");
         }
+        self.files.interrupt();
+        self.state.rules = None;
         self.clear_members();
         self.leave_past();
         self.state.roster = None;
         self.state.access = None;
         self.state.found = None;
+        self.state.calling.clear();
+        self.forget_rings();
         self.close_relay();
         self.state.id.clear();
         self.challenge = None;
         self.managed.clear();
         if let Status::Refused(_) | Status::SignIn(_) = self.state.status {
+            self.files.fail("the server does not let you in");
+            self.follow_files();
+            // Nobody knows whether they ever come back.
+            self.leave_shares();
             return None;
         }
         self.state.status = Status::Offline(reason.into());
+        if was_ringing {
+            // The call is over, so there is nothing to come back to.
+            self.set_voice(false);
+        }
         let delay = self.backoff;
         self.backoff = (delay * 2).min(MAX_BACKOFF);
         Some(delay)
@@ -1567,6 +1762,7 @@ impl Session {
                 if self.state.in_voice && self.is_exposed() {
                     self.state.in_voice = false;
                     self.state.audio.clear();
+                    self.leave_shares();
                     self.explain_exposure();
                 }
                 if !self.state.alias.is_empty() {
@@ -1616,6 +1812,43 @@ impl Session {
                 });
                 self.state.found = Some(people.collect());
             }
+            Body::Ack(_) if self.files.answered(request_id, None) => self.follow_files(),
+            Body::Error(error) if self.files.answered(request_id, Some(&error)) => {
+                self.follow_files();
+            }
+            Body::FileState(state) => {
+                self.files.told(&state);
+                self.follow_files();
+            }
+            Body::FileData(piece) => {
+                self.files.received(&piece);
+                self.follow_files();
+            }
+            Body::Allowances(allowed) => {
+                self.state.can_share = allowed.share;
+                self.state.file_limit = match allowed.send_files {
+                    true => allowed.max_file_bytes.min(pb::MAX_FILE_BYTES),
+                    false => 0,
+                };
+            }
+            Body::Ack(_) if self.shares.are_asked(request_id) => {
+                self.share_answered(request_id, None);
+            }
+            Body::Error(error) if self.shares.are_asked(request_id) => {
+                self.share_answered(request_id, Some(&error));
+            }
+            Body::ShareEvent(event) if event.scope == *channel => self.share_event(event),
+            Body::ShareWatch(watch) => self.share_unwatched(&watch),
+            Body::ShareWatchers(news) => self.share_watchers(news),
+            Body::ServerRules(rules) if self.watching => {
+                self.state.rules = Some(Rules {
+                    sharing: read_allowed(rules.sharing),
+                    files: read_allowed(rules.files),
+                    file_space: rules.file_space,
+                    file_space_used: rules.file_space_used,
+                });
+            }
+            Body::Error(error) if self.has_rung(request_id) => self.ring_failed(&error),
             Body::Error(error) if self.state.is_online() && self.consented == Some(request_id) => {
                 self.close_direct(&error.message);
             }
@@ -1675,17 +1908,15 @@ impl Session {
                 }
             }
             // A copy of what mentions the user.
-            Body::TextEvent(event) => {
-                let blocked = self.is_blocked(&event.user);
-                let origin = event.origin;
-                let channel = &self.state.channel;
-                if !blocked && !origin.is_empty() && origin != *channel && !is_direct(&origin) {
-                    self.state.mentioned.insert(origin);
-                }
+            Body::TextEvent(event) => self.note_mention(event),
+            Body::CallEvent(event) => self.follow_call(event),
+            Body::MuteList(list) => {
+                self.state.silenced = list.scopes.into_iter().collect();
             }
             Body::Direct(direct) => self.add_direct(direct),
             Body::DirectList(list) => {
                 self.hidden.clear();
+                self.forget_rings();
                 let known: BTreeSet<_> = list.directs.iter().map(|it| it.scope.clone()).collect();
                 self.state.directs.retain(|scope, direct| {
                     // Those in voice follow.
@@ -1699,12 +1930,19 @@ impl Session {
             Body::DirectRead(event) => {
                 if let Some(direct) = self.state.directs.get_mut(&event.scope) {
                     direct.read = direct.read.max(event.number);
+                    if direct.read >= direct.newest {
+                        self.calm(&event.scope);
+                    }
                 }
             }
             Body::DirectCall(mut call) => {
                 if let Some(direct) = self.state.directs.get_mut(&call.scope) {
                     call.talking.retain(|it| direct.people.contains(it));
                     direct.talking = call.talking;
+                    if call.scope == self.state.channel {
+                        let calling = &mut self.state.calling;
+                        calling.retain(|it| !direct.talking.contains(it));
+                    }
                 }
             }
             Body::KeepEvent(event) if event.scope == *channel => self.keeps(&event),
@@ -1877,6 +2115,7 @@ impl Session {
         } else {
             self.forget_key(&event.participant_id);
             self.close(&event.participant_id);
+            self.end_shares(|it| it.sharer == event.participant_id);
             self.state.members.remove(&event.participant_id);
         }
         self.name_everyone();
@@ -1938,7 +2177,7 @@ impl Session {
     }
 
     fn text(&mut self, event: pb::TextEvent) {
-        let remark = Some(self.remark(0, &event.text, false, true));
+        let remark = (!event.missed_call).then(|| self.remark(0, &event.text, false, true));
         if event.participant_id == self.state.id {
             self.state.remark = remark;
         } else if let Some(member) = self.state.members.get_mut(&event.participant_id) {
@@ -2003,16 +2242,24 @@ impl Session {
         } else {
             &event.scope
         };
-        let text = if event.sealed.is_some() {
+        let mut files = event.files.clone();
+        let text = if event.missed_call {
+            files.clear();
+            match event.user == self.user[..] {
+                true => "Nobody answered".into(),
+                false => "Missed call".into(),
+            }
+        } else if event.sealed.is_some() {
             let opened = self.grant.as_ref().and_then(|grant| {
                 letters::open(&self.identity, &self.address, grant, &self.user, event)
             });
-            let Some(text) = opened else {
+            let Some(letter) = opened else {
                 return Entry::Notice(
                     "This device cannot open or verify an encrypted message.".into(),
                 );
             };
-            text
+            files = letter.files;
+            letter.text
         } else if is_direct(origin) {
             let agents = self.state.directs.get(origin).is_some_and(|it| {
                 matches!(
@@ -2023,6 +2270,8 @@ impl Session {
             if agents {
                 event.text.clone()
             } else {
+                // The server could have made this up.
+                files.clear();
                 format!("[Unencrypted] {}", event.text)
             }
         } else {
@@ -2042,6 +2291,8 @@ impl Session {
             mentions: mentions.then(|| own.clone()),
             number: event.number,
             user: event.user.as_ref().try_into().unwrap_or_default(),
+            missed_call: event.missed_call,
+            files: files::read(&files, &self.state.server, origin),
         }
     }
 
@@ -2245,12 +2496,14 @@ impl Session {
 
     fn signal(&mut self, message: pb::RtcSignal) {
         if self.relayed_voices > 0 {
+            let link = match message.video {
+                true => self.state.video,
+                false => self.state.relay,
+            };
             // Never talks to participants, whatever the server says.
-            if let (Some(Signal::AnswerSdp(sdp)), Some(link), true) = (
-                message.signal,
-                self.state.relay,
-                message.from_participant_id.is_empty(),
-            ) {
+            if let (Some(Signal::AnswerSdp(sdp)), Some(link), true) =
+                (message.signal, link, message.from_participant_id.is_empty())
+            {
                 self.outputs
                     .push_back(Output::Answer { link: link.id, sdp });
             }
@@ -2308,9 +2561,12 @@ impl Session {
                 volume: (self.volume < 1.0).then_some(self.volume),
                 muted: self.state.muted,
             }));
+            self.ring();
             if self.relayed_voices > 0 && self.state.relay.is_none() {
                 self.open_relay();
             }
+            self.announce_shares();
+            self.follow_shares();
         }
     }
 
@@ -2337,6 +2593,7 @@ impl Session {
     }
 
     fn clear_members(&mut self) {
+        self.clear_shares();
         self.clear_media();
         for peer in self.peers() {
             self.close(&peer);
@@ -2386,9 +2643,12 @@ impl Session {
 impl Session {
     /// The link's own offer or answer is ready, ICE candidates included.
     pub fn link_described(&mut self, link: u64, sdp: String) {
-        if self.state.relay.is_some_and(|relay| relay.id == link) {
+        let is = |relay: Option<Link>| relay.is_some_and(|relay| relay.id == link);
+        let video = is(self.state.video);
+        if video || is(self.state.relay) {
             return self.send(Body::RtcSignal(pb::RtcSignal {
                 signal: Some(Signal::OfferSdp(without_addresses(&sdp))),
+                video,
                 ..Default::default()
             }));
         }
@@ -2403,7 +2663,7 @@ impl Session {
         self.send(Body::RtcSignal(pb::RtcSignal {
             signal: Some(signal),
             to_participant_id: peer,
-            from_participant_id: String::new(),
+            ..Default::default()
         }));
     }
 
@@ -2446,7 +2706,11 @@ impl Session {
     pub fn tick(&mut self) {
         self.ticks += 1;
         let ticks = self.ticks;
+        self.files.tick(ticks);
+        self.follow_files();
         self.rotate_media();
+        self.tick_shares();
+        self.tick_rings();
         if self
             .waiting
             .as_ref()
@@ -2598,7 +2862,8 @@ impl Session {
         let direct = self.state.members.values_mut();
         let mut links = direct
             .filter_map(|member| member.link.as_mut())
-            .chain(&mut self.state.relay);
+            .chain(&mut self.state.relay)
+            .chain(&mut self.state.video);
         links.find(|link| link.id == id && link.phase != LinkPhase::Failed)
     }
 
@@ -2632,6 +2897,23 @@ fn without_addresses(sdp: &str) -> String {
 /// Control characters could take over a terminal. Line breaks are kept.
 fn printable(text: &str) -> String {
     text.replace(|c: char| c.is_control() && c != '\n', " ")
+}
+
+fn read_allowed(allowed: i32) -> Allowed {
+    match pb::Allowed::try_from(allowed) {
+        Ok(pb::Allowed::Everyone) => Allowed::Everyone,
+        Ok(pb::Allowed::Members) => Allowed::Members,
+        _ => Allowed::Nobody,
+    }
+}
+
+fn write_allowed(allowed: Allowed) -> i32 {
+    let allowed = match allowed {
+        Allowed::Nobody => pb::Allowed::Nobody,
+        Allowed::Members => pb::Allowed::Members,
+        Allowed::Everyone => pb::Allowed::Everyone,
+    };
+    allowed.into()
 }
 
 fn write_policy(inviting: &Inviting) -> pb::InvitePolicy {
@@ -2839,6 +3121,7 @@ mod tests {
             signal: Some(signal),
             to_participant_id: ME.into(),
             from_participant_id: peer.into(),
+            ..Default::default()
         };
         receive(session, Body::RtcSignal(signal));
     }
@@ -2895,6 +3178,119 @@ mod tests {
 
     fn wait(session: &mut Session, ticks: u64) {
         (0..ticks).for_each(|_| session.tick());
+    }
+
+    #[test]
+    fn servers_cannot_write_in_the_name_of_a_contact() {
+        let mut session = session(None);
+        let scope = "direct/1".to_string();
+        let person = |handle: &str| pb::Person {
+            handle: handle.into(),
+            ..Default::default()
+        };
+        session.add_direct(pb::Direct {
+            scope: scope.clone(),
+            people: vec![person("Ann"), person("Bob")],
+            ..Default::default()
+        });
+        let stored = pb::File {
+            id: vec![1; 16].into(),
+            key: vec![2; 32].into(),
+            size: 5,
+        };
+        let file = pb::Attachment {
+            name: "photo.jpg".into(),
+            media_type: "image/jpeg".into(),
+            content: Some(stored),
+            ..Default::default()
+        };
+        let mut event = pb::TextEvent {
+            scope,
+            handle: "Bob".into(),
+            user: vec![2; 32].into(),
+            files: vec![file],
+            ..Default::default()
+        };
+        let shown = |event: &pb::TextEvent| match session.entry(event) {
+            Entry::Message { text, files, .. } => (text, files.len()),
+            _ => panic!("no message"),
+        };
+        assert_eq!(shown(&event), ("[Unencrypted] ".into(), 0));
+        event.missed_call = true;
+        assert_eq!(shown(&event), ("Missed call".into(), 0));
+        // Everyone in a channel reads what the server does.
+        event.missed_call = false;
+        event.scope = "lobby".into();
+        assert_eq!(shown(&event), (String::new(), 1));
+    }
+
+    #[test]
+    fn a_message_follows_its_files_even_after_a_break() {
+        let mut session = session(None);
+        let file = NewFile {
+            name: "notes.txt".into(),
+            data: b"hello".to_vec(),
+            ..Default::default()
+        };
+        drain(&mut session);
+        session.send_files("look", vec![file.clone()]);
+        assert!(session.state().sending.is_empty(), "not allowed yet");
+        assert!(matches!(&drain(&mut session)[..], [Output::Chat(_)]));
+
+        let allowed = pb::Allowances {
+            send_files: true,
+            max_file_bytes: 1000,
+            ..Default::default()
+        };
+        receive(&mut session, Body::Allowances(allowed));
+        assert!(session.state().check_file("a", 1000).is_ok());
+        assert!(session.state().check_file("a", 1001).is_err());
+        session.send_files("look", vec![file]);
+        assert_eq!(session.state().sending.len(), 1);
+        assert!(matches!(&sent(&mut session)[..], [Body::FileStart(_)]));
+        session.closed("gone");
+        assert_eq!(session.state().sending.len(), 1);
+        login(&mut session);
+        receive(&mut session, Body::Allowances(allowed));
+        wait(&mut session, 1);
+        let bodies = sent(&mut session);
+        let start = bodies.iter().find_map(|it| match it {
+            Body::FileStart(it) => Some(it.clone()),
+            _ => None,
+        });
+        let state = pb::FileState {
+            id: start.expect("it starts again").id,
+            received: 0,
+        };
+        receive(&mut session, Body::FileState(state));
+        assert!(matches!(&sent(&mut session)[..], [Body::FileData(_)]));
+        let ack = Envelope::new(session.last_id, Body::Ack(pb::Ack::default()));
+        session.received(&ack.encode_to_vec());
+        let bodies = sent(&mut session);
+        let [Body::TextPublish(said)] = &bodies[..] else {
+            panic!("{bodies:?}");
+        };
+        assert_eq!((&*said.scope, &*said.text), ("lobby", "look"));
+        assert!(session.state().sending.is_empty());
+
+        let mut session = self::session(None);
+        enters(&mut session, "z");
+        drain(&mut session);
+        let event = pb::TextEvent {
+            scope: "lobby".into(),
+            participant_id: "z".into(),
+            files: said.files.clone(),
+            ..Default::default()
+        };
+        receive(&mut session, Body::TextEvent(event));
+        let outputs = drain(&mut session);
+        let [Output::Chat(Chat { entry, .. })] = &outputs[..] else {
+            panic!("{outputs:?}");
+        };
+        let Entry::Message { files, .. } = entry else {
+            panic!("{entry:?}");
+        };
+        assert_eq!(files[0].name, "notes.txt");
     }
 
     #[test]
@@ -3242,6 +3638,8 @@ mod tests {
             mentions: None,
             number: 0,
             user: [0; 32],
+            missed_call: false,
+            files: Vec::new(),
         };
         let first = said("ann", 0);
         assert!(said("ann", 4).continues(&first));
@@ -3272,6 +3670,8 @@ mod tests {
                 mentions: None,
                 number: 0,
                 user: [0; 32],
+                missed_call: false,
+                files: Vec::new(),
             },
             earlier: false,
         };
@@ -3301,6 +3701,8 @@ mod tests {
             mentions: None,
             number,
             user: [user; 32],
+            missed_call: false,
+            files: Vec::new(),
         };
         assert!(erase.covers(&server, "lobby", &said(7, 1)));
         assert!(!erase.covers(&server, "lobby", &said(8, 1)));
@@ -3308,7 +3710,7 @@ mod tests {
         assert!(Erase::Author([1; 32]).covers("", "", &said(0, 1)));
         assert!(!Erase::Author([1; 32]).covers("", "", &said(0, 2)));
 
-        session.report([2; 32], 7, "hi", "rude");
+        session.report([2; 32], 7, "hi", &[], "rude");
         drain(&mut session);
         let id = session.last_id;
         let ack = Envelope::new(id, Body::Ack(pb::Ack::default()));
@@ -3406,7 +3808,11 @@ mod tests {
                 .filter(|out| matches!(out, Output::Keys { .. }))
                 .count()
         };
-        session.private("one", people.clone());
+        let letter = |text: &str| pb::Letter {
+            text: text.into(),
+            ..Default::default()
+        };
+        session.private(letter("one"), people.clone());
         assert_eq!(keys(&mut session), 0);
         receive(&mut session, keeps(0));
         assert_eq!(keys(&mut session), 1);
@@ -3423,7 +3829,7 @@ mod tests {
 
         session.waiting = None;
         session.leave_past();
-        session.private("two", people);
+        session.private(letter("two"), people);
         assert_eq!(keys(&mut session), 0);
         receive(&mut session, keeps(0));
         assert_eq!(keys(&mut session), 1);

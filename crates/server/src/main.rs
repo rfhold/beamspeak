@@ -6,7 +6,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use beamspeak_protocol::IceServer;
 use beamspeak_relay::Rules;
-use beamspeak_server::{Config, Members, Object, OnChange, Server, Trust, gateway};
+use beamspeak_server::{
+    Allowed, Config, Members, Object, OnChange, Permissions, Server, Trust, gateway,
+};
 use beamspeak_store::{Store, Turn};
 use beamspeak_tower::{CHANNEL, HEARING, LAYOUT, LIFT, Layout, Lift};
 use clap::{Parser, value_parser};
@@ -114,6 +116,18 @@ struct Args {
     #[arg(long, value_name = "FILE")]
     refuse_words: Option<PathBuf>,
 
+    /// Keep files from messages in this folder. Without it nobody can send any.
+    #[arg(long, value_name = "DIR", requires = "store")]
+    files_dir: Option<PathBuf>,
+
+    /// Who may send files until an owner decides.
+    #[arg(long, value_name = "WHO", default_value = "members")]
+    files: Allowed,
+
+    /// Who may share screens, windows and cameras until an owner decides.
+    #[arg(long, value_name = "WHO", default_value = "members")]
+    sharing: Allowed,
+
     /// Let clients reach this server through this one, so that it never sees
     /// their IP address. May be repeated.
     #[arg(long = "gateway-to", value_name = "URL", value_parser = parse_server_url)]
@@ -123,6 +137,11 @@ struct Args {
     /// [default: the one after the last voice worker's]
     #[arg(long, value_name = "PORT")]
     gateway_port: Option<u16>,
+
+    /// Port for screens and cameras that people in voice share, over UDP and
+    /// TCP. [default: the one after --gateway-port]
+    #[arg(long, value_name = "PORT")]
+    video_port: Option<u16>,
 
     /// Accept users who come through the server at this address, which can
     /// then act as them here. Without this, any will do if anyone may join,
@@ -276,6 +295,11 @@ async fn serve(args: Args, store: Option<Store>) -> Result<()> {
         address: voice_address,
         port: gateway_port.context("--gateway-port is needed")?,
     };
+    let video_port = args.video_port.or_else(|| match gateway.port {
+        0 => Some(0),
+        port => port.checked_add(1),
+    });
+    let video_port = video_port.context("--video-port is needed")?;
     let range = if layout.is_some() {
         HEARING.falloff.far
     } else {
@@ -292,6 +316,7 @@ async fn serve(args: Args, store: Option<Store>) -> Result<()> {
     };
     let config = Config {
         relay: (!args.direct_voice).then_some(relay),
+        video: Some((voice_address, video_port).into()),
         trust,
         members: members.map(Arc::new),
         accounts: args.accounts,
@@ -309,12 +334,22 @@ async fn serve(args: Args, store: Option<Store>) -> Result<()> {
         refused_words,
         on_change,
         store,
+        rules: Permissions {
+            files: args.files,
+            sharing: args.sharing,
+            ..Default::default()
+        },
+        files: args.files_dir,
+        ring: None,
     };
     let server = Server::bind(args.addr, config).await?;
     let addr = server.local_addr()?;
     println!("server: ws://{addr}");
     for entrance in server.voice_entrances() {
         println!("voice: {entrance}");
+    }
+    if let Some(entrance) = server.video_entrance() {
+        println!("sharing: {entrance}");
     }
     if let Some(entrance) = server.gateway_entrance() {
         println!("voice to other servers: {entrance}");

@@ -2,7 +2,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use beamspeak_core::{Inviting, Member, OpenInvite, Person, State};
+use beamspeak_core::{Allowed, Inviting, Member, OpenInvite, Person, Rules, State, file_size};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::NumberInput;
@@ -11,6 +11,7 @@ use gpui_kit::component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, ClipboardItem, Context, Div, FontWeight, Hsla, TestSupportExt, div, px};
 
+use crate::Command;
 use crate::app::{BeamSpeak, Removal, View};
 use crate::assets::Glyph;
 use crate::contacts::{content, page, section};
@@ -102,7 +103,7 @@ impl BeamSpeak {
     fn invitation(&self, state: &State, cx: &mut Context<Self>) -> Div {
         let shown = state.invite.as_ref();
         let Some(invite) = shown.filter(|it| it.channel == self.managed) else {
-            let people = NumberInput::new(&self.invited).accessibility_label("People");
+            let people = NumberInput::new(&self.inputs.invited).accessibility_label("People");
             let label = div().text_color(cx.theme().muted_foreground);
             let past = (!self.managed.is_empty() && state.is_owner).then(|| {
                 Checkbox::new("past")
@@ -261,7 +262,76 @@ impl BeamSpeak {
         };
         let line = row(usize::from(!is_server), cx);
         let line = line.child(words("Who can invite others".into(), note.into(), muted));
-        vec![section("Rules", None, cx), rules.child(line.child(menu))]
+        let mut rules = rules.child(line.child(menu));
+        if let Some(current) = state.rules.filter(|_| is_server) {
+            for line in self.server_rules(current, cx) {
+                rules = rules.child(line);
+            }
+        }
+        vec![section("Rules", None, cx), rules]
+    }
+
+    /// What people may do on the whole server.
+    fn server_rules(&self, current: Rules, cx: &mut Context<Self>) -> [Div; 3] {
+        let muted = cx.theme().muted_foreground;
+        let allowed = |change: fn(&mut Rules, Allowed)| {
+            Allowed::CHOICES.map(|it| {
+                let mut rules = current;
+                change(&mut rules, it);
+                (it.label().to_string(), rules)
+            })
+        };
+        let spaces = current.spaces().into_iter().map(|(file_space, label)| {
+            let rules = Rules {
+                file_space,
+                ..current
+            };
+            (label, rules)
+        });
+        let used = file_size(current.file_space_used);
+        let lines = [
+            (
+                "files",
+                "Who can send files",
+                "Up to 25 MB each. They go when their message does.".to_string(),
+                allowed(|rules, it| rules.files = it).to_vec(),
+            ),
+            (
+                "space",
+                "Space for files",
+                format!("{used} used. Once it is full, nobody can send more."),
+                spaces.collect(),
+            ),
+            (
+                "sharing",
+                "Who can share screens and cameras",
+                "In channels and in calls.".to_string(),
+                allowed(|rules, it| rules.sharing = it).to_vec(),
+            ),
+        ];
+        let mut index = 0;
+        lines.map(|(id, name, note, choices)| {
+            index += 1;
+            let shown = choices.iter().find(|it| it.1 == current);
+            let shown = shown.map(|it| it.0.clone()).unwrap_or_default();
+            let this = cx.entity();
+            let menu = Button::new(id)
+                .small()
+                .label(shown)
+                .accessibility_label(name)
+                .dropdown_caret(true)
+                .dropdown_menu(move |menu, _, _| {
+                    choices.iter().fold(menu, |menu, (label, rules)| {
+                        let (this, rules) = (this.clone(), *rules);
+                        let item = PopupMenuItem::new(label.clone())
+                            .checked(rules == current)
+                            .on_click(move |_, _, cx| this.read(cx).send(Command::SetRules(rules)));
+                        menu.item(item)
+                    })
+                });
+            let line = row(index, cx);
+            line.child(words(name.into(), note, muted)).child(menu)
+        })
     }
 
     fn roster(&self, state: &State, private: bool, cx: &mut Context<Self>) -> Vec<Div> {

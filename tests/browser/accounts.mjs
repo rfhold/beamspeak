@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { launch, sleep, until } from "./firefox.mjs";
@@ -100,9 +100,10 @@ try {
       `127.0.0.1:${port}`, "--web-dir", "target/web", "--web-addr", `127.0.0.1:${webPort}`,
       "--trust-issuer", issuer, "--accounts", accounts, ...options,
     ]);
+  const filesFolder = join(folder, "files");
   const hidden = serve(
     PRIVATE, PRIVATE_WEB, "--store", join(folder, "private.sqlite"), "--members", "--tower",
-    "--gateway-port", "18827",
+    "--gateway-port", "18827", "--files-dir", filesFolder,
   );
   const friend = serve(
     FRIEND, FRIEND_WEB, "--store", join(folder, "friend.sqlite"), "--members", "--trust-gateway", url(PRIVATE),
@@ -656,9 +657,13 @@ try {
   await says(guest, "just between us");
   await label(guest, "count", "End-to-end encrypted");
   assert.equal(contains(chatStore, "just between us"), false);
+  // Only what someone looks at counts as read.
+  await guest.activate();
   await holds("nothing new", guest, `${direct("Ann")}?.className === ""`);
   await write(guest, "got it");
   await says(page, "got it");
+  await page.activate();
+  await holds("nothing new", page, `${direct("Bob")}?.className === ""`);
   await guest.navigate("about:blank");
   // Reopen the conversation on a new sender session with Bob offline.
   await page.reload();
@@ -726,6 +731,203 @@ try {
   await calls(guest, "Call");
   step("they call each other, and the call goes on in a channel");
 
+  // Headless browsers show no notifications, so this only writes them down.
+  await guest.activate();
+  await guest.eval(`void (() => {
+    window.notes = [];
+    window.Notification = class {
+      static permission = "granted";
+      static requestPermission() { return Promise.resolve("granted"); }
+      constructor(title, options) {
+        Object.assign(this, { title, tag: options.tag, body: options.body, isOpen: true });
+        window.notes.push(this);
+      }
+      close() { this.isOpen = false; }
+    };
+  })()`);
+  const noted = (title) => `window.notes.findLast((it) => it.title.includes(${JSON.stringify(title)}))`;
+  const notes = () => guest.eval("window.notes.length");
+  const ringing = `!document.getElementById("calls").hidden && document.getElementById("calls").textContent.includes("Ann is calling")`;
+  const callButton = (action) => guest.eval(`void document.querySelector('#calls [data-action="${action}"]').click()`);
+  const silence = async (wanted) => {
+    await guest.activate();
+    await press(guest, "silence");
+    await holds(wanted, guest, `document.getElementById("silence").title === "${wanted}"`);
+  };
+  const missed = (page, text) => holds(text, page,
+    `[...document.querySelectorAll(".log:not([hidden]) .missed")].at(-1)?.textContent === "${text}"`);
+  await press(guest, "home");
+  await press(guest, "notify");
+  await holds("the first notification", guest, `!!${noted("Notifications are on")}`);
+  assert.equal(await guest.eval(`document.getElementById("notify").checked`), true);
+  await shot(guest, "web-notify");
+  await lobby(guest);
+  await write(page, "are you there");
+  await holds("a notification", guest, `${noted("Ann wrote to you")}?.isOpen`);
+  assert.equal(await guest.eval(`JSON.stringify(window.notes).includes("are you there")`), false);
+  await guest.eval(`void ${noted("Ann wrote to you")}.onclick()`);
+  await label(guest, "title", "Ann");
+  await says(guest, "are you there");
+  await guest.activate();
+  await holds("no notification", guest, `!${noted("Ann wrote to you")}.isOpen`);
+  step("notifications tell of messages, but not what they say, and lead there");
+
+  await lobby(guest);
+  await pressCall(page);
+  await holds("a call", guest, ringing);
+  await holds("a notification of it", guest, `${noted("Ann is calling")}?.isOpen`);
+  await label(guest, "title", "lobby");
+  await shot(guest, "web-calling");
+  await callButton("Decline");
+  await holds("silence", guest, `document.getElementById("calls").hidden && !${noted("Ann is calling")}.isOpen`);
+  await calls(page, "Call");
+  await pressCall(page);
+  await holds("another call", guest, ringing);
+  await pressCall(page);
+  await holds("silence", guest, `document.getElementById("calls").hidden`);
+  await missed(page, "Nobody answered");
+  await guest.eval(`void ${direct("Ann")}.click()`);
+  await missed(guest, "Missed call");
+  await shot(guest, "web-missed");
+  assert.equal(await guest.eval(`document.querySelectorAll(".log:not([hidden]) .missed").length`), 1);
+  step("a call rings anywhere, can be declined, and leaves a note if it is missed");
+
+  await silence("Turn notifications on here");
+  await lobby(guest);
+  await page.activate();
+  const before = await notes();
+  await write(page, "no hurry");
+  await holds("something new", guest, `${direct("Ann")}?.className === "unread"`);
+  await pressCall(page);
+  await holds("a quiet call", guest, ringing);
+  await sleep(500);
+  assert.equal(await notes(), before);
+  await guest.activate();
+  await callButton("Answer");
+  await label(guest, "title", "Ann");
+  await calls(guest, "Hang up");
+  await hearsVoice(guest);
+  await hearsVoice(page);
+  await pressCall(guest);
+  await pressCall(page);
+  await calls(guest, "Call");
+  await silence("Turn notifications off here");
+  step("a silenced conversation notifies nobody, and its calls can still be answered");
+
+  // `make` runs in the page and returns files, which are dropped there.
+  const drop = async (page, make) => {
+    await page.activate();
+    await page.eval(`(async () => {
+      const dataTransfer = new DataTransfer();
+      for (const it of await (${make})()) dataTransfer.items.add(it);
+      const drop = new DragEvent("drop", { dataTransfer, bubbles: true, cancelable: true });
+      document.getElementById("chat").dispatchEvent(drop);
+    })()`);
+  };
+  const attached = (page, count) => holds(`${count} files to send`, page,
+    `document.querySelectorAll("#attached li").length === ${count} && !document.getElementById("send").disabled`);
+  const onDisk = () => readdirSync(filesFolder).map((it) => readFileSync(join(filesFolder, it)));
+  const figure = (name) => `[...document.querySelectorAll(".log:not([hidden]) figure")].find((it) => it.innerHTML.includes("${name}"))`;
+  for (const each of [page, guest]) {
+    await each.eval(`void (() => {
+      window.confirm = () => true;
+      window.saved = [];
+      // The page may not fetch its own links, so remember what is behind them.
+      const link = URL.createObjectURL.bind(URL), blobs = new Map();
+      URL.createObjectURL = (blob) => {
+        const url = link(blob);
+        blobs.set(url, blob);
+        return url;
+      };
+      // Instead of a download.
+      HTMLAnchorElement.prototype.click = function () {
+        blobs.get(this.href).text().then((text) => window.saved.push([this.download, text]));
+      };
+    })()`);
+  }
+  await drop(page, `async () => {
+    const canvas = Object.assign(document.createElement("canvas"), { width: 1600, height: 1200 });
+    const context = canvas.getContext("2d");
+    for (const [index, color] of ["#264653", "#2a9d8f", "#e9c46a", "#e76f51"].entries()) {
+      context.fillStyle = color;
+      context.fillRect(index * 400, 0, 400, 1200);
+    }
+    // Grain, as small pictures need no preview.
+    const grain = context.getImageData(0, 800, 1600, 400);
+    for (let index = 0; index < grain.data.length; index++) if (index % 4 !== 3) grain.data[index] += Math.random() * 80 - 40;
+    context.putImageData(grain, 0, 800);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg"));
+    if (blob.size <= 256 * 1024) throw new Error("too small for a preview");
+    const place = "PLACE OF THE PHOTO";
+    // A comment, right after the start.
+    const comment = new Uint8Array([0xff, 0xfe, 0, place.length + 2, ...new TextEncoder().encode(place)]);
+    const photo = new File([blob.slice(0, 2), comment, blob.slice(2)], "beach.jpg", { type: "image/jpeg" });
+    return [photo, new File(["SECRET PLANS"], "plans.txt", { type: "text/plain" }), new File(["no"], "wrong.txt")];
+  }`);
+  await attached(page, 3);
+  await page.eval(`void document.querySelector("#attached li:last-child button").click()`);
+  await attached(page, 2);
+  await shot(page, "web-attached");
+  await write(page, "from the beach");
+  await says(guest, "from the beach");
+  assert.equal(await page.count("#attached li"), 0);
+  await guest.activate();
+  await holds("the preview", guest, `${figure("beach.jpg")}?.querySelector("img")?.naturalWidth === 960`);
+  await shot(guest, "web-files");
+  await guest.eval(`void ${figure("beach.jpg")}.querySelector("button.picture").click()`);
+  await holds("the picture", guest, `document.getElementById("viewer").open && document.querySelector("#viewer img").naturalWidth === 1600`);
+  await shot(guest, "web-viewer");
+  await guest.eval(`void document.querySelector('#viewer [data-use="save"]').click()`);
+  await holds("the saved picture", guest, `window.saved[0]?.[0] === "beach.jpg"`);
+  assert.equal(await guest.eval(`window.saved[0][1].includes("PLACE OF THE PHOTO")`), false, "the photo tells no place");
+  await guest.keys("Escape");
+  await holds("no picture", guest, `!document.getElementById("viewer").open`);
+  await guest.eval(`void ${figure("plans.txt")}.querySelector('[data-use="save"]').click()`);
+  await holds("the saved text", guest, `window.saved[1]?.join() === "plans.txt,SECRET PLANS"`);
+  assert.equal(onDisk().length, 3, "two files and a preview");
+  assert.ok(!onDisk().some((it) => it.includes("SECRET PLANS")), "the server cannot read them");
+  for (const text of ["SECRET PLANS", "plans.txt"]) assert.equal(contains(chatStore, text), false);
+  step("a picture and a file go to a contact, and the server cannot read them");
+
+  await drop(page, `async () => {
+    const canvas = Object.assign(document.createElement("canvas"), { width: 640, height: 360 });
+    const context = canvas.getContext("2d");
+    const recorder = new MediaRecorder(canvas.captureStream(30), { mimeType: "video/webm" });
+    const parts = [];
+    recorder.ondataavailable = (it) => parts.push(it.data);
+    recorder.start();
+    for (let index = 0; index < 60; index++) {
+      context.fillStyle = "#2a9d8f";
+      context.fillRect(0, 0, 640, 360);
+      context.fillStyle = "#e9c46a";
+      context.fillRect(index * 8, 120, 120, 120);
+      await new Promise((resolve) => setTimeout(resolve, 33));
+    }
+    await new Promise((resolve) => { recorder.onstop = resolve; recorder.stop(); });
+    return [new File(parts, "ball.webm", { type: "video/webm" })];
+  }`);
+  await attached(page, 1);
+  // Files need no text.
+  await press(page, "send");
+  await guest.activate();
+  await holds("its preview", guest, `${figure("ball.webm")}?.querySelector("img")?.naturalWidth === 640`);
+  await shot(guest, "web-video");
+  await guest.eval(`void ${figure("ball.webm")}.querySelector(".picture").click()`);
+  await holds("the video", guest, `${figure("ball.webm")}?.querySelector("video")?.currentTime > 0.2`);
+  await shot(guest, "web-video-playing");
+  step("a video plays inside a message");
+
+  await page.activate();
+  const options = `${figure("plans.txt")}.closest(".row").querySelector("button.more")`;
+  await page.eval(`void ${options}.click()`);
+  const remove = `[...document.querySelectorAll("#actions:not([hidden]) li")].find((it) => it.textContent === "Delete")`;
+  await holds("Delete", page, `!!${remove}`);
+  await shot(page, "web-options-files");
+  await page.eval(`void ${remove}.click()`);
+  await holds("the message to go", guest, `!${figure("plans.txt")}`);
+  await until("its files to go", () => onDisk().length === 2);
+  step("files go with their message");
+
   // On the phone in 3D.
   await guest.activate();
   await guest.navigate(`${web(PUBLIC_WEB)}tower.html?server=${encodeURIComponent(url(PRIVATE))}`);
@@ -773,7 +975,7 @@ try {
   await guest.activate();
   await sleep(1500);
   await shot(guest, "tower-ringing");
-  await guest.drag([1005, 171], [1005, 171]);
+  await guest.drag([788, 194], [788, 194]);
   await hearsVoice(page);
   await hearsVoice(guest);
   await shot(guest, "tower-call");
@@ -963,6 +1165,15 @@ try {
   await trouble(guest, "turned you away");
   await until("nobody to remove", async () => (await page.count("#roster-lists [data-user]")) === 0);
   step("the owner removes them again");
+
+  await holds("the space", page, `document.getElementById("space-note").textContent.includes(" used")`);
+  await shot(page, "web-rules");
+  for (const [choice, hidden] of [["Nobody", true], ["Members", false]]) {
+    await policy(page, "files", choice);
+    await holds(choice, page, `document.querySelector("#files button").textContent === "${choice}"
+      && document.getElementById("attach").hidden === ${hidden}`);
+  }
+  step("the owner decides who can send files");
 
   await press(page, "invite");
   await until("the invite", async () => (await page.count("#roster-lists [data-code]")) === 1);

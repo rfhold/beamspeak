@@ -1,5 +1,8 @@
 //! Tests over real WebSocket connections.
 
+#[path = "server/media.rs"]
+mod media;
+
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -217,8 +220,11 @@ fn subscribe(scope: &str) -> Body {
 }
 
 fn text(scope: &str, text: &str) -> Body {
-    let (scope, text) = (scope.into(), text.into());
-    Body::TextPublish(pb::TextPublish { scope, text })
+    Body::TextPublish(pb::TextPublish {
+        scope: scope.into(),
+        text: text.into(),
+        ..Default::default()
+    })
 }
 
 fn sealed(scope: &str, mentions: &[&str]) -> pb::SealedText {
@@ -237,6 +243,7 @@ fn sealed(scope: &str, mentions: &[&str]) -> pb::SealedText {
         signature: vec![8; 64].into(),
         time_ms: 1,
         archive_until_ms: u64::MAX,
+        ..Default::default()
     }
 }
 
@@ -296,6 +303,7 @@ async fn voice_keys_follow_membership_and_shares_have_one_recipient() {
         epoch: 1,
         sealed: vec![4; 96].into(),
         signature: vec![5; 64].into(),
+        ..Default::default()
     };
     // Nobody learns whether she only reads along.
     ann.request(Body::VoiceShare(share.clone())).await.unwrap();
@@ -345,6 +353,7 @@ fn offer(to: &str) -> Body {
         signal: Some(Signal::OfferSdp("sdp".into())),
         to_participant_id: to.into(),
         from_participant_id: "someone else".into(),
+        ..Default::default()
     })
 }
 
@@ -2699,6 +2708,7 @@ async fn people_erase_report_and_block() {
             user: user.to_vec().into(),
             text: "made up".into(),
             reason: "that hurts".into(),
+            ..Default::default()
         })
     };
     let own = ann.client.request(report(0, ann.user)).await;

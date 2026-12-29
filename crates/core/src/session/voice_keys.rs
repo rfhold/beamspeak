@@ -11,8 +11,11 @@ use zeroize::Zeroizing;
 use super::{Audience, MediaKey, Output, Session, is_direct};
 use crate::keys::{authentic, context, now, pair, random, unwrap, wrap};
 
+mod shares;
 #[cfg(test)]
 mod tests;
+
+pub(super) use shares::Shares;
 
 type Secret = Zeroizing<[u8; 32]>;
 
@@ -62,8 +65,12 @@ fn announcement(address: &str, key: &pb::VoiceKey) -> [u8; 32] {
 }
 
 fn exchange(address: &str, share: &pb::VoiceShare, from: &[u8], to: &[u8]) -> [u8; 32] {
-    context(&[
-        b"beamspeak-share-v1",
+    let video = share.video_id.to_be_bytes();
+    let purpose: &[&[u8]] = match share.video_id {
+        0 => &[b"beamspeak-share-v1"],
+        _ => &[b"beamspeak-video-v1", &video],
+    };
+    let details: &[&[u8]] = &[
         address.as_bytes(),
         share.scope.as_bytes(),
         share.participant_id.as_bytes(),
@@ -71,7 +78,8 @@ fn exchange(address: &str, share: &pb::VoiceShare, from: &[u8], to: &[u8]) -> [u
         &share.epoch.to_be_bytes(),
         from,
         to,
-    ])
+    ];
+    context(&[purpose, details].concat())
 }
 
 fn install(link: u64, sender: bool, voice_id: u32, secret: Option<&Secret>) -> Output {
@@ -182,6 +190,7 @@ impl Session {
         self.forget_key(&id);
         self.room.changed |=
             self.state.captioning || (self.state.in_voice && self.state.members[&id].in_voice);
+        let hello_id = id.clone();
         self.room.peers.insert(
             id,
             Peer {
@@ -194,6 +203,7 @@ impl Session {
                 previous_captions: None,
             },
         );
+        self.watcher_changed(&hello_id, false);
     }
 
     fn media_link(&self, id: &str) -> Option<u64> {
@@ -236,6 +246,7 @@ impl Session {
 
     pub(super) fn forget_key(&mut self, id: &str) {
         if let Some(peer) = self.room.peers.remove(id) {
+            self.watcher_changed(id, true);
             if let Some(link) = self.media_link(id) {
                 self.outputs
                     .push_back(install(link, false, peer.hello.voice_id, None));
@@ -355,10 +366,7 @@ impl Session {
     }
 
     fn distribute(&mut self) {
-        let Some((_, public)) = &self.room.exchange else {
-            return;
-        };
-        if self.room.pending.is_empty() {
+        if self.room.exchange.is_none() || self.room.pending.is_empty() {
             return;
         }
         let time = now();
@@ -396,23 +404,43 @@ impl Session {
                     .as_ref()
                     .map_or_else(Vec::new, |it| it.to_vec())
                     .into(),
-            };
-            let mut share = pb::VoiceShare {
-                scope: self.state.channel.clone(),
-                participant_id: self.state.id.clone(),
-                to: id,
-                epoch: self.room.epoch,
                 ..Default::default()
             };
-            let info = exchange(&self.address, &share, public, &peer.hello.key);
-            let data = Zeroizing::new(bundle.encode_to_vec());
-            let Some(sealed) = wrap(&peer.hello.key, &info, &data) else {
-                continue;
-            };
-            share.signature = self.identity.signature(&context(&[&info, &sealed])).into();
-            share.sealed = sealed.into();
-            shares.push(share);
+            shares.extend(self.seal_share(&id, self.room.epoch, 0, &bundle));
         }
+        self.send_shares(shares);
+    }
+
+    /// Encrypts these for someone, if they can be trusted with it.
+    fn seal_share(
+        &self,
+        id: &str,
+        epoch: u64,
+        video_id: u32,
+        secrets: &pb::MediaSecrets,
+    ) -> Option<pb::VoiceShare> {
+        let (_, public) = self.room.exchange.as_ref()?;
+        let peer = self.room.peers.get(id)?;
+        if peer.expires <= now() {
+            return None;
+        }
+        let mut share = pb::VoiceShare {
+            scope: self.state.channel.clone(),
+            participant_id: self.state.id.clone(),
+            to: id.into(),
+            epoch,
+            video_id,
+            ..Default::default()
+        };
+        let info = exchange(&self.address, &share, public, &peer.hello.key);
+        let data = Zeroizing::new(secrets.encode_to_vec());
+        let sealed = wrap(&peer.hello.key, &info, &data)?;
+        share.signature = self.identity.signature(&context(&[&info, &sealed])).into();
+        share.sealed = sealed.into();
+        Some(share)
+    }
+
+    fn send_shares(&mut self, mut shares: Vec<pb::VoiceShare>) {
         match shares.len() {
             0 => {}
             1 => self.send(Body::VoiceShare(shares.pop().unwrap())),
@@ -420,36 +448,37 @@ impl Session {
         }
     }
 
-    pub(super) fn receive_share(&mut self, share: pb::VoiceShare) {
-        let id = &share.participant_id;
-        let link = self.media_link(id);
-        let Some(peer) = self.room.peers.get_mut(id) else {
-            return;
-        };
-        let Some((secret, public)) = &self.room.exchange else {
-            return;
-        };
-        if share.to != self.state.id
-            || share.epoch <= peer.epoch
-            || share.sealed.len() > 256
-            || peer.expires <= now()
-        {
-            return;
+    /// Decrypts what someone who can be trusted sent to the user.
+    fn open_share(&self, share: &pb::VoiceShare) -> Option<pb::MediaSecrets> {
+        let peer = self.room.peers.get(&share.participant_id)?;
+        let (secret, public) = self.room.exchange.as_ref()?;
+        if share.to != self.state.id || share.sealed.len() > 256 || peer.expires <= now() {
+            return None;
         }
-        let info = exchange(&self.address, &share, &peer.hello.key, public);
-        if authentic(
+        let info = exchange(&self.address, share, &peer.hello.key, public);
+        authentic(
             &peer.hello.device,
             &context(&[&info, &share.sealed]),
             &share.signature,
-        )
-        .is_none()
-        {
+        )?;
+        let plain = unwrap(&secret[..], &info, &share.sealed)?;
+        pb::MediaSecrets::decode(plain.as_slice()).ok()
+    }
+
+    pub(super) fn receive_share(&mut self, share: pb::VoiceShare) {
+        if share.video_id != 0 {
+            return self.receive_video(share);
+        }
+        let id = &share.participant_id;
+        let link = self.media_link(id);
+        let latest = self.room.peers.get(id).map_or(0, |it| it.epoch);
+        if share.epoch <= latest {
             return;
         }
-        let Some(plain) = unwrap(&secret[..], &info, &share.sealed) else {
+        let Some(keys) = self.open_share(&share) else {
             return;
         };
-        let Ok(keys) = pb::MediaSecrets::decode(plain.as_slice()) else {
+        let Some(peer) = self.room.peers.get_mut(id) else {
             return;
         };
         let member = &self.state.members[id];

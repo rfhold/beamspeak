@@ -13,7 +13,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use beamspeak_protocol as pb;
 use beamspeak_protocol::{Body, Envelope, Message, Signal};
-use beamspeak_relay::{Arrivals, Entrance, Peer, Port, Streams};
+use beamspeak_relay::{Arrivals, Entrance, Peer, Port, Room, Streams};
 use futures_util::{SinkExt, StreamExt};
 use ice::stun::{StunMessage, TransId};
 use tokio::net::{TcpStream, UdpSocket, lookup_host};
@@ -65,7 +65,7 @@ impl Gateway {
         }
         let port = Port::bind(SocketAddr::new(config.address, config.port));
         let port = port.with_context(|| format!("cannot use UDP port {}", config.port))?;
-        let (streams, arrivals) = Streams::accept(port.tcp)?;
+        let (streams, arrivals) = Streams::accept(port.tcp, Room::VOICE)?;
         let voice = Arc::new(Forwarder {
             socket: UdpSocket::from_std(port.udp)?,
             streams,
@@ -195,8 +195,9 @@ async fn converse(
         }
     };
     let read = async {
-        // Replaced when the client reconnects its voice.
-        let mut _passage = None;
+        // For voice and for what people share. Each is replaced when the client
+        // connects it again.
+        let mut passages = [None, None];
         while let Some(frame) = timeout(IDLE_TIMEOUT, stream.next()).await? {
             let Frame::Binary(mut bytes) = frame? else {
                 continue;
@@ -206,7 +207,7 @@ async fn converse(
                 && let Some(Signal::AnswerSdp(answer)) = &signal.signal
             {
                 let (answer, passage) = voice.redirect(answer, peer.ip()).await?;
-                _passage = Some(passage);
+                passages[usize::from(signal.video)] = Some(passage);
                 signal.signal = Some(Signal::AnswerSdp(answer));
                 let body = Body::RtcSignal(signal);
                 bytes = Envelope::new(envelope.request_id, body)

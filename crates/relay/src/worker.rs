@@ -2,22 +2,21 @@
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use str0m::ice::StunMessage;
 use str0m::media::{Direction, Mid, Pt};
-use str0m::net::{Protocol, Receive};
 use str0m::rtp::{RtpPacket, RtpWrite, Ssrc};
 use str0m::{Event, IceConnectionState, Input, Output, Rtc};
 use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval};
 
 use crate::crowd::{PlayerId, Turn};
-use crate::port::{Arrivals, Peer, Port, Streams};
+use crate::numbers::Numbers;
+use crate::port::{Arrivals, Peer, Port, Room};
 use crate::relay::{Listener, Routes, Seat, Shared};
+use crate::wire::{self, Wire};
 
 /// How often to look for connections with something due.
 const TICK: Duration = Duration::from_millis(5);
@@ -29,9 +28,9 @@ const QUIET: i8 = -50;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// More than any Opus client sends, which is 50 to 100. Everything beyond
 /// would cost the server that times the number of listeners.
-const PACKETS_PER_SECOND: u32 = 250;
+pub(crate) const PACKETS_PER_SECOND: u32 = 250;
 /// The largest Opus frame.
-const MAX_PAYLOAD: usize = 1275;
+pub(crate) const MAX_PAYLOAD: usize = 1275;
 /// Opus timestamps count 48,000 per second, whatever the bitrate.
 const CLOCK_KHZ: u32 = 48;
 
@@ -45,18 +44,11 @@ pub(crate) enum Work {
 struct Worker<'a> {
     index: usize,
     shared: &'a Shared,
-    socket: tokio::net::UdpSocket,
-    streams: Arc<Streams>,
-    address: SocketAddr,
+    wire: Wire,
     players: HashMap<PlayerId, Player>,
-    /// Players by the name their connection checks carry.
-    names: HashMap<String, PlayerId>,
-    /// Whose packets come from where, as learned from those checks.
-    sources: HashMap<Peer, PlayerId>,
 }
 
 struct Player {
-    /// Random, and new for every connection.
     name: String,
     rtc: Rtc,
     seat: Arc<Seat>,
@@ -73,15 +65,7 @@ struct Player {
 struct Slot {
     mid: Mid,
     source: Option<Source>,
-    /// What to add to the source's numbers.
-    sequence_offset: u64,
-    time_offset: u32,
-    /// The first number given to the source.
-    first: u64,
-    /// The last packet sent.
-    sequence: u64,
-    time: u32,
-    sent: Instant,
+    numbers: Numbers,
 }
 
 /// Packets numbered without gaps. A speaker who reconnects starts over, and
@@ -94,17 +78,12 @@ pub(crate) fn run(index: usize, port: Port, work: mpsc::Receiver<Work>, shared: 
         .build()
         .expect("a runtime");
     runtime.block_on(async {
-        let socket = tokio::net::UdpSocket::from_std(port.udp).expect("a nonblocking socket");
-        let (streams, arrivals) = Streams::accept(port.tcp).expect("a nonblocking listener");
+        let (wire, arrivals) = Wire::open(port, Room::VOICE).expect("nonblocking sockets");
         let worker = Worker {
             index,
             shared,
-            socket,
-            streams,
-            address: port.entrance.address,
+            wire,
             players: HashMap::new(),
-            names: HashMap::new(),
-            sources: HashMap::new(),
         };
         worker.run(work, arrivals).await;
     });
@@ -119,7 +98,7 @@ impl Worker<'_> {
         loop {
             tokio::select! {
                 _ = tick.tick() => self.tick(),
-                _ = self.socket.readable() => self.receive(),
+                () = self.wire.readable() => self.receive(),
                 Some((address, packet)) = arrivals.recv() => {
                     self.take(&packet, Peer { address, tcp: true });
                 }
@@ -128,10 +107,8 @@ impl Worker<'_> {
                         match item {
                             Work::Join(id, rtc, seat) => {
                                 let player = Player::new(*rtc, seat);
-                                self.names.insert(player.name.clone(), id);
+                                self.wire.add(&player.name, id);
                                 self.players.insert(id, player);
-                                // Whatever they connected from before.
-                                self.sources.retain(|_, player| *player != id);
                                 touched.push(id);
                             }
                             Work::Forward(speaker, packet, routes) => {
@@ -154,57 +131,18 @@ impl Worker<'_> {
     fn receive(&mut self) {
         let mut buffer = [0; 2000];
         for _ in 0..BATCH {
-            let (length, address) = match self.socket.try_recv_from(&mut buffer) {
-                Ok(received) => received,
+            match self.wire.receive(&mut buffer) {
+                Ok((length, from)) => self.take(&buffer[..length], from),
                 Err(err) if err.kind() == ErrorKind::WouldBlock => return,
                 // Someone's port has closed, which their timeout deals with.
-                Err(_) => continue,
-            };
-            self.take(
-                &buffer[..length],
-                Peer {
-                    address,
-                    tcp: false,
-                },
-            );
+                Err(_) => {}
+            }
         }
     }
 
     fn take(&mut self, packet: &[u8], from: Peer) {
-        let Ok(contents) = packet.try_into() else {
-            return;
-        };
-        let receive = Receive {
-            proto: if from.tcp {
-                Protocol::Tcp
-            } else {
-                Protocol::Udp
-            },
-            source: from.address,
-            destination: self.address,
-            contents,
-        };
-        let input = Input::Receive(Instant::now(), receive);
-        // Checks go by name. Their address may have belonged to someone else a
-        // moment ago.
-        let check = StunMessage::parse(packet).ok();
-        let id = match &check {
-            Some(check) => {
-                let name = check.split_username().map(|(ours, _)| ours);
-                name.and_then(|name| self.names.get(name)).copied()
-            }
-            None => self.sources.get(&from).copied(),
-        };
-        if let Some(id) = id
-            && let Some(player) = self.players.get_mut(&id)
-            && player.rtc.accepts(&input)
-        {
-            if check.is_some() {
-                self.sources.insert(from, id);
-            }
-            if player.rtc.handle_input(input).is_err() {
-                player.rtc.disconnect();
-            }
+        let players = &mut self.players;
+        if let Some(id) = self.wire.deliver(packet, from, players, |it| &mut it.rtc) {
             // Right away, as it holds only one packet of voice.
             self.drain(id);
         }
@@ -224,7 +162,6 @@ impl Worker<'_> {
         }
 
         let mut seats = self.shared.seats.lock().unwrap();
-        let before = self.players.len();
         self.players.retain(|id, player| {
             let seat = seats.get(id);
             let current = seat.is_some_and(|seat| Arc::ptr_eq(seat, &player.seat));
@@ -235,15 +172,8 @@ impl Worker<'_> {
             }
             stays
         });
-        if self.players.len() < before {
-            self.sources.retain(|_, id| self.players.contains_key(id));
-        }
-        if self.names.len() > self.players.len() {
-            self.names.retain(|name, id| {
-                let player = self.players.get(id);
-                player.is_some_and(|player| player.name == *name)
-            });
-        }
+        drop(seats);
+        self.wire.keep(&self.players, |it| &it.name);
     }
 
     /// Carries out whatever a connection has to do.
@@ -257,15 +187,7 @@ impl Worker<'_> {
                     player.due = due;
                     return;
                 }
-                Ok(Output::Transmit(packet)) => {
-                    let (contents, to) = (&packet.contents, packet.destination);
-                    if packet.proto == Protocol::Tcp {
-                        self.streams.send(contents, to);
-                    } else {
-                        // Lost if the system is overloaded. Voice cannot wait.
-                        let _ = self.socket.try_send_to(contents, to);
-                    }
-                }
+                Ok(Output::Transmit(packet)) => self.wire.send(&packet),
                 Ok(Output::Event(Event::RtpPacket(packet))) => {
                     if player.may_send(&packet) {
                         spread(self.shared, id, player, packet);
@@ -321,7 +243,7 @@ impl Player {
     fn new(mut rtc: Rtc, seat: Arc<Seat>) -> Self {
         let now = Instant::now();
         Self {
-            name: rtc.direct_api().local_ice_credentials().ufrag,
+            name: wire::name(&mut rtc),
             rtc,
             seat,
             joined: now,
@@ -391,12 +313,7 @@ impl Slot {
         Self {
             mid,
             source: None,
-            sequence_offset: 0,
-            time_offset: 0,
-            first: 1,
-            sequence: 0,
-            time: 0,
-            sent: Instant::now(),
+            numbers: Numbers::new(CLOCK_KHZ),
         }
     }
 
@@ -420,25 +337,10 @@ impl Slot {
             {
                 return None;
             }
-            let silence = now.saturating_duration_since(self.sent).as_millis() as u32;
             self.source = Some(source);
-            self.first = self.sequence + 1;
-            self.sequence_offset = self.first.wrapping_sub(theirs);
-            self.time_offset = self
-                .time
-                .wrapping_add(silence.max(20).wrapping_mul(CLOCK_KHZ))
-                .wrapping_sub(time);
+            self.numbers.begin(theirs, time, now);
         }
-        let sequence = theirs.wrapping_add(self.sequence_offset);
-        let time = time.wrapping_add(self.time_offset);
-        // Sent before the source got this slot, but late. Its number is taken.
-        // As they wrap around, such numbers may also be huge.
-        if sequence < self.first || sequence > u64::MAX / 2 {
-            return None;
-        }
-        if sequence > self.sequence {
-            (self.sequence, self.time, self.sent) = (sequence, time, now);
-        }
+        let (sequence, time) = self.numbers.next(theirs, time, now)?;
         Some((sequence, time, changed))
     }
 }

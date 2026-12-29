@@ -99,12 +99,12 @@ impl BeamSpeak {
             .child(
                 div()
                     .flex_1()
-                    .child(Input::new(&self.new_name).aria_label("Name of the server")),
+                    .child(Input::new(&self.inputs.new_name).aria_label("Name of the server")),
             )
             .child(
                 div()
                     .flex_1()
-                    .child(Input::new(&self.new_server).aria_label("Address of the server")),
+                    .child(Input::new(&self.inputs.new_server).aria_label("Address of the server")),
             )
             .child(
                 Button::new("add-server")
@@ -133,7 +133,7 @@ impl BeamSpeak {
     fn server_row(&self, index: usize, site: &Site, cx: &mut Context<Self>) -> Div {
         let line = row(index, cx).child(avatar(&named(&site.name), px(26.), cx));
         if self.renaming.as_ref() == Some(&site.url) {
-            let name = Input::new(&self.other_name).aria_label("New name");
+            let name = Input::new(&self.inputs.other_name).aria_label("New name");
             return line.child(div().flex_1().child(name)).child(
                 Button::new("save-name")
                     .primary()

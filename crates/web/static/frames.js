@@ -9,16 +9,16 @@ export class FrameWorker {
     this.worker.onerror = this.worker.onmessage = this.worker.onmessageerror = failed;
   }
 
-  attach(endpoint, sender, relayed) {
-    const transform = new RTCRtpScriptTransform(this.worker, { sender, relayed });
+  attach(endpoint, sender, relayed, more = {}) {
+    const transform = new RTCRtpScriptTransform(this.worker, { sender, relayed, ...more });
     endpoint.transform = transform;
     if (endpoint.transform !== transform) throw new Error("Voice transform unavailable");
   }
 
-  install(sender, id, bytes) {
+  install(sender, id, bytes, place = 0) {
     // The borrowed view points into the client's wasm memory.
     const key = bytes.slice();
-    this.worker.postMessage({ sender, id, key }, [key.buffer]);
+    this.worker.postMessage({ sender, place, id, key }, [key.buffer]);
   }
 
   close() {

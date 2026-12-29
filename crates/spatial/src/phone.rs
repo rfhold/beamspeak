@@ -4,9 +4,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use beamspeak_core::{ContactAction, Entry, Relation, Talk, is_direct};
 use bevy::prelude::*;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::hud::{Action, button, panel, show_face};
 use crate::look::{Fonts, LINE, MUTED, PANEL, SYSTEM, TEXT, name_color};
+use crate::pictures::Pictures;
 use crate::touch::TouchScreen;
 use crate::world::{Client, Person, Player, Typing};
 
@@ -17,6 +19,8 @@ const NEARBY_LISTED: usize = 3;
 /// The text client shows more.
 const MESSAGES_KEPT: usize = 24;
 const LETTERS_SHOWN: usize = 600;
+/// The largest that pictures in messages get.
+const PICTURE: (f32, f32) = (270.0, 200.0);
 
 /// What is on it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -46,6 +50,8 @@ pub struct Phone {
     contacts: Vec<String>,
     nearby: Vec<[u8; 32]>,
     asking: Vec<[u8; 32]>,
+    /// The server and scope of each call that rings.
+    calls: Vec<(String, String)>,
 }
 
 impl Phone {
@@ -118,6 +124,23 @@ impl Phone {
                 false => ContactAction::Decline(account),
             };
             client.0.update(move |client| client.contact(action));
+        }
+    }
+
+    pub fn take_call(&mut self, index: usize, client: &Client, typing: &mut Typing) {
+        if let Some((server, scope)) = self.calls.get(index).cloned() {
+            self.turn_to(View::Chat(scope.clone()), typing);
+            client
+                .0
+                .update(move |client| client.answer(&server, &scope));
+        }
+    }
+
+    pub fn refuse_call(&self, index: usize, client: &Client) {
+        if let Some((server, scope)) = self.calls.get(index).cloned() {
+            client
+                .0
+                .update(move |client| client.decline(&server, &scope));
         }
     }
 
@@ -197,10 +220,12 @@ impl Phone {
         let mut others = state.directs.values();
         if self.is_out() {
             ("Put phone away (P)", false)
+        } else if !state.ringing.is_empty() {
+            ("Someone is calling (P)", true)
         } else if client.0.call.borrow().is_some() {
             ("In a call (P)", true)
         } else if others.clone().any(|it| !it.talking.is_empty()) {
-            ("Someone is calling (P)", true)
+            ("Others are in a call (P)", true)
         } else if others.any(|it| it.is_unread()) {
             ("New message (P)", true)
         } else if !state.contacts.asking.is_empty() {
@@ -216,8 +241,9 @@ struct Screen;
 
 pub fn plugin(app: &mut App) {
     app.init_resource::<Phone>()
+        .init_resource::<Pictures>()
         .add_systems(Startup, build)
-        .add_systems(Update, (receive, place, show, tell).chain());
+        .add_systems(Update, (receive, turn, place, show, tell).chain());
 }
 
 fn build(mut commands: Commands) {
@@ -244,6 +270,39 @@ fn tell(phone: Res<Phone>, client: NonSend<Client>, mut told: Local<bool>) {
     if is_out != *told {
         *told = is_out;
         client.0.update(move |client| client.set_on_phone(is_out));
+    }
+}
+
+/// Scopes from notifications that the user chose. Empty for the contacts.
+pub struct Chosen(pub UnboundedReceiver<String>);
+
+/// Shows what a notification is about. [`Chosen`] turns the phone to it.
+pub fn look(client: &mut beamspeak_core::Client, scope: &str) {
+    if is_direct(scope) {
+        client.show_direct(scope);
+    } else if scope.is_empty() {
+        client.close_direct();
+    }
+}
+
+fn turn(
+    chosen: Option<NonSendMut<Chosen>>,
+    mut phone: ResMut<Phone>,
+    mut typing: ResMut<Typing>,
+    mut windows: Query<&mut Window>,
+) {
+    let Some(mut chosen) = chosen else {
+        return;
+    };
+    while let Ok(scope) = chosen.0.try_recv() {
+        for mut window in &mut windows {
+            window.focused = true;
+        }
+        if is_direct(&scope) {
+            phone.turn_to(View::Chat(scope), &mut typing);
+        } else if scope.is_empty() {
+            phone.turn_to(View::List, &mut typing);
+        }
     }
 }
 
@@ -290,7 +349,16 @@ fn place(
     }
 }
 
-fn receive(mut client: NonSendMut<Client>, mut phone: ResMut<Phone>, mut typing: ResMut<Typing>) {
+fn receive(
+    mut client: NonSendMut<Client>,
+    mut phone: ResMut<Phone>,
+    mut typing: ResMut<Typing>,
+    mut pictures: ResMut<Pictures>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    if pictures.bypass_change_detection().receive(&mut images) {
+        phone.version += 1;
+    }
     while let Ok(talk) = client.0.chat.try_recv() {
         let chat = match talk {
             Talk::Chat(chat) => chat,
@@ -302,6 +370,12 @@ fn receive(mut client: NonSendMut<Client>, mut phone: ResMut<Phone>, mut typing:
                     messages.retain(|entry| !erase.covers(&host, scope, entry));
                 }
                 phone.version += 1;
+                continue;
+            }
+            // Already handled, if there is a window.
+            Talk::Alert(_) | Talk::Calm(_) => continue,
+            Talk::File(loaded) => {
+                pictures.loaded(loaded);
                 continue;
             }
         };
@@ -463,109 +537,143 @@ fn show(
     mut phone: ResMut<Phone>,
     people: Query<&Person, Without<Player>>,
     screen: Single<Entity, With<Screen>>,
-    fonts: Res<Fonts>,
-    mut shown: Local<Content>,
+    (fonts, mut pictures): (Res<Fonts>, ResMut<Pictures>),
+    mut shown: Local<(Vec<String>, Content)>,
 ) {
+    let calls = {
+        let phone = phone.bypass_change_detection();
+        let state = client.0.state.borrow();
+        let ringing = state.ringing.iter().filter(|_| phone.view != View::Away);
+        let places = ringing.clone();
+        phone.calls = places
+            .map(|it| (it.server.clone(), it.scope.clone()))
+            .collect();
+        ringing.map(|it| it.title()).collect()
+    };
     let now = content(&client, phone.bypass_change_detection(), &people);
+    let now = (calls, now);
     if now == *shown {
         return;
     }
     let mut screen = commands.entity(*screen);
     screen.despawn_related::<Children>();
-    screen.with_children(|screen| match &now {
-        Content::Nothing => {}
-        Content::List {
-            asking,
-            directs,
-            more,
-            contacts,
-            nearby,
-            note,
-        } => {
-            heading(screen, "Private", note, None, &fonts);
-            if !asking.is_empty() {
-                words(screen, "Would like to be your contact", MUTED, &fonts);
-            }
-            for (index, name) in asking.iter().enumerate() {
-                request(screen, index, name, &fonts);
-            }
-            for (index, (name, news)) in directs.iter().enumerate() {
-                let color = if news.is_empty() { MUTED } else { TEXT };
-                person(screen, Action::Direct(index), name, news, color, &fonts);
-            }
-            if *more > 0 {
-                words(screen, &format!("and {more} more"), MUTED, &fonts);
-            }
-            if !contacts.is_empty() {
-                words(screen, "Contacts", MUTED, &fonts);
-            }
-            for (index, (name, news)) in contacts.iter().enumerate() {
-                person(screen, Action::WriteTo(index), name, news, MUTED, &fonts);
-            }
-            if !nearby.is_empty() {
-                words(screen, "In the tower", MUTED, &fonts);
-            }
-            for (index, (name, news)) in nearby.iter().enumerate() {
-                person(screen, Action::Ask(index), name, news, MUTED, &fonts);
-            }
-            if directs.is_empty() && contacts.is_empty() {
-                let hint = "Only your contacts can write to you or call you, and you them.";
-                words(screen, hint, MUTED, &fonts);
-            }
+    screen.with_children(|screen| {
+        for (index, title) in now.0.iter().enumerate() {
+            call(screen, index, title, &fonts);
         }
-        Content::Chat {
-            title,
-            note,
-            tower_voice,
-            talk,
-            ..
-        } => {
-            heading(
-                screen,
+        match &now.1 {
+            Content::Nothing => {}
+            Content::List {
+                asking,
+                directs,
+                more,
+                contacts,
+                nearby,
+                note,
+            } => {
+                heading(screen, "Private", note, None, &fonts);
+                if !asking.is_empty() {
+                    words(screen, "Would like to be your contact", MUTED, &fonts);
+                }
+                for (index, name) in asking.iter().enumerate() {
+                    request(screen, index, name, &fonts);
+                }
+                for (index, (name, news)) in directs.iter().enumerate() {
+                    let color = if news.is_empty() { MUTED } else { TEXT };
+                    person(screen, Action::Direct(index), name, news, color, &fonts);
+                }
+                if *more > 0 {
+                    words(screen, &format!("and {more} more"), MUTED, &fonts);
+                }
+                if !contacts.is_empty() {
+                    words(screen, "Contacts", MUTED, &fonts);
+                }
+                for (index, (name, news)) in contacts.iter().enumerate() {
+                    person(screen, Action::WriteTo(index), name, news, MUTED, &fonts);
+                }
+                if !nearby.is_empty() {
+                    words(screen, "In the tower", MUTED, &fonts);
+                }
+                for (index, (name, news)) in nearby.iter().enumerate() {
+                    person(screen, Action::Ask(index), name, news, MUTED, &fonts);
+                }
+                if directs.is_empty() && contacts.is_empty() {
+                    let hint = "Only your contacts can write to you or call you, and you them.";
+                    words(screen, hint, MUTED, &fonts);
+                }
+            }
+            Content::Chat {
                 title,
                 note,
-                (!talk.is_empty()).then_some(talk),
-                &fonts,
-            );
-            if *tower_voice {
-                words(
+                tower_voice,
+                talk,
+                ..
+            } => {
+                heading(
                     screen,
-                    "Leave tower voice for a private call.",
-                    SYSTEM,
+                    title,
+                    note,
+                    (!talk.is_empty()).then_some(talk),
                     &fonts,
                 );
-            }
-            let View::Chat(scope) = &phone.view else {
-                return;
-            };
-            let column = Node {
-                flex_direction: FlexDirection::Column,
-                // The latest are at the bottom, and older ones leave at the top.
-                justify_content: JustifyContent::FlexEnd,
-                flex_grow: 1.0,
-                flex_basis: px(0),
-                min_height: px(0),
-                overflow: Overflow::clip(),
-                row_gap: px(3),
-                ..default()
-            };
-            screen.spawn(column).with_children(|column| {
-                let mut previous: Option<&Entry> = None;
-                for entry in phone.messages.get(scope).into_iter().flatten() {
-                    let continues = previous.is_some_and(|it| entry.continues(it));
-                    previous = Some(entry);
-                    match entry {
-                        Entry::Notice(text) => words(column, text, MUTED, &fonts),
-                        Entry::Message { name, text, .. } => {
-                            if !continues {
-                                words(column, name, name_color(name), &fonts);
+                if *tower_voice {
+                    words(
+                        screen,
+                        "Leave tower voice for a private call.",
+                        SYSTEM,
+                        &fonts,
+                    );
+                }
+                let View::Chat(scope) = &phone.view else {
+                    return;
+                };
+                let column = Node {
+                    flex_direction: FlexDirection::Column,
+                    // The latest are at the bottom, and older ones leave at the top.
+                    justify_content: JustifyContent::FlexEnd,
+                    flex_grow: 1.0,
+                    flex_basis: px(0),
+                    min_height: px(0),
+                    overflow: Overflow::clip(),
+                    row_gap: px(3),
+                    ..default()
+                };
+                screen.spawn(column).with_children(|column| {
+                    pictures.turn_to(scope);
+                    let mut previous: Option<&Entry> = None;
+                    for entry in phone.messages.get(scope).into_iter().flatten() {
+                        let continues = previous.is_some_and(|it| entry.continues(it));
+                        previous = Some(entry);
+                        match entry {
+                            Entry::Notice(text) => words(column, text, MUTED, &fonts),
+                            Entry::Message {
+                                name, text, files, ..
+                            } => {
+                                if !continues {
+                                    words(column, name, name_color(name), &fonts);
+                                }
+                                let text: String = text.chars().take(LETTERS_SHOWN).collect();
+                                let color = if entry.is_missed_call() { SYSTEM } else { TEXT };
+                                words(column, &text, color, &fonts);
+                                for file in files {
+                                    if let Some(picture) = pictures.of(file, &client) {
+                                        let (width, height) = file.fit(PICTURE.0, PICTURE.1);
+                                        let node = Node {
+                                            width: px(width),
+                                            height: px(height),
+                                            flex_shrink: 0.0,
+                                            ..default()
+                                        };
+                                        column.spawn((node, ImageNode::new(picture)));
+                                    }
+                                    let label = format!("{} ({})", file.name, file.describe());
+                                    words(column, &label, SYSTEM, &fonts);
+                                }
                             }
-                            let text: String = text.chars().take(LETTERS_SHOWN).collect();
-                            words(column, &text, TEXT, &fonts);
                         }
                     }
-                }
-            });
+                });
+            }
         }
     });
     *shown = now;
@@ -623,6 +731,20 @@ fn heading(
         }
     });
     words(parent, note, SYSTEM, fonts);
+}
+
+/// A call that rings, and the answers.
+fn call(parent: &mut ChildSpawnerCommands, index: usize, title: &str, fonts: &Fonts) {
+    let row = Node {
+        column_gap: px(8),
+        flex_shrink: 0.0,
+        ..default()
+    };
+    words(parent, title, SYSTEM, fonts);
+    parent.spawn(row).with_children(|row| {
+        key(row, Action::Answer(index), "Answer", fonts);
+        key(row, Action::Refuse(index), "Decline", fonts);
+    });
 }
 
 /// Someone who asks to be a contact, and the answers.

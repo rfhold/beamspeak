@@ -4,6 +4,7 @@ struct ConversationView: View {
     @Environment(Model.self) private var model
     let opened: () -> Void
     @State private var people = false
+    @State private var height: CGFloat = 600
 
     var body: some View {
         let screen = model.screen
@@ -13,6 +14,7 @@ struct ConversationView: View {
                 Text(tip).foregroundStyle(Color.system).padding(.horizontal, 16).padding(.vertical, 12)
                     .frame(maxWidth: .infinity, alignment: .leading).background(Color.plate)
             }
+            SharesView(height: height)
             if let preview = screen.preview {
                 InvitedView(invitation: preview)
             } else if screen.atHome {
@@ -33,6 +35,7 @@ struct ConversationView: View {
                 }
             }
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
         .background(Color.black)
         .navigationTitle(screen.place.title).navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -57,6 +60,7 @@ struct ConversationView: View {
         }
         .toolbarBackground(Color.black, for: .navigationBar)
         .onChange(of: screen.place) { people = false }
+        .showsFiles()
         .sheet(isPresented: $people) {
             PeopleView {
                 people = false
@@ -176,7 +180,16 @@ private struct MessageView: View {
                                 .font(.small).foregroundStyle(Color.muted)
                         }
                     }
-                    Text(line.text)
+                    if line.missedCall {
+                        HStack(spacing: 6) {
+                            Sign(.hangUp, size: 16)
+                            Text(line.text)
+                        }
+                        .foregroundStyle(Color.failed)
+                    } else if !line.text.isEmpty {
+                        Text(line.text)
+                    }
+                    if !line.files.isEmpty { MessageFiles(files: line.files) }
                 }
                 Spacer(minLength: 0)
             }
@@ -184,14 +197,18 @@ private struct MessageView: View {
             .background(line.mentionsMe ? Color.you.opacity(0.07) : .clear)
             .contentShape(.rect)
             .contextMenu {
-                Button("Copy text") { UIPasteboard.general.string = line.text }
+                if !line.missedCall && !line.text.isEmpty {
+                    Button("Copy text") { UIPasteboard.general.string = line.text }
+                }
+                ForEach(line.files) { file in Button("Save \(file.name)") { model.files.save(file) } }
                 if !line.author.isEmpty {
                     AboutView(relation: line.relation, user: line.author, name: line.name) { ask(matter($0)) }
                 }
                 if line.mayErase { Button("Delete", role: .destructive) { ask(matter(.delete)) } }
             }
             .padding(.top, line.heading ? 10 : 0)
-            .accessibilityElement(children: .combine)
+            // The buttons of files have to be reachable.
+            .accessibilityElement(children: line.files.isEmpty ? .combine : .contain)
         }
     }
 
@@ -240,6 +257,7 @@ private struct VoiceBar: View {
                     if !voice.here && canJoin {
                         Button("Talk here") { model.joinVoice() }.padding(.horizontal, 8)
                     }
+                    if screen.canShare { ShareButton() }
                     GlyphButton(
                         .captions, voice.captions ? "Stop showing what you say as text" : "Show what you say as text",
                         voice.captions ? .you : .muted
@@ -263,9 +281,11 @@ private struct Composer: View {
     @Environment(Model.self) private var model
     let place: Place
     @State private var draft = ""
+    @State private var dropping = false
 
     var body: some View {
-        let ready = model.screen.online && !text.isEmpty
+        let attached = model.files.attached(place), canAttach = model.screen.canAttach
+        let ready = model.screen.online && attached.allSatisfy { $0.content != nil } && !(text.isEmpty && attached.isEmpty)
         VStack(spacing: 0) {
             if !suggested.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -277,15 +297,23 @@ private struct Composer: View {
                 }
                 .padding(.horizontal, 12)
             }
+            Outgoing(place: place)
             HStack(alignment: .bottom, spacing: 0) {
+                if canAttach { AttachButton(place: place) }
                 TextField(hint, text: $draft, prompt: Text(hint).foregroundStyle(Color.muted), axis: .vertical)
                     .lineLimit(1...6).foregroundStyle(Color.bright).padding(.vertical, 11)
                 GlyphButton(.send, "Send", ready ? .you : .muted, act: send).disabled(!ready)
             }
-            .padding(.leading, 14)
+            .padding(.leading, canAttach ? 0 : 14)
             .background(Color.plate, in: .rect(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(.white.opacity(0.13)))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(dropping ? Color.system : .white.opacity(0.13)))
             .padding(.horizontal, 12).padding(.vertical, 8)
+        }
+        .dropDestination(for: Picked.self) { items, _ in
+            if canAttach { model.files.attach(place, items.map(Source.picked)) }
+            return canAttach
+        } isTargeted: {
+            dropping = $0 && canAttach
         }
     }
 
@@ -308,6 +336,11 @@ private struct Composer: View {
     }
 
     private func send() {
-        if !text.isEmpty, model.phone.say(place: place, text: text) { draft = "" }
+        let files = model.files.attached(place).compactMap(\.content)
+        let sent = files.isEmpty
+            ? model.phone.say(place: place, text: text) : model.phone.sendFiles(place: place, text: text, files: files)
+        guard sent else { return }
+        draft = ""
+        model.files.sent(place)
     }
 }

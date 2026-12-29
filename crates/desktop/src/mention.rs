@@ -60,7 +60,7 @@ pub struct Completion {
 impl BeamSpeak {
     /// What is there of a mention before the caret, and who may be meant.
     fn suggestions(&self, cx: &App) -> Option<(String, Vec<Suggestion>)> {
-        let message = self.message.read(cx);
+        let message = self.inputs.message.read(cx);
         let (value, caret) = (message.value(), message.cursor());
         let typed = open_mention(value.get(..caret)?)?;
         let found = self.in_view()?.suggest(typed);
@@ -83,7 +83,7 @@ impl BeamSpeak {
         };
         if let Some(suggestion) = found.get(chosen) {
             let text = format!("{} ", suggestion.handle);
-            self.message.update(cx, |message, cx| {
+            self.inputs.message.update(cx, |message, cx| {
                 let caret = message.cursor();
                 message.set_selected_range(caret - typed.len()..caret, cx);
                 message.replace(text, window, cx);

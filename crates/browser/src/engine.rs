@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use beamspeak_core::{
@@ -17,6 +17,7 @@ use web_sys::{AudioContext, AudioContextState};
 
 use crate::link::{Link, LinkEvent};
 use crate::microphone::{self, Microphone};
+use crate::shares::{Capture, Pictures, ShareEvent, ShareLink};
 use crate::sign_in::{self, SignIn};
 use crate::socket::{Socket, SocketEvent};
 
@@ -58,6 +59,8 @@ pub struct Engine {
     pub objects: mpsc::UnboundedReceiver<Object>,
     /// Names and ids of the microphones, once one has been used.
     pub microphones: watch::Receiver<Vec<(String, String)>>,
+    /// What the user watches and shares.
+    pub pictures: watch::Receiver<Pictures>,
     driver: Handle,
     _tick: Interval,
 }
@@ -81,6 +84,7 @@ impl Engine {
         let (access_sender, access) = watch::channel(BTreeMap::new());
         let (objects_sender, objects) = mpsc::unbounded_channel();
         let (microphones_sender, microphones) = watch::channel(Vec::new());
+        let (pictures_sender, pictures) = watch::channel(Pictures::default());
         let driver = Handle(Rc::new(RefCell::new(Driver {
             url,
             key,
@@ -98,11 +102,14 @@ impl Engine {
             access: access_sender,
             objects: objects_sender,
             microphones: microphones_sender,
+            pictures: pictures_sender,
             socket: None,
             connection: 0,
             heard: 0.0,
             opened: false,
             links: BTreeMap::new(),
+            share_link: None,
+            captures: BTreeMap::new(),
             context: None,
             device: String::new(),
             microphone: None,
@@ -125,6 +132,7 @@ impl Engine {
             access,
             objects,
             microphones,
+            pictures,
             driver,
             _tick: tick,
         })
@@ -134,6 +142,10 @@ impl Engine {
     /// in response to a click or key, or browsers play no sound.
     pub fn update(&self, change: impl FnOnce(&mut Client)) {
         self.driver.update(|driver| change(&mut driver.client));
+    }
+
+    pub fn remote(&self) -> Remote {
+        Remote(Rc::downgrade(&self.driver.0))
     }
 
     /// Has the user sign in, if [`Status::SignIn`] asks for that. This leaves
@@ -161,6 +173,8 @@ impl Drop for Engine {
         driver.request += 1;
         driver.socket = None;
         driver.links.clear();
+        driver.share_link = None;
+        driver.captures.clear();
         driver.microphone = None;
         driver.close_context();
     }
@@ -185,6 +199,7 @@ struct Driver {
     access: watch::Sender<BTreeMap<String, Status>>,
     objects: mpsc::UnboundedSender<Object>,
     microphones: watch::Sender<Vec<(String, String)>>,
+    pictures: watch::Sender<Pictures>,
     socket: Option<Socket>,
     /// Counts connections, so that news from an earlier one can be ignored.
     connection: u64,
@@ -192,6 +207,10 @@ struct Driver {
     heard: f64,
     opened: bool,
     links: BTreeMap<u64, Link>,
+    /// The connection for what people share, and its number.
+    share_link: Option<(u64, ShareLink)>,
+    /// What the user shares, by place.
+    captures: BTreeMap<usize, Capture>,
     /// Analyses voices to tell who is talking. Present while in voice.
     context: Option<AudioContext>,
     device: String,
@@ -200,6 +219,39 @@ struct Driver {
     wanted: Option<String>,
     /// Counts microphone requests, so that an outdated one can be ignored.
     request: u64,
+}
+
+/// Changes the client for as long as its [`Engine`] exists.
+#[derive(Clone)]
+pub struct Remote(Weak<RefCell<Driver>>);
+
+impl Remote {
+    /// See [`Engine::update`].
+    pub fn update(&self, change: impl FnOnce(&mut Client)) {
+        if let Some(driver) = self.0.upgrade() {
+            Handle(driver).update(|driver| change(&mut driver.client));
+        }
+    }
+
+    /// Shows this to people wherever the user is in voice, until they or the
+    /// client end that.
+    pub fn share(&self, capture: Capture) {
+        let Some(driver) = self.0.upgrade() else {
+            return;
+        };
+        let remote = self.clone();
+        Handle(driver).update(|driver| {
+            let sound = capture.has_sound();
+            let Some(place) = driver.client.share(capture.kind, sound) else {
+                return;
+            };
+            capture.on_ended(move || remote.update(|client| client.stop_share(place)));
+            if let Some((_, link)) = &driver.share_link {
+                link.send(place, Some(&capture));
+            }
+            driver.captures.insert(place, capture);
+        });
+    }
 }
 
 #[derive(Clone)]
@@ -222,7 +274,24 @@ impl Handle {
                         socket.send(&message);
                     }
                 }
+                Output::Open {
+                    link,
+                    call: Call::Shares,
+                } => self.open_shares(&mut driver, link),
                 Output::Open { link, call } => self.open_link(&mut driver, link, call),
+                Output::Video {
+                    link,
+                    place,
+                    number,
+                    key,
+                } => {
+                    if let Some((id, active)) = &driver.share_link
+                        && *id == link
+                        && active.install(place, number, key.as_bytes()).is_err()
+                    {
+                        driver.client.link_failed(link);
+                    }
+                }
                 Output::Media {
                     link,
                     sender,
@@ -236,13 +305,23 @@ impl Handle {
                     }
                 }
                 Output::Answer { link, sdp } => {
-                    if let Some(link) = driver.links.get(&link) {
+                    if let Some((id, shares)) = &driver.share_link
+                        && *id == link
+                    {
+                        shares.answer(&sdp);
+                    } else if let Some(link) = driver.links.get(&link) {
                         link.answer(sdp);
                     }
                 }
-                Output::Close { link } => drop(driver.links.remove(&link)),
+                Output::Close { link } => {
+                    driver.links.remove(&link);
+                    driver.share_link.take_if(|(id, _)| *id == link);
+                }
                 Output::Chat(chat) => drop(driver.chat.send(Talk::Chat(chat))),
                 Output::Erase(erase) => drop(driver.chat.send(Talk::Erase(erase))),
+                Output::Alert(alert) => drop(driver.chat.send(Talk::Alert(alert))),
+                Output::Calm(tag) => drop(driver.chat.send(Talk::Calm(tag))),
+                Output::File(loaded) => drop(driver.chat.send(Talk::File(loaded))),
                 Output::Object(object) => drop(driver.objects.send(object)),
                 Output::GetPass(accounts) => self.get_pass(&mut driver, accounts),
                 Output::Keys {
@@ -274,6 +353,7 @@ impl Handle {
                 }
             }
         }
+        driver.follow_shares();
         driver.publish();
     }
 
@@ -385,6 +465,30 @@ impl Handle {
         }
     }
 
+    fn open_shares(&self, driver: &mut Driver, id: u64) {
+        let handle = self.clone();
+        let report = move |event| {
+            handle.update(|driver| match event {
+                ShareEvent::Link(LinkEvent::Described(sdp)) => {
+                    driver.client.link_described(id, sdp);
+                }
+                ShareEvent::Link(LinkEvent::Connected) => driver.client.link_connected(id),
+                ShareEvent::Link(LinkEvent::Failed) => driver.client.link_failed(id),
+                // Whatever arrives is looked at after every change.
+                ShareEvent::Changed => {}
+            });
+        };
+        match ShareLink::open(report) {
+            Ok(link) => {
+                for (place, capture) in &driver.captures {
+                    link.send(*place, Some(capture));
+                }
+                driver.share_link = Some((id, link));
+            }
+            Err(_) => driver.client.link_failed(id),
+        }
+    }
+
     /// Has sound and the microphone open only while they are needed.
     fn follow_voice(&self, driver: &mut Driver) {
         let in_voice = driver.client.is_talking();
@@ -453,6 +557,38 @@ impl Driver {
             link.set_gains(&gains);
         }
         self.connect_microphone();
+    }
+
+    /// Stops capturing what is not shared any more, and shows what arrives.
+    fn follow_shares(&mut self) {
+        let places: Vec<_> = self.client.voice().sharing().map(|it| it.place).collect();
+        while let Some(place) = self
+            .captures
+            .keys()
+            .copied()
+            .find(|it| !places.contains(&Some(*it)))
+        {
+            self.captures.remove(&place);
+            if let Some((_, link)) = &self.share_link {
+                link.send(place, None);
+            }
+        }
+        let own = self.captures.iter();
+        // `it.stream.clone()` would be the browser's own, which captures once
+        // more and goes on when this one is stopped.
+        let own = own.map(|(place, it)| (*place, Clone::clone(&it.stream)));
+        let others = self.share_link.as_ref().map(|(_, it)| it.arriving());
+        let pictures = Pictures {
+            others: others.unwrap_or_default(),
+            own: own.collect(),
+        };
+        self.pictures.send_if_modified(|shown| {
+            let changed = *shown != pictures;
+            if changed {
+                *shown = pictures;
+            }
+            changed
+        });
     }
 
     fn publish(&self) {

@@ -2,7 +2,9 @@
 
 use beamspeak_core::{Contact, Earlier, Member, State, Status, hex, name_dots, name_hue};
 
+use crate::files::Sending;
 use crate::log::known;
+use crate::shares::{Share, shares};
 
 #[derive(Debug, Clone, PartialEq, Default, uniffi::Record)]
 pub struct Screen {
@@ -44,15 +46,30 @@ pub struct Screen {
     pub conversations: Vec<Conversation>,
     /// Where the messages in view are.
     pub place: Place,
+    /// Whether they can send files there. See [`crate::Phone::check_file`].
+    pub can_attach: bool,
+    /// The user's messages there whose files are on their way.
+    pub sending: Vec<Sending>,
     /// Everyone in voice or nearby there. Nobody learns who only reads.
     pub groups: Vec<Group>,
     pub voice_count: String,
     /// Whether there are older messages to load, and whether they are coming.
     pub has_earlier: bool,
     pub loading_earlier: bool,
+    /// Whether the user can turn notifications of that place off, and whether
+    /// they did.
+    pub can_silence: bool,
+    pub silenced: bool,
     /// How long messages stay there. Empty if that is not known.
     pub keep: String,
     pub voice: Voice,
+    /// Whether the user can show others something where they are in voice, for
+    /// [`crate::Phone::share`].
+    pub can_share: bool,
+    /// What people there show each other.
+    pub shares: Vec<Share>,
+    /// Calls that the user can answer, wherever they are.
+    pub ringing: Vec<Ringing>,
     /// What was just said aloud, the latest last.
     pub captions: Vec<Caption>,
     /// The page that deletes the user's account, if they have one.
@@ -77,6 +94,21 @@ pub struct Invite {
     pub note: String,
     /// The only one that it is for. Empty for the whole server.
     pub channel: String,
+}
+
+/// A call, for [`crate::Phone::answer`] and [`crate::Phone::decline`].
+#[derive(Debug, Clone, PartialEq, Default, uniffi::Record)]
+pub struct Ringing {
+    /// Tells it apart from all others.
+    pub id: String,
+    pub server: String,
+    pub scope: String,
+    /// The handle of the caller.
+    pub name: String,
+    /// Says who calls whom.
+    pub title: String,
+    /// Whether to show it without a sound.
+    pub quiet: bool,
 }
 
 /// Who may write to the user in private, and who wants to.
@@ -290,6 +322,13 @@ impl Screen {
         self.needs_invite = state.needs_invite;
         self.has_directs = state.has_directs;
         self.place = Place::of(view, phone.is_some());
+        self.can_attach = view.file_limit > 0 && view.closed.is_none();
+        let sending = view.sending.iter().map(|it| Sending {
+            id: it.id,
+            name: it.name.clone(),
+            percent: it.percent,
+        });
+        self.sending = sending.collect();
         let directs = state.listed_directs().into_iter();
         let directs = directs.map(|(scope, direct)| Conversation {
             scope: scope.clone(),
@@ -322,6 +361,8 @@ impl Screen {
             captions: voice.captioning,
             summary: if on { voice } else { view }.voice_summary(),
         };
+        self.can_share = on && voice.can_share;
+        self.shares = shares(voice);
         let captions = if on { voice } else { view }.captions().into_iter();
         let captions = captions.map(|(name, remark)| Caption {
             name: name.into(),
@@ -335,6 +376,17 @@ impl Screen {
             true => "Contacts".into(),
             false => "Home".into(),
         };
+        self.can_silence = state.has_directs && !view.channel.is_empty();
+        self.silenced = state.silenced.contains(&view.channel);
+        let ringing = state.ringing.iter().map(|it| Ringing {
+            id: it.id.clone(),
+            server: it.server.clone(),
+            scope: it.scope.clone(),
+            name: it.from.clone(),
+            title: it.title(),
+            quiet: it.quiet,
+        });
+        self.ringing = ringing.collect();
         self.can_invite = state.can_invite;
         self.invite = state.invite.as_ref().map(|it| Invite {
             link: it.link.clone(),
@@ -352,7 +404,10 @@ impl Screen {
             ..Default::default()
         };
         self.voice.here = false;
+        self.can_silence = false;
         self.groups.clear();
+        self.sending.clear();
+        self.can_attach = false;
         self.has_earlier = false;
         if !self.voice.on {
             self.captions.clear();

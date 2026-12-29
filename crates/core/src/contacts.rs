@@ -7,7 +7,7 @@ use std::time::Duration;
 use beamspeak_protocol::contact_request::Action;
 use beamspeak_protocol::{self as pb, Message, contact_link};
 
-use crate::client::{Client, Destination, ticks};
+use crate::client::{Alert, Client, Destination, ticks};
 use crate::invite::parse_contact;
 use crate::session::Output;
 use crate::state::{Contact, Contacts};
@@ -299,6 +299,7 @@ impl Client {
                     book.answered = question.number;
                     book.due = self.ticks + ticks(RENEWAL);
                     let known = &mut book.contacts;
+                    let before = known.known.then(|| known.asking.clone());
                     known.known = true;
                     known.people = read(answer.contacts);
                     known.asking = read(answer.asking);
@@ -309,6 +310,22 @@ impl Client {
                         "" => String::new(),
                         code => contact_link(&accounts, code),
                     };
+                    // The first answer tells of what the user may have seen.
+                    let mut asking = known.asking.clone();
+                    asking.retain(|it| {
+                        let is_new = |known: &Contact| known.account != it.account;
+                        before.as_ref().is_some_and(|all| all.iter().all(is_new))
+                    });
+                    for contact in asking {
+                        if !self.state().blocked.contains_key(&contact.account) {
+                            self.alert(Output::Alert(Alert {
+                                tag: format!("contact {}", contact.handle),
+                                server: self.shown.clone(),
+                                title: format!("{} asks to be a contact", contact.handle),
+                                ..Default::default()
+                            }));
+                        }
+                    }
                 }
             }
             Err(why) if matches!(question.why, Why::Action | Why::Look(_)) => {

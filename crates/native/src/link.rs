@@ -104,6 +104,7 @@ impl Link {
                 sender.context("nothing to send with")?
             }
             Call::Offer | Call::Answer(_) => pc.add_track(track.clone()).await?,
+            Call::Shares => anyhow::bail!("that is for a `ShareLink`"),
         };
 
         let description = match &self.call {
@@ -112,13 +113,10 @@ impl Link {
                 pc.set_remote_description(offer).await?;
                 pc.create_answer(None).await?
             }
-            Call::Relay { .. } | Call::Offer => pc.create_offer(None).await?,
+            _ => pc.create_offer(None).await?,
         };
-        pc.set_local_description(description).await?;
-        let complete = gathering.wait_for(|state| *state == RTCIceGatheringState::Complete);
-        let _ = timeout(GATHER_TIMEOUT, complete).await;
-        let description = pc.local_description().await.context("no description")?;
-        (self.report)(LinkEvent::Described(description.sdp));
+        let description = describe(pc, description, &mut gathering).await?;
+        (self.report)(LinkEvent::Described(description));
 
         let mut payload_type = None;
         loop {
@@ -161,7 +159,20 @@ impl Link {
     }
 }
 
-fn direction(direction: RTCRtpTransceiverDirection) -> RTCRtpTransceiverInit {
+/// Settles on this offer or answer, and returns it with the ways to get here.
+pub async fn describe(
+    pc: &impl PeerConnection,
+    description: RTCSessionDescription,
+    gathering: &mut watch::Receiver<RTCIceGatheringState>,
+) -> Result<String> {
+    pc.set_local_description(description).await?;
+    let complete = gathering.wait_for(|state| *state == RTCIceGatheringState::Complete);
+    let _ = timeout(GATHER_TIMEOUT, complete).await;
+    let description = pc.local_description().await.context("no description")?;
+    Ok(description.sdp)
+}
+
+pub fn direction(direction: RTCRtpTransceiverDirection) -> RTCRtpTransceiverInit {
     RTCRtpTransceiverInit {
         direction,
         streams: vec![],
@@ -169,14 +180,22 @@ fn direction(direction: RTCRtpTransceiverDirection) -> RTCRtpTransceiverInit {
     }
 }
 
-async fn connect(ice_servers: &[IceServer], handler: Handler) -> Result<impl PeerConnection> {
+async fn connect(
+    ice_servers: &[IceServer],
+    handler: Handler,
+) -> Result<impl PeerConnection + use<>> {
     let mut engine = MediaEngine::default();
-    let codec = RTCRtpCodecParameters {
-        rtp_codec: opus(),
-        payload_type: OPUS_PAYLOAD_TYPE,
-    };
-    engine.register_codec(codec, RtpCodecKind::Audio)?;
+    engine.register_codec(opus_parameters(), RtpCodecKind::Audio)?;
     let registry = register_default_interceptors(Registry::new(), &mut engine)?;
+    build(engine, registry, ice_servers, Arc::new(handler)).await
+}
+
+pub async fn build(
+    engine: MediaEngine,
+    registry: Registry,
+    ice_servers: &[IceServer],
+    handler: Arc<dyn PeerConnectionEventHandler>,
+) -> Result<impl PeerConnection + use<>> {
     let ice_servers = ice_servers.iter().map(|server| RTCIceServer {
         urls: server.urls.clone(),
         username: server.username.clone(),
@@ -189,7 +208,7 @@ async fn connect(ice_servers: &[IceServer], handler: Handler) -> Result<impl Pee
         .with_configuration(configuration)
         .with_media_engine(engine)
         .with_interceptor_registry(registry)
-        .with_handler(Arc::new(handler))
+        .with_handler(handler)
         .with_udp_addrs(vec![bind_address()]);
     Ok(builder.build().await?)
 }
@@ -208,13 +227,20 @@ fn bind_address() -> &'static str {
 }
 
 /// RFC 7587 demands that Opus be announced as stereo, even for mono voice.
-fn opus() -> RTCRtpCodec {
+pub fn opus() -> RTCRtpCodec {
     RTCRtpCodec {
         mime_type: MIME_TYPE_OPUS.into(),
         clock_rate: SAMPLE_RATE,
         channels: 2,
         sdp_fmtp_line: "minptime=10;useinbandfec=1".into(),
         rtcp_feedback: vec![],
+    }
+}
+
+pub fn opus_parameters() -> RTCRtpCodecParameters {
+    RTCRtpCodecParameters {
+        rtp_codec: opus(),
+        payload_type: OPUS_PAYLOAD_TYPE,
     }
 }
 
@@ -237,8 +263,8 @@ fn local_track() -> Result<TrackLocalStaticSample> {
     Ok(TrackLocalStaticSample::new(Instant::now(), track)?)
 }
 
-/// The number the two sides settled on for Opus, which may not be ours.
-async fn negotiated_payload_type(sender: &dyn RtpSender) -> Result<u8> {
+/// The number the two sides settled on for the codec, which may not be ours.
+pub async fn negotiated_payload_type(sender: &dyn RtpSender) -> Result<u8> {
     let parameters = sender.get_parameters().await?;
     let codec = parameters.rtp_parameters.codecs.first();
     Ok(codec.context("no common codec")?.payload_type)

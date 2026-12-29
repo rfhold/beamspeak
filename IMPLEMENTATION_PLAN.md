@@ -174,6 +174,31 @@ also trusts the site supplying the app.
   sending clear audio.
   Captions have their own key so people reading without audio can see them.
 
+## Calls, sharing and files
+
+- **Only a person can ring, and only contacts.** A call ends its ringing after 45
+  seconds, on every device once one of them answers. The client ends it too, in case the
+  server never says so.
+- **Notifications come from the connected app.** Without a push service, a phone rings
+  only while the app runs.
+- **What people share has a WebRTC connection, thread and port of its own**, so that it
+  cannot hold up voice. It always goes through the relay, also where voice does not.
+- **Shares are VP9 in two sizes, encrypted with SFrame.** H.264 and AV1 did not play in any
+  tried browser once whole frames were encrypted. The relay switches between the sizes at
+  key frames, by what each viewer can receive.
+- **Only those who chose to watch get the pictures and their key.** Each share has a key of
+  its own, which changes when a viewer leaves. The sharer sees who watches.
+- **A share ends with voice, but not with a lost connection.** If the user cannot come back,
+  it ends at once, or the camera would stay on.
+- **Each file has a random key inside its message.** So the server's folder is of no use
+  alone. Files are not in the store or its backups, and go with their message.
+- **Reports copy files**, since the message can go before an owner looks. The copies have a
+  limit of their own, so that nobody fills the disk with reports.
+- **Clients remove metadata before they encrypt.** They refuse a photo or video of a known
+  kind that they cannot read, since nobody can say what is in it.
+- **Pictures from others have a limit in pixels**, which is checked before decoding. A few
+  bytes can claim to be a picture that no device has the memory for.
+
 ## Voice relay
 
 `crates/relay` passes voice on, so that participants never connect to each other
@@ -442,6 +467,11 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 | Agents in the tower: finding the way, the lift, following, hearing, leaving, losing access | `crates/tower/src/route.rs`, `crates/server/tests/server.rs`, `tests/browser/accounts.mjs` |
 | Events: what they carry, who may have them, going on after a break | `crates/server/tests/server.rs`, `crates/server/src/mcp/events.rs` |
 | Agents signing in: registering, consent with a passkey, codes, renewing, removal | `tests/browser/accounts.mjs`, `crates/accounts/src` |
+| Calls that ring, muting, owners' rules, files and shares on the server | `crates/server/tests/server/media.rs` |
+| Files: pieces, going on after a break, removing metadata, sizes of pictures | `crates/core/src/files`, `crates/native/src/files.rs`, `tests/browser/accounts.mjs` |
+| Shares: keys, watchers, ending | `crates/core/src/session/voice_keys/tests.rs` |
+| Relay for shares: only watchers, sizes, loss, a slow viewer, TCP, floods | `crates/relay/tests/video.rs` |
+| Shares between browsers and the native client in Firefox and Chromium, and in 3D | `tests/browser/shares.mjs`, `tests/browser/screens.mjs` |
 | Loss, reordering, jitter (simulated), mixing | `crates/voice` |
 | Voice, mute, mesh, proximity, server restart over real WebRTC | `crates/native/tests/engine.rs` |
 | Tower rules: walls, lift, seats, who hears whom, changing the layout | `crates/tower` |
@@ -465,8 +495,15 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 
 ## Open
 
-- Never tested: separate machines, NAT and TURN, Chromium and Safari, losing a
+- Never tested: separate machines, NAT and TURN, Safari, voice in Chromium, losing a
   sound device during a call, real conversations.
+- Never tested: the system dialogs for choosing a screen on Linux, macOS and Windows, the
+  camera on macOS, and anything on a real Windows. Cameras and screens of a real iPhone
+  or Android phone, and the sound of a shared Android screen.
+- Shares were tested on one machine. Many viewers, real networks and the load on the relay
+  still need tests.
+- Phones do not ring while the app is closed, as there is no push service yet.
+- On Linux, the notification of a desktop call stays when the call ends.
 - The relay and key exchange benchmarks use loopback, with the simulated
   players on the same machine. Real networks, packet loss and long runs need tests.
 - Passkeys were tested only with a pretend security key in Firefox.

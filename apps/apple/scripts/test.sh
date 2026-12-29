@@ -23,7 +23,7 @@ cat >"$work/tower.json" <<END
 {"floors":[{"left":{"name":"Harbor","url":"ws://$address","rooms":["general","music"]}}]}
 END
 target/debug/beamspeak-server "$address" --public-url="ws://$address" --voice-address=127.0.0.1 \
-    --store="$work/store.sqlite" --tower="$work/tower.json" >"$work/server.log" 2>&1 &
+    --store="$work/store.sqlite" --files-dir="$work/files" --tower="$work/tower.json" >"$work/server.log" 2>&1 &
 server=$!
 for ((attempt = 0; attempt < 100; attempt++)); do
     kill -0 "$server" 2>/dev/null || break
@@ -35,7 +35,7 @@ if ! kill -0 "$server" 2>/dev/null || ! grep -Fxq "server: ws://$address" "$work
     exit 1
 fi
 # Muted, since a simulator plays on the Mac's own speakers.
-target/debug/examples/probe "ws://$address" --channel lobby --seconds 1200 --muted --greet "good evening" >/dev/null 2>&1 &
+target/debug/examples/probe "ws://$address" --channel lobby --seconds 1200 --muted --share --greet "good evening" >/dev/null 2>&1 &
 probe=$!
 
 cd apps/apple

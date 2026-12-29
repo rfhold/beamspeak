@@ -36,9 +36,40 @@ struct BeamSpeakApp: App {
 
 private struct FirstView: View {
     @Environment(Model.self) private var model
+    @Environment(\.scenePhase) private var phase
 
     var body: some View {
-        if model.screen.connected { MainView() } else { WelcomeView() }
+        VStack(spacing: 0) {
+            CallsView()
+            if model.screen.connected { MainView() } else { WelcomeView() }
+        }
+        .background(Color.black.ignoresSafeArea())
+        .onChange(of: phase, initial: true) { model.attend(phase == .active) }
+    }
+}
+
+/// Those that the user can answer, whatever else is in view.
+private struct CallsView: View {
+    @Environment(Model.self) private var model
+
+    var body: some View {
+        ForEach(model.screen.ringing, id: \.id) { call in
+            HStack(spacing: 12) {
+                Dots(face: faceOf(name: call.name))
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(call.title).foregroundStyle(Color.bright)
+                    if model.screen.voice.on {
+                        Text("If you answer, you leave the voice that you are in").font(.small).foregroundStyle(Color.muted)
+                    }
+                }
+                Spacer(minLength: 4)
+                Button("Decline") { model.phone.decline(server: call.server, scope: call.scope) }
+                    .tint(.failed).frame(minHeight: 44)
+                Button("Answer") { model.answer(server: call.server, scope: call.scope) }.buttonStyle(MainButton())
+            }
+            .padding(.horizontal, 16).padding(.vertical, 8)
+            .background(Color.raised)
+        }
     }
 }
 
@@ -46,10 +77,16 @@ private struct FirstView: View {
 @MainActor @Observable
 final class Model {
     let phone: Phone
+    let files: Files
+    let shares: Shares
     private(set) var screen: Screen
     private(set) var log: [Line] = []
     /// What to tell the user once.
     var notice: String?
+    /// Counts how often something led to a conversation from outside of it.
+    private(set) var arrivals = 0
+    @ObservationIgnored private let notices = Notices()
+    @ObservationIgnored private var inFront = true
     @ObservationIgnored private var signingIn: ASWebAuthenticationSession?
     @ObservationIgnored private let anchor = Anchor()
 
@@ -63,8 +100,16 @@ final class Model {
         phone = try Phone(
             directory: folder.path(percentEncoded: false), seed: DeviceKey.load(in: folder),
             sound: PhoneSound(), speech: PhoneSpeech(), listener: news)
+        files = Files(phone: phone)
+        shares = Shares(phone: phone)
         screen = phone.screen()
         news.tell = { [weak self] in self?.look() }
+        news.alert = { [weak self] in self?.notices.alert($0) }
+        news.calm = { [weak self] in self?.notices.calm($0) }
+        news.file = { [weak self] in self?.files.loaded($0, $1) }
+        news.show = { [weak self] in self?.shares.look() }
+        shares.failed = { [weak self] in self?.notice = $0 }
+        notices.chosen = { [weak self] in self?.follow($0, server: $1, scope: $2) }
         look()
     }
 
@@ -72,6 +117,26 @@ final class Model {
         let now = phone.screen()
         if now.logVersion != screen.logVersion || now.place != screen.place { log = phone.log() }
         screen = now
+        shares.follow(now.shares)
+        notices.follow(now, inFront: inFront)
+    }
+
+    /// Whether the user looks at the app.
+    func attend(_ on: Bool) {
+        inFront = on
+        phone.setAttentive(on: on)
+        shares.visible = on
+        notices.follow(screen, inFront: on)
+    }
+
+    private func follow(_ choice: Notices.Choice, server: String, scope: String) {
+        switch choice {
+        case .answer: answer(server: server, scope: scope)
+        case .decline: phone.decline(server: server, scope: scope)
+        case .open:
+            phone.open(server: server, scope: scope)
+            arrivals += 1
+        }
     }
 
     func signIn() {
@@ -90,12 +155,26 @@ final class Model {
         session.start()
     }
 
+    func joinVoice() { enterVoice { $0.joinVoice() } }
+
+    func answer(server: String, scope: String) {
+        arrivals += 1
+        enterVoice { $0.answer(server: server, scope: scope) }
+    }
+
     /// Asks for the microphone first. Without it, the user can still listen.
-    func joinVoice() {
+    private func enterVoice(_ enter: @escaping (Phone) -> Void) {
         Task {
             _ = await AVAudioApplication.requestRecordPermission()
-            phone.joinVoice()
+            enter(phone)
+            // Last, as nobody should wait for this.
+            notices.ask()
         }
+    }
+
+    /// Files can be heard even if the phone is silent. In voice, that is so already.
+    func prepareToPlay() {
+        if !screen.voice.on { try? AVAudioSession.sharedInstance().setCategory(.playback) }
     }
 
     func setCaptions(_ on: Bool) {
@@ -114,8 +193,13 @@ final class Model {
 private final class News: Listener, @unchecked Sendable {
     // Set once, before anything can change.
     nonisolated(unsafe) var tell: (@MainActor () -> Void)?
+    nonisolated(unsafe) var alert: (@MainActor (Notice) -> Void)?
+    nonisolated(unsafe) var calm: (@MainActor (String) -> Void)?
+    nonisolated(unsafe) var file: (@MainActor (String, FileState) -> Void)?
+    nonisolated(unsafe) var show: (@MainActor () -> Void)?
     private let lock = NSLock()
     private var waiting = false
+    private var developing = false
 
     func changed() {
         let first = lock.withLock {
@@ -127,6 +211,31 @@ private final class News: Listener, @unchecked Sendable {
             lock.withLock { waiting = false }
             tell?()
         }
+    }
+
+    func pictures() {
+        let first = lock.withLock {
+            defer { developing = true }
+            return !developing
+        }
+        guard first else { return }
+        Task { @MainActor in
+            lock.withLock { developing = false }
+            show?()
+        }
+    }
+
+    // Unlike tasks, these keep their order.
+    func alert(notice: Notice) {
+        DispatchQueue.main.async { MainActor.assumeIsolated { self.alert?(notice) } }
+    }
+
+    func calm(tag: String) {
+        DispatchQueue.main.async { MainActor.assumeIsolated { self.calm?(tag) } }
+    }
+
+    func file(id: String, state: FileState) {
+        DispatchQueue.main.async { MainActor.assumeIsolated { self.file?(id, state) } }
     }
 }
 

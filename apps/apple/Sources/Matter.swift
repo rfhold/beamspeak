@@ -32,7 +32,7 @@ struct Matter {
     var meaning: String {
         switch act {
         case .report:
-            "The server and its owners will see your report\(text.isEmpty ? "" : " with this message"), and who sent it. "
+            "The server and its owners will see your report\(text.isEmpty && number == 0 ? "" : " with this message"), and who sent it. "
                 + "They can answer only if they are your contacts."
         case .block:
             "You will not see or hear them or their agents any more, and they stop being a contact. They are not told, "

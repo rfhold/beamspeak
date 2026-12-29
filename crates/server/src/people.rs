@@ -97,6 +97,9 @@ fn id_of(scope: &str) -> &str {
     scope.strip_prefix(DIRECT).unwrap_or_default()
 }
 
+/// So that one entry stays small.
+const MAX_MUTED: usize = 500;
+
 /// What the server remembers about people, even while they are away.
 pub struct Directory {
     store: Store,
@@ -219,6 +222,39 @@ impl Directory {
         bail!("{key} keeps changing")
     }
 
+    /// The scopes of which a user wants no notifications.
+    pub async fn muted(&self, user: &[u8; 32]) -> Result<BTreeSet<String>> {
+        let entry = self.store.get(&format!("muted.{}", hex(user))).await?;
+        let scopes = entry.map(|it| serde_json::from_slice(&it.value));
+        Ok(scopes.transpose()?.unwrap_or_default())
+    }
+
+    /// Returns whether there was room for one more.
+    pub async fn mute(&self, user: &[u8; 32], scope: &str, muted: bool) -> Result<bool> {
+        let key = format!("muted.{}", hex(user));
+        for _ in 0..ATTEMPTS {
+            let revision = self.store.get(&key).await?;
+            let revision = revision.map_or(ABSENT, |it| it.revision);
+            let mut scopes = self.muted(user).await?;
+            let changed = match muted {
+                true => scopes.insert(scope.into()),
+                false => scopes.remove(scope),
+            };
+            if !changed {
+                return Ok(true);
+            }
+            if scopes.len() > MAX_MUTED {
+                return Ok(false);
+            }
+            let value = serde_json::to_vec(&scopes)?;
+            let put = self.store.put(&key, &value, revision, None);
+            if put.await?.is_some() {
+                return Ok(true);
+            }
+        }
+        bail!("{key} keeps changing")
+    }
+
     async fn delete(&self, key: &str) -> Result<()> {
         if let Some(entry) = self.store.get(key).await? {
             self.store.delete(key, entry.revision).await?;
@@ -244,6 +280,7 @@ impl Directory {
         }
         self.set_findable(user, false).await?;
         self.delete(&format!("block.{id}")).await?;
+        self.delete(&format!("muted.{id}")).await?;
         for key in self.store.keys("block").await? {
             if let Some(other) = key.strip_prefix("block.").and_then(parse_user) {
                 self.block(&other, user, false).await?;

@@ -7,10 +7,13 @@
 mod actions;
 mod app;
 mod dom;
+mod files;
 mod markdown;
 mod mention;
 mod menu;
+mod notices;
 mod page;
+mod shares;
 
 use wasm_bindgen::prelude::*;
 

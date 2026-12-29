@@ -9,8 +9,10 @@ use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 
 use crate::arrange::Arranging;
+use crate::films::can_share_screens;
 use crate::look::{FAILED, Fonts, MUTED, PANEL, RAISED, SYSTEM, TEXT, YOU, name_color};
 use crate::phone::Phone;
+use crate::screens::{Choosing, Previews, Viewing};
 use crate::start;
 use crate::touch::TouchScreen;
 use crate::world::{Access, Client, Person, Player, Tower, Typing, in_earshot};
@@ -73,6 +75,19 @@ pub enum Action {
     Decline(usize),
     /// Join or leave voice in the conversation on the phone.
     Talk,
+    /// Answer a call that rings, by its place in the list, or refuse it.
+    Answer(usize),
+    Refuse(usize),
+    /// Show people nearby a screen or window, or what the camera sees.
+    ShareScreen,
+    ShareCamera,
+    /// End what the user shares in this place.
+    StopShare(usize),
+    /// Watch something, or fill the window with it.
+    Look(u32),
+    /// No longer fill the window.
+    Shrink,
+    StopWatching,
 }
 
 #[derive(Component)]
@@ -158,6 +173,11 @@ fn build(mut commands: Commands, fonts: Res<Fonts>, touch: Res<TouchScreen>) {
                     ..default()
                 },
             ));
+            let column = Node {
+                flex_direction: FlexDirection::Column,
+                ..default()
+            };
+            panel.spawn((Previews, column));
         });
     commands
         .spawn((FloorList, panel()))
@@ -221,6 +241,8 @@ fn build(mut commands: Commands, fonts: Res<Fonts>, touch: Res<TouchScreen>) {
                     Action::Voice,
                     Action::Mute,
                     Action::Captions,
+                    Action::ShareScreen,
+                    Action::ShareCamera,
                     Action::Phone,
                     Action::Call,
                     Action::Up,
@@ -228,12 +250,8 @@ fn build(mut commands: Commands, fonts: Res<Fonts>, touch: Res<TouchScreen>) {
                     Action::Arrange,
                     Action::Text,
                 ] {
-                    buttons.spawn(button(action)).with_child((
-                        ButtonText(action),
-                        Text::default(),
-                        fonts.bold(14.0),
-                        TextColor(TEXT),
-                    ));
+                    let words = action_text(action, &fonts);
+                    buttons.spawn(button(action)).with_child(words);
                 }
             });
         });
@@ -252,6 +270,16 @@ pub fn button(action: Action) -> impl Bundle {
     )
 }
 
+/// The words that go with it, for in a [`button`].
+pub fn action_text(action: Action, fonts: &Fonts) -> impl Bundle + use<> {
+    (
+        ButtonText(action),
+        Text::default(),
+        fonts.bold(14.0),
+        TextColor(TEXT),
+    )
+}
+
 /// What it takes to do anything.
 #[derive(bevy::ecs::system::SystemParam)]
 struct Controls<'w, 's> {
@@ -260,6 +288,8 @@ struct Controls<'w, 's> {
     typing: ResMut<'w, Typing>,
     arranging: ResMut<'w, Arranging>,
     phone: ResMut<'w, Phone>,
+    viewing: ResMut<'w, Viewing>,
+    choosing: NonSendMut<'w, Choosing>,
     player: Single<'w, 's, &'static Transform, With<Player>>,
 }
 
@@ -297,6 +327,11 @@ impl Controls<'_, '_> {
             Action::Talk => self.phone.is_ready(&self.client),
             Action::Back | Action::Direct(_) | Action::WriteTo(_) => true,
             Action::Ask(_) | Action::Accept(_) | Action::Decline(_) => true,
+            Action::Answer(_) | Action::Refuse(_) => true,
+            Action::ShareScreen => state.can_share && state.in_voice && can_share_screens(),
+            Action::ShareCamera => state.can_share && state.in_voice,
+            Action::StopShare(_) | Action::Look(_) => true,
+            Action::Shrink | Action::StopWatching => self.viewing.is_filled(),
         }
     }
 
@@ -334,6 +369,15 @@ impl Controls<'_, '_> {
             Action::Accept(index) => self.phone.answer(index, true, client),
             Action::Decline(index) => self.phone.answer(index, false, client),
             Action::Talk => self.phone.talk(client),
+            Action::Answer(index) => self.phone.take_call(index, client, &mut self.typing),
+            Action::Refuse(index) => self.phone.refuse_call(index, client),
+            Action::ShareScreen | Action::ShareCamera if self.choosing.is_on() => {}
+            Action::ShareScreen => self.choosing.screen(client),
+            Action::ShareCamera => self.choosing.camera(client),
+            Action::StopShare(place) => client.0.update(move |client| client.stop_share(place)),
+            Action::Look(number) => self.viewing.look(number),
+            Action::Shrink => self.viewing.shrink(),
+            Action::StopWatching => self.viewing.leave(),
         }
     }
 }
@@ -354,6 +398,7 @@ fn press_keys(mut events: MessageReader<KeyboardInput>, mut controls: Controls) 
             KeyCode::F2 => Some(Action::Voice),
             KeyCode::F3 => Some(Action::Mute),
             KeyCode::F4 => Some(Action::Captions),
+            KeyCode::Escape if controls.viewing.is_filled() => Some(Action::Shrink),
             _ if controls.typing.0.is_some() => None,
             KeyCode::KeyV => Some(Action::Voice),
             KeyCode::KeyM => Some(Action::Mute),
@@ -364,6 +409,8 @@ fn press_keys(mut events: MessageReader<KeyboardInput>, mut controls: Controls) 
             KeyCode::KeyT => Some(Action::Arrange),
             KeyCode::KeyX => Some(Action::Text),
             KeyCode::KeyP => Some(Action::Phone),
+            KeyCode::KeyG => Some(Action::ShareScreen),
+            KeyCode::KeyB => Some(Action::ShareCamera),
             KeyCode::Escape if controls.phone.is_out() => Some(Action::Back),
             KeyCode::Enter | KeyCode::NumpadEnter if controls.offers(Action::SignIn) => {
                 Some(Action::SignIn)
@@ -403,6 +450,7 @@ fn show_place(
     client: NonSend<Client>,
     tower: Res<Tower>,
     access: Res<Access>,
+    viewing: Res<Viewing>,
     player: Single<&Transform, With<Player>>,
     mut place: Single<&mut Text, (With<PlaceText>, Without<StatusText>)>,
     mut status: Single<(&mut Text, &mut TextColor), With<StatusText>>,
@@ -418,6 +466,8 @@ fn show_place(
         (trouble, if refused { FAILED } else { SYSTEM })
     } else if !state.is_online() {
         ("Connecting".into(), MUTED)
+    } else if let Some(problem) = viewing.problem() {
+        (problem.into(), FAILED)
     } else if let Some(tip) = &state.tip {
         (tip.clone(), SYSTEM)
     } else if state.is_guest {
@@ -665,7 +715,8 @@ fn show_buttons(
         (state.in_voice, state.muted, state.captioning)
     };
     for (action, hovered, mut node, mut color) in &mut buttons {
-        if matches!(action, Action::Say) {
+        // These have no look of their own.
+        if matches!(action, Action::Say | Action::Look(_)) {
             continue;
         }
         // Stays, so that nothing around it moves.
@@ -713,10 +764,16 @@ fn show_buttons(
             Action::SignIn => "Sign in (Enter)",
             Action::Text => "Text view (X)",
             Action::Phone => phone,
+            Action::ShareScreen => "Screen (G)",
+            Action::ShareCamera => "Camera (B)",
+            Action::StopShare(_) => "Stop sharing",
+            Action::StopWatching => "Stop watching",
+            Action::Shrink => "Back (Esc)",
             // These come with their words.
             Action::Lift(_) | Action::Say | Action::Back | Action::Talk => continue,
             Action::Direct(_) | Action::WriteTo(_) | Action::Ask(_) => continue,
             Action::Accept(_) | Action::Decline(_) => continue,
+            Action::Answer(_) | Action::Refuse(_) | Action::Look(_) => continue,
         };
         // Without a keyboard, its keys are of no interest.
         let words = match words.split_once(" (") {

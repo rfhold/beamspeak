@@ -105,10 +105,12 @@ fun Conversation(screen: Screen, log: List<Line>, phone: Phone, activity: MainAc
     ) {
         Surface(Modifier.fillMaxSize(), color = Color.Black) {
             Column(Modifier.safeDrawingPadding()) {
+                Calls(screen, phone, activity)
                 Heading(screen, phone, activity, { scope.launch { drawer.open() } }) { people = true }
                 HorizontalDivider(color = Edge)
                 Trouble(screen, phone, activity)
                 screen.tip?.let { Text(it, Modifier.fillMaxWidth().background(Plate).padding(16.dp, 12.dp), System) }
+                SharesInVoice(screen, phone)
                 val rest = Modifier.weight(1f)
                 val preview = screen.preview
                 when {
@@ -126,6 +128,29 @@ fun Conversation(screen: Screen, log: List<Line>, phone: Phone, activity: MainAc
         People(screen, phone, activity, { matter = it }) { people = false }
     }
     matter?.let { Ask(it, phone) { matter = null } }
+    val files = activity.app.files
+    files.viewed?.let { Viewer(it, screen.online) { files.viewed = null } }
+    Saver()
+}
+
+/** Those that the user can answer, whatever else is in view. */
+@Composable
+private fun Calls(screen: Screen, phone: Phone, activity: MainActivity) {
+    for (call in screen.ringing) Row(
+        Modifier.fillMaxWidth().background(You.copy(alpha = 0.1f)).padding(16.dp, 8.dp),
+        Arrangement.spacedBy(10.dp), Alignment.CenterVertically,
+    ) {
+        Dots(remember(call.name) { faceOf(call.name) })
+        Column(Modifier.weight(1f)) {
+            Text(call.title, color = Bright)
+            if (screen.voice.on) {
+                Text("If you answer, you leave the voice that you are in", color = Muted,
+                    style = MaterialTheme.typography.labelSmall)
+            }
+        }
+        TextButton({ phone.decline(call.server, call.scope) }) { Text("Decline", color = Failed) }
+        Button({ activity.answer(call.server, call.scope) }, shape = Round) { Text("Answer") }
+    }
 }
 
 @Composable
@@ -199,23 +224,25 @@ private fun Messages(screen: Screen, log: List<Line>, phone: Phone, modifier: Mo
     LaunchedEffect(latest) { if (list.firstVisibleItemIndex <= 1) list.scrollToItem(0) }
     LazyColumn(modifier.fillMaxWidth(), list, reverseLayout = true) {
         item("space") { Spacer(Modifier.height(8.dp)) }
-        items(log.asReversed(), { it.id }) { Message(it, screen.place, phone, ask) }
+        items(log.asReversed(), { it.id }) { Message(it, screen, phone, ask) }
         if (screen.loadingEarlier) item("loading") { Text("Loading", Modifier.padding(16.dp), Muted) }
     }
 }
 
 @Composable
-private fun Message(line: Line, place: Place, phone: Phone, ask: (Matter) -> Unit) {
+private fun Message(line: Line, screen: Screen, phone: Phone, ask: (Matter) -> Unit) {
     val small = MaterialTheme.typography.bodySmall
     if (line.name.isEmpty()) {
         Text(line.text, Modifier.padding(16.dp, 4.dp), Muted, style = small)
         return
     }
     var open by remember { mutableStateOf(false) }
-    val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
-    val matter = { act: Act -> ask(Matter(act, place, line.name, line.author, line.number, line.text)) }
+    val context = LocalContext.current
+    val clipboard = context.getSystemService(ClipboardManager::class.java)
+    val matter = { act: Act -> ask(Matter(act, screen.place, line.name, line.author, line.number, line.text)) }
     val options = buildList {
-        add("Copy text" to { clipboard.setPrimaryClip(ClipData.newPlainText(null, line.text)) })
+        if (!line.missedCall && line.text.isNotEmpty()) add("Copy text" to { clipboard.setPrimaryClip(ClipData.newPlainText(null, line.text)) })
+        for (file in line.files) add("Save ${file.name}" to { context.app.files.save(file) })
         if (line.author.isNotEmpty()) addAll(about(line.relation, line.author, line.name, phone, matter))
         if (line.mayErase) add("Delete" to { matter(Act.Delete) })
     }
@@ -236,7 +263,15 @@ private fun Message(line: Line, place: Place, phone: Phone, ask: (Matter) -> Uni
                 )
                 Text(DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(line.timeMs)), color = Muted, style = small)
             }
-            Text(line.text)
+            if (line.missedCall) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Sign(Glyph.HangUp, null, Failed)
+                    Text(line.text, color = Failed)
+                }
+            } else if (line.text.isNotEmpty()) {
+                Text(line.text)
+            }
+            if (line.files.isNotEmpty()) MessageFiles(line.files, screen.online) { open = true }
             Options(open, { open = false }, options)
         }
     }
@@ -278,6 +313,7 @@ private fun VoiceBar(screen: Screen, phone: Phone, activity: MainActivity) {
             return@Row
         }
         if (!voice.here && canJoin) TextButton(activity::joinVoice) { Text("Talk here") }
+        if (screen.canShare) ShareButton(activity)
         IconButton({ activity.toggleCaptions(!voice.captions) }) {
             Sign(
                 Glyph.Captions, if (voice.captions) "Stop showing what you say as text" else "Show what you say as text",
@@ -311,9 +347,17 @@ private fun Composer(screen: Screen, phone: Phone) {
         val typed = MENTION.find(before)?.groupValues?.get(1)
         if (draft.selection.collapsed && typed != null) phone.suggest(typed) else emptyList()
     }
+    val files = LocalContext.current.app.files
+    val attached = files.attached(place)
     val send = {
         val text = draft.text.trim()
-        if (text.isNotEmpty() && phone.say(place, text)) draft = TextFieldValue()
+        val contents = attached.mapNotNull { it.content }
+        val sent = if (contents.isEmpty()) phone.say(place, text) else phone.sendFiles(place, text, contents)
+        if (sent) {
+            draft = TextFieldValue()
+            attached.clear()
+            files.problem = ""
+        }
     }
     if (suggested.isNotEmpty()) Row(Modifier.padding(horizontal = 12.dp)) {
         for (handle in suggested.take(3)) TextButton({
@@ -321,11 +365,13 @@ private fun Composer(screen: Screen, phone: Phone) {
             draft = TextFieldValue(typed + draft.text.drop(before.length), TextRange(typed.length))
         }) { Text("@$handle", color = You) }
     }
+    Outgoing(screen, phone)
     Row(
-        Modifier.fillMaxWidth().padding(12.dp, 8.dp).clip(Round).background(Plate)
-            .border(1.dp, Color(0x21ffffff), Round).padding(start = 14.dp),
+        Modifier.fillMaxWidth().padding(12.dp, 8.dp).then(dropped(files, place, screen.canAttach)).clip(Round).background(Plate)
+            .border(1.dp, Color(0x21ffffff), Round).padding(start = if (screen.canAttach) 0.dp else 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (screen.canAttach) AttachButton(place)
         val hint = if (place.isPrivate) "Message ${place.title}" else "Message #${place.title}"
         BasicTextField(
             draft, { draft = it }, Modifier.weight(1f).padding(vertical = 12.dp).semantics { contentDescription = hint },
@@ -338,7 +384,7 @@ private fun Composer(screen: Screen, phone: Phone) {
                 }
             },
         )
-        val ready = screen.online && draft.text.isNotBlank()
+        val ready = screen.online && attached.all { it.content != null } && (draft.text.isNotBlank() || attached.isNotEmpty())
         IconButton(send, enabled = ready) { Sign(Glyph.Send, "Send", if (ready) You else Muted) }
     }
 }
@@ -483,6 +529,11 @@ private fun People(
                 phone.writeTo(face.handle)
             }
             Person(face, options, if (reachable) write else null)
+        }
+    }
+    if (screen.canSilence) item {
+        TextButton({ phone.silence(!screen.silenced) }, Modifier.padding(top = 12.dp)) {
+            Text(if (screen.silenced) "Turn notifications on here" else "Turn notifications off here")
         }
     }
     val room = screen.room

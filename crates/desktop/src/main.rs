@@ -2,20 +2,23 @@
 // Without a console window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod door;
 mod mic_check;
 
 use std::path::PathBuf;
 use std::process;
 
 use anyhow::{Context, Result};
-use beamspeak_core::{Identity, Status, hex, parse_server};
+use beamspeak_core::{Identity, ShareSize, Status, hex, parse_server};
 use beamspeak_desktop::{Command, Icons, Start, Update};
-use beamspeak_native::Engine;
 use beamspeak_native::cli::{ClientArgs, DEFAULT_SERVER};
+use beamspeak_native::{Capture, Engine};
 use beamspeak_tower::{CHANNEL, LAYOUT, Layout};
 use clap::Parser;
+use door::Door;
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures_util::StreamExt;
+use futures_util::future::LocalBoxFuture;
 
 /// BeamSpeak desktop client
 #[derive(Parser)]
@@ -40,6 +43,13 @@ fn main() -> Result<()> {
     if args.check_mic {
         return mic_check::run(args.client.gate);
     }
+    // An address asks for a window of its own.
+    if !args.show_key
+        && args.client.url.is_none()
+        && args.client.door().is_ok_and(|it| door::knock(&it))
+    {
+        return Ok(());
+    }
     let identity = args.client.load_identity()?;
     if args.show_key {
         println!("{}", hex(&identity.public_key()));
@@ -56,22 +66,37 @@ fn main() -> Result<()> {
         }),
         recent,
         has_3d: client_in_3d().is_some(),
+        keep_running: args.client.load_keep_running(),
     };
     let app = gpui_kit::application().with_assets(Icons);
+    // From the dock.
+    app.on_reopen(beamspeak_desktop::show);
     app.run(move |cx| {
+        // Windows shows no notifications without this.
+        #[cfg(target_os = "windows")]
+        cx.set_app_identity("io.beamspeak", "BeamSpeak");
         let (command_sender, commands) = unbounded();
         let (updates, update_receiver) = unbounded();
+        let (knocks, mut knocked) = unbounded();
         let client = Client {
             args: args.client,
             identity,
             engine: None,
+            choosing: None,
             sign_in: false,
             arriving: None,
             updates,
+            knocks,
+            door: None,
         };
         cx.spawn(async |_| client.run(commands).await).detach();
         beamspeak_desktop::open(cx, start, command_sender, update_receiver);
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
+        cx.spawn(async move |cx| {
+            while knocked.next().await.is_some() {
+                cx.update(beamspeak_desktop::show);
+            }
+        })
+        .detach();
     });
     Ok(())
 }
@@ -89,12 +114,21 @@ struct Client {
     args: ClientArgs,
     identity: Identity,
     engine: Option<Engine>,
+    /// While the user chooses what to share, and where they were in voice then.
+    choosing: Option<(Choosing, Option<(String, String)>)>,
     /// Whether connecting includes signing in, because the user just asked for it.
     sign_in: bool,
     /// The server to remember once the user gets in.
     arriving: Option<String>,
     updates: UnboundedSender<Update>,
+    /// Where to say that someone started the program again.
+    knocks: UnboundedSender<()>,
+    /// While there is no window.
+    door: Option<Door>,
 }
+
+/// Nothing if the user changes their mind.
+type Choosing = LocalBoxFuture<'static, Result<Option<Capture>, String>>;
 
 impl Client {
     async fn run(mut self, mut commands: UnboundedReceiver<Command>) {
@@ -104,6 +138,7 @@ impl Client {
                     Some(command) => self.obey(command),
                     None => return,
                 },
+                (chosen, place) = chosen(&mut self.choosing) => self.share(chosen, place),
                 update = news(&mut self.engine) => {
                     self.sign_in(&update);
                     self.remember(&update);
@@ -175,13 +210,53 @@ impl Client {
                 self.update(move |client| client.set_direct_keep(limit));
             }
             Command::SetCall(on) => self.update(move |client| client.set_call(on)),
+            Command::Answer { server, scope } => {
+                self.update(move |client| client.answer(&server, &scope));
+            }
+            Command::Decline { server, scope } => {
+                self.update(move |client| client.decline(&server, &scope));
+            }
+            Command::Silence(scope, on) => {
+                self.update(move |client| client.silence(&scope, on));
+            }
+            Command::Attend(on) => self.update(move |client| client.set_attentive(on)),
+            Command::Hidden(on) => self.door = if on { self.open_door() } else { None },
+            Command::KeepRunning(on) => {
+                if let Err(err) = self.args.save_keep_running(on) {
+                    eprintln!("cannot remember that: {err:#}");
+                }
+            }
             Command::Say(text) => self.update(move |session| session.say(&text)),
+            Command::SendFiles {
+                channel,
+                text,
+                files,
+            } => self.update(move |client| client.send_files(&channel, &text, files)),
+            Command::CancelSending(channel, id) => {
+                self.update(move |client| client.cancel_sending(&channel, id));
+            }
+            Command::LoadFile(file, part) => {
+                self.update(move |client| client.load_file(&file, &part));
+            }
+            Command::SetRules(rules) => self.update(move |client| client.set_rules(rules)),
             Command::SetKeep(limit) => self.update(move |client| client.set_keep(limit)),
             Command::LoadEarlier => self.update(|client| match client.phone() {
                 Some(_) => client.load_earlier_direct(),
                 None => client.load_earlier(),
             }),
             Command::SetVoice(on) => self.update(move |session| session.set_voice(on)),
+            // The system asks only once at a time.
+            Command::ShareScreen | Command::ShareCamera if self.choosing.is_some() => {}
+            Command::ShareScreen => self.choose(Box::pin(beamspeak_capture::screen())),
+            Command::ShareCamera => {
+                let camera = async { beamspeak_capture::camera().await.map(Some) };
+                self.choose(Box::pin(camera));
+            }
+            Command::StopShare(place) => self.update(move |client| client.stop_share(place)),
+            Command::Watch(number, Some(ShareSize::Full)) => {
+                self.update(move |client| client.enlarge(number));
+            }
+            Command::Watch(number, size) => self.update(move |client| client.watch(number, size)),
             Command::SetMuted(on) => self.update(move |session| session.set_muted(on)),
             Command::SignIn => {
                 if let Some(engine) = &self.engine {
@@ -205,9 +280,10 @@ impl Client {
                 user,
                 number,
                 text,
+                files,
                 reason,
             } => self.update(move |client| {
-                client.report(&channel, user, number, &text, &reason);
+                client.report(&channel, user, number, (&text, &files), &reason);
             }),
             Command::Erase { channel, number } => {
                 self.update(move |client| client.erase(&channel, number));
@@ -241,6 +317,16 @@ impl Client {
                 self.update(move |session| session.set_captions(on));
             }
         }
+    }
+
+    fn open_door(&self) -> Option<Door> {
+        let knocks = self.knocks.clone();
+        let knocked = move || {
+            let _ = knocks.unbounded_send(());
+        };
+        let door = self.args.door().and_then(|it| Door::open(it, knocked));
+        door.inspect_err(|err| eprintln!("starting again will not show the window: {err:#}"))
+            .ok()
     }
 
     /// Opens the browser if that is what connecting takes.
@@ -288,9 +374,35 @@ impl Client {
         match Engine::start(args.config(self.identity.clone(), None)) {
             Ok(engine) => {
                 self.report(state(&engine));
+                self.report(Update::Pictures(engine.pictures.clone()));
                 self.engine = Some(engine);
             }
             Err(err) => self.report(Update::Problem(format!("{err:#}"))),
+        }
+    }
+
+    fn voice_place(&self) -> Option<(String, String)> {
+        self.engine.as_ref()?.voice.borrow().voice_place()
+    }
+
+    fn choose(&mut self, choice: Choosing) {
+        self.choosing = Some((choice, self.voice_place()));
+    }
+
+    fn share(&self, chosen: Result<Option<Capture>, String>, place: Option<(String, String)>) {
+        match chosen {
+            // Those who are there now may be others.
+            Ok(Some(_)) if self.voice_place() != place => {
+                let why = "You went elsewhere meanwhile.".into();
+                self.report(Update::ShareProblem(why));
+            }
+            Ok(Some(capture)) => {
+                if let Some(engine) = &self.engine {
+                    engine.remote().share(capture);
+                }
+            }
+            Ok(None) => {}
+            Err(why) => self.report(Update::ShareProblem(why)),
         }
     }
 
@@ -308,6 +420,16 @@ impl Client {
 fn state(engine: &Engine) -> Update {
     let (state, voice) = (engine.state.borrow(), engine.voice.borrow());
     Update::State(Box::new(state.clone()), Box::new(voice.clone()))
+}
+
+async fn chosen(
+    choosing: &mut Option<(Choosing, Option<(String, String)>)>,
+) -> (Result<Option<Capture>, String>, Option<(String, String)>) {
+    let Some((choice, _)) = choosing else {
+        return std::future::pending().await;
+    };
+    let chosen = choice.await;
+    (chosen, choosing.take().and_then(|it| it.1))
 }
 
 /// Waits for the engine to have something to say.

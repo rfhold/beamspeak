@@ -1,0 +1,4 @@
+[submodule "crates/video/libvpx"]
+	path = crates/video/libvpx
+	url = https://github.com/webmproject/libvpx
+	shallow = true

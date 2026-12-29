@@ -44,7 +44,7 @@ fun Ask(matter: Matter, phone: Phone, close: () -> Unit) {
     var reason by remember { mutableStateOf("") }
     val (title, meaning) = when (matter.act) {
         Act.Report -> "Report ${matter.name}?" to "The server and its owners will see your report" +
-            (if (matter.text.isEmpty()) "" else " with this message") + ", and who sent it. They can answer only if they are your contacts."
+            (if (matter.text.isEmpty() && matter.number == 0uL) "" else " with this message") + ", and who sent it. They can answer only if they are your contacts."
         Act.Block -> "Block ${matter.name}?" to "You will not see or hear them or their agents any more, and they stop " +
             "being a contact. They are not told, and can still follow what you say in channels."
         Act.Delete -> "Delete this message?" to "It goes away for everyone."

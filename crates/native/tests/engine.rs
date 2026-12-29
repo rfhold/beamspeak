@@ -6,9 +6,9 @@ use std::net::SocketAddr;
 use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
-use beamspeak_core::{Destination, Entry, Identity, State, Status, Talk};
-use beamspeak_native::synthetic::{Heard, Recorder, ToneAudio};
-use beamspeak_native::{Config, Engine, Recognizer, Utterance};
+use beamspeak_core::{Destination, Entry, Identity, ShareKind, ShareSize, State, Status, Talk};
+use beamspeak_native::synthetic::{Heard, Recorder, ToneAudio, color, play};
+use beamspeak_native::{Capture, Config, Engine, Order, Pictures, Recognizer, Utterance};
 use beamspeak_pass::Issuer;
 use beamspeak_relay::Rules;
 use beamspeak_server::{Server, Trust};
@@ -39,6 +39,7 @@ fn config(voice: Voice) -> beamspeak_server::Config {
         Voice::Direct => None,
     };
     beamspeak_server::Config {
+        video: relay.as_ref().map(|it| (it.address, 0).into()),
         relay,
         ..Default::default()
     }
@@ -102,6 +103,7 @@ impl User {
             recognizer: Some(Box::new(Parrot)),
             captions: false,
             gate_db: VoiceGate::DEFAULT_DB,
+            rings: false,
             direct_voice: true,
             hearing: falloff.map(Into::into),
         });
@@ -187,6 +189,7 @@ async fn passes_keep_a_user_online_and_bring_them_back() {
         recognizer: None,
         captions: false,
         gate_db: VoiceGate::DEFAULT_DB,
+        rings: false,
         direct_voice: false,
         hearing: None,
     });
@@ -316,6 +319,115 @@ async fn distance_and_direction_shape_the_voice_by(voice: Voice) {
     );
     alice.stand_at(0.0, -2.0);
     tokio::join!(bob.assert_hears(440.0), microphone.assert_hears(440.0));
+}
+
+fn is_near(color: [u8; 3], wanted: [u8; 3]) -> bool {
+    std::iter::zip(color, wanted).all(|(a, b)| a.abs_diff(b) < 12)
+}
+
+impl User {
+    async fn sees(&mut self, what: &str, condition: impl FnMut(&Pictures) -> bool) {
+        let waiting = self.engine.pictures.wait_for(condition);
+        let result = timeout(Duration::from_secs(20), waiting).await.is_ok();
+        assert!(result, "never saw {what}");
+    }
+
+    /// The number of what someone else shares.
+    async fn offered(&mut self, kind: ShareKind) -> u32 {
+        let find = |state: &State| {
+            let mut shown = state.shown();
+            shown.find(|it| it.0.kind == kind).map(|it| it.0.number)
+        };
+        self.until(|state| find(state).is_some()).await;
+        find(&self.engine.state.borrow()).unwrap()
+    }
+
+    fn watch(&self, number: u32, size: Option<ShareSize>) {
+        self.engine.update(move |client| client.watch(number, size));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn people_see_and_hear_what_others_share() {
+    const RED: [u8; 3] = [40, 30, 200];
+    const GREEN: [u8; 3] = [60, 180, 40];
+    let (server, _task) = serve(ANY_PORT, RELAYED).await;
+    let mut alice = User::join(server, 0.0, None).await;
+    let mut bob = User::join(server, 0.0, None).await;
+    let mut eve = User::join(server, 0.0, None).await;
+    for user in [&mut alice, &mut bob, &mut eve] {
+        user.linked_to(2).await;
+    }
+
+    let (film, capture) = Capture::new(ShareKind::Window, true);
+    let window = play(film, (1280, 720), RED, 700.0);
+    alice.engine.remote().share(capture);
+    alice.sees("her own", |it| it.own.contains_key(&0)).await;
+    let number = bob.offered(ShareKind::Window).await;
+    assert!(bob.engine.pictures.borrow().others.is_empty());
+
+    bob.watch(number, Some(ShareSize::Full));
+    bob.sees("the window", |it| {
+        let image = it.others.get(&number);
+        image.is_some_and(|it| (it.width, it.height) == (1280, 720) && is_near(color(it), RED))
+    })
+    .await;
+    alice
+        .until(|state| state.sharing().any(|it| it.watchers.len() == 1))
+        .await;
+    tokio::join!(bob.assert_hears(700.0), eve.assert_hears_nothing());
+
+    // Someone else gets a small one, without its sound.
+    eve.offered(ShareKind::Window).await;
+    eve.watch(number, Some(ShareSize::Small));
+    eve.sees("a small one", |it| {
+        let image = it.others.get(&number);
+        image.is_some_and(|it| (it.width, it.height) == (320, 180) && is_near(color(it), RED))
+    })
+    .await;
+    tokio::join!(bob.assert_hears(700.0), eve.assert_hears_nothing());
+
+    // A second one, from someone who watches.
+    let (film, capture) = Capture::new(ShareKind::Camera, false);
+    let camera = play(film, (640, 480), GREEN, 0.0);
+    eve.engine.remote().share(capture);
+    let second = bob.offered(ShareKind::Camera).await;
+    bob.watch(second, Some(ShareSize::Full));
+    bob.sees("both", |it| {
+        let is = |number, wanted| {
+            let image = it.others.get(&number);
+            image.is_some_and(|it| is_near(color(it), wanted))
+        };
+        is(number, RED) && is(second, GREEN)
+    })
+    .await;
+
+    bob.watch(number, None);
+    bob.sees("only the camera", |it| {
+        !it.others.contains_key(&number) && it.others.contains_key(&second)
+    })
+    .await;
+    bob.assert_hears_nothing().await;
+
+    alice.engine.update(|client| client.stop_share(0));
+    alice.sees("nothing", |it| it.own.is_empty()).await;
+    window.join().unwrap();
+    eve.engine.update(|client| client.set_voice(false));
+    camera.join().unwrap();
+    bob.sees("nothing", |it| it.others.is_empty()).await;
+    bob.until(|state| state.shares.is_empty()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_share_ends_with_its_source() {
+    let (server, _task) = serve(ANY_PORT, RELAYED).await;
+    let mut alice = User::join(server, 0.0, None).await;
+    let (film, capture) = Capture::new(ShareKind::Window, false);
+    film.show(&[90; 64 * 64 * 4], 64 * 4, (64, 64), Order::Bgra);
+    alice.engine.remote().share(capture);
+    alice.until(|state| state.sharing().count() == 1).await;
+    drop(film);
+    alice.until(|state| state.sharing().count() == 0).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

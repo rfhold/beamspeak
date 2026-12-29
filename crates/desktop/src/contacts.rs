@@ -24,6 +24,9 @@ const ADDING: &str = "You can write to and call each other once both of you acce
                       the options of a message also let you ask its author.";
 const LINK: &str = "Whoever has your link can ask to be your contact. You decide who is.";
 
+const RUNNING: &str = "You still learn of messages and calls, and stay in voice. Start BeamSpeak \
+                       again to show the window.";
+
 /// Whether the user has an account, and so can have contacts.
 pub fn has_account(state: &State) -> bool {
     !state.accounts.is_empty() && !state.handle.is_empty()
@@ -53,7 +56,9 @@ impl BeamSpeak {
                     .child(self.adding(state, cx))
                     .child(section("What others can see", None, cx))
                     .child(self.visible(state, cx))
-            });
+            })
+            .child(section("On this computer", None, cx))
+            .child(self.running(cx));
         page(Glyph::User, home(state).into(), None, content, cx)
     }
 
@@ -184,7 +189,7 @@ impl BeamSpeak {
                 div()
                     .id("their-link")
                     .flex_1()
-                    .child(Input::new(&self.contact_link).aria_label("Contact link"))
+                    .child(Input::new(&self.inputs.contact_link).aria_label("Contact link"))
                     .test_support(),
             )
             .child(
@@ -255,6 +260,26 @@ impl BeamSpeak {
             .children(problem.map(|it| div().text_color(theme.danger).child(it)))
     }
 
+    fn running(&self, cx: &mut Context<Self>) -> Div {
+        let keep = Checkbox::new("keep-running")
+            .label("Keep running when the window is closed")
+            .checked(self.keeps_running)
+            .on_click(cx.listener(|this, checked, _, cx| this.keep_running(*checked, cx)));
+        let note = div()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(RUNNING);
+        let quit = Button::new("quit")
+            .label("Quit BeamSpeak")
+            .on_click(|_, _, cx| cx.quit());
+        plate(cx)
+            .p_4()
+            .gap_3()
+            .child(keep)
+            .child(note)
+            .when(self.keeps_running, |it| it.child(h_flex().child(quit)))
+    }
+
     fn visible(&self, state: &State, cx: &mut Context<Self>) -> Div {
         let status = Checkbox::new("share-status")
             .label("Show my contacts when I am online, but not where")
@@ -278,7 +303,7 @@ impl BeamSpeak {
                 div()
                     .id("wanted")
                     .flex_1()
-                    .child(Input::new(&self.wanted).aria_label("Find a member by name"))
+                    .child(Input::new(&self.inputs.wanted).aria_label("Find a member by name"))
                     .test_support(),
             )
             .child(

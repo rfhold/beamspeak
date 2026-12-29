@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use beamspeak_core::{Entry, Identity, Member, Status, Talk};
-use beamspeak_native::synthetic::ToneAudio;
-use beamspeak_native::{Config, Engine};
+use beamspeak_core::{Entry, Identity, Member, ShareKind, ShareSize, Status, Talk};
+use beamspeak_native::synthetic::{ToneAudio, color, play};
+use beamspeak_native::{Capture, Config, Engine};
 use beamspeak_voice::proximity::{Falloff, Pose};
 use beamspeak_voice::vad::VoiceGate;
 use clap::Parser;
@@ -42,6 +42,12 @@ struct Args {
     /// Be in voice with the microphone off.
     #[arg(long)]
     muted: bool,
+    /// Share a green window with a tone in it.
+    #[arg(long)]
+    share: bool,
+    /// Watch whatever others share.
+    #[arg(long)]
+    watch: bool,
     /// Use proximity voice, standing at `X,Z`.
     #[arg(long, value_parser = parse_place, allow_hyphen_values = true)]
     at: Option<Pose>,
@@ -69,6 +75,7 @@ async fn main() -> Result<()> {
         recognizer: None,
         captions: false,
         gate_db: VoiceGate::DEFAULT_DB,
+        rings: false,
         direct_voice: args.direct_voice,
         hearing: args.at.is_some().then_some(falloff.into()),
     })?;
@@ -87,6 +94,7 @@ async fn main() -> Result<()> {
     let run = async {
         let mut members = BTreeMap::new();
         let mut linked = 0;
+        let mut to_share = args.share;
         let mut status = Status::Connecting;
         let mut second = interval(Duration::from_secs(1));
         loop {
@@ -95,6 +103,11 @@ async fn main() -> Result<()> {
                     let heard = recorder.take();
                     let (hz, left, right) = (heard.hz, heard.left, heard.right);
                     println!("heard hz={hz:.1} left={left:.4} right={right:.4}");
+                    for (number, image) in &engine.pictures.borrow().others {
+                        let [blue, green, red] = color(image);
+                        let (width, height) = (image.width, image.height);
+                        println!("sees {number} {width}x{height} {red},{green},{blue}");
+                    }
                 }
                 Some(Talk::Chat(chat)) = engine.chat.recv() => match chat.entry {
                     Entry::Message { name, text, .. } => println!("chat {name}: {text}"),
@@ -111,6 +124,17 @@ async fn main() -> Result<()> {
                             engine.sign_in();
                         }
                         status = state.status.clone();
+                    }
+                    if state.can_share && state.in_voice && std::mem::take(&mut to_share) {
+                        let (film, capture) = Capture::new(ShareKind::Window, true);
+                        play(film, (1280, 720), [60, 180, 40], 700.0);
+                        engine.remote().share(capture);
+                    }
+                    if args.watch {
+                        for (share, _) in state.shown().filter(|it| it.0.watching.is_none()) {
+                            let number = share.number;
+                            engine.update(move |client| client.watch(number, Some(ShareSize::Full)));
+                        }
                     }
                     if print_changes(&state.id, &members, &state.members) {
                         let (greeting, words) = (args.greet.clone(), args.utter.clone());

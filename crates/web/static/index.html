@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- A second line of defence: nothing in a message can run or load anything. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self' ws: wss: https: http://localhost:*; worker-src 'self'; manifest-src 'self'; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self' blob:; media-src blob:; connect-src 'self' ws: wss: https: http://localhost:*; worker-src 'self'; manifest-src 'self'; form-action 'none'; base-uri 'none'">
 <title>BeamSpeak</title>
 <link rel="manifest" href="manifest.json">
 <link rel="icon" href="icon.svg">
@@ -91,13 +91,18 @@
       <div class="buttons">
         <button id="mute" title="F3" hidden></button>
         <button id="voice" title="F2"></button>
+        <button id="share" title="Share a screen or window" hidden><i class="icon screen"></i><span>Screen</span></button>
+        <button id="camera" title="Share your camera" hidden><i class="icon camera"></i><span>Camera</span></button>
         <button id="talk-here" title="Moves your voice to this server" hidden>Talk here</button>
       </div>
     </section>
   </div>
 
   <div id="stage">
+    <div id="calls" role="alert" hidden></div>
     <p id="tip" role="status" hidden></p>
+    <p id="share-problem" role="alert"></p>
+    <section id="shares" aria-label="Shared in voice" hidden></section>
     <div id="notice" hidden>
       <p id="trouble" role="alert"></p>
       <button id="sign-in" class="primary">Sign in</button>
@@ -118,6 +123,7 @@
         <ul role="listbox" aria-label="How long messages are kept" hidden></ul>
       </div>
       <button id="call" hidden></button>
+      <button id="silence" class="quiet" hidden></button>
       <button id="access" class="quiet" title="Access and invites" aria-label="Access and invites" hidden><i class="icon users"></i></button>
       <button id="close-channel" class="quiet" title="Close this channel" aria-label="Close this channel"><i class="icon close"></i></button>
     </header>
@@ -128,6 +134,10 @@
     <div id="captions" role="log" aria-label="Captions"></div>
     <form id="composer">
       <ul id="mentions" role="listbox" aria-label="People to mention" hidden></ul>
+      <ul id="sending" class="files-out" aria-label="On their way" hidden></ul>
+      <ul id="attached" class="files-out" aria-label="Files to send" hidden></ul>
+      <p id="attach-problem" role="alert"></p>
+      <button id="attach" type="button" title="Add files" aria-label="Add files" hidden><i class="icon paperclip"></i></button>
       <textarea id="text" rows="1" aria-label="Message" aria-describedby="hint" aria-autocomplete="list" aria-controls="mentions"></textarea>
       <button id="send" title="Send" aria-label="Send" disabled><i class="icon send"></i></button>
       <p id="hint"></p>
@@ -180,6 +190,14 @@
         </form>
         <div id="found"></div>
       </section>
+      <div id="notifying" hidden>
+        <h2>Notifications</h2>
+        <section aria-label="Notifications" class="plate">
+          <label class="choice"><input id="notify" type="checkbox" autocomplete="off">Notify me of private messages, mentions and calls while I look elsewhere</label>
+          <p class="hint">They say who it is, never what they wrote. BeamSpeak has to stay open in this browser.</p>
+          <p id="notify-problem" role="alert"></p>
+        </section>
+      </div>
     </div>
   </main>
 
@@ -239,6 +257,24 @@
               <ul role="listbox" aria-label="Who can invite others" hidden></ul>
             </div>
           </li>
+          <li id="files-rule" hidden><div><strong>Who can send files</strong><small>Up to 25 MB each. They go when their message does.</small></div>
+            <div id="files" class="menu">
+              <button type="button" aria-label="Who can send files" aria-haspopup="listbox" aria-expanded="false"><span></span></button>
+              <ul role="listbox" aria-label="Who can send files" hidden></ul>
+            </div>
+          </li>
+          <li id="space-rule" hidden><div><strong>Space for files</strong><small id="space-note"></small></div>
+            <div id="space" class="menu">
+              <button type="button" aria-label="Space for files" aria-haspopup="listbox" aria-expanded="false"><span></span></button>
+              <ul role="listbox" aria-label="Space for files" hidden></ul>
+            </div>
+          </li>
+          <li id="sharing-rule" hidden><div><strong>Who can share screens and cameras</strong><small>In channels and in calls.</small></div>
+            <div id="sharing" class="menu">
+              <button type="button" aria-label="Who can share screens and cameras" aria-haspopup="listbox" aria-expanded="false"><span></span></button>
+              <ul role="listbox" aria-label="Who can share screens and cameras" hidden></ul>
+            </div>
+          </li>
         </ul>
       </div>
       <p id="roster-status" role="status"></p>
@@ -276,6 +312,14 @@
 </div>
 
 <ul id="actions" class="popup" role="menu" aria-label="Options" hidden></ul>
+<dialog id="viewer" aria-label="Picture">
+  <img alt="">
+  <footer>
+    <div><strong></strong><small></small></div>
+    <button type="button" class="quiet" data-use="save" title="Save" aria-label="Save"><i class="icon download"></i></button>
+    <button type="button" class="quiet" title="Close" aria-label="Close"><i class="icon close"></i></button>
+  </footer>
+</dialog>
 <div id="playback" hidden></div>
 </body>
 </html>

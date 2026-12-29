@@ -1,8 +1,11 @@
 package io.beamspeak
 
+import android.Manifest.permission.CAMERA
 import android.Manifest.permission.POST_NOTIFICATIONS
 import android.Manifest.permission.RECORD_AUDIO
 import android.content.Intent
+import android.content.pm.PackageManager.PERMISSION_GRANTED
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -12,20 +15,34 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions
+import androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult
+import androidx.compose.runtime.LaunchedEffect
 
 class MainActivity : ComponentActivity() {
     private val permission = registerForActivityResult(RequestMultiplePermissions()) {
-        if (app.screen != null) app.phone.joinVoice()
+        val act = wanted
+        wanted = null
+        if (app.screen != null) act?.invoke(this)
+    }
+    private val projection = registerForActivityResult(StartActivityForResult()) {
+        if (app.screen?.canShare != true || !it.isAllowed()) return@registerForActivityResult
+        // Android wants to see the service do that before it lets anyone have the screen.
+        if (VoiceService.capture(screen = true)) app.shares.shareScreen(it) else tell("Nothing is shared.")
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val clear = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         enableEdgeToEdge(clear, clear)
-        if (savedInstanceState == null) take(intent)
+        if (savedInstanceState == null) {
+            wanted = null
+            take(intent)
+        }
         setContent {
             Look {
                 val screen = app.screen
+                val isPrivate = screen?.connected == true && screen.place.isPrivate
+                LaunchedEffect(isPrivate) { if (isPrivate) askForNotices() }
                 if (screen == null) LockedProfile { app.openProfile() }
                 else if (screen.connected) Conversation(screen, app.log, app.phone, this)
                 else Welcome(screen, app.phone)
@@ -38,7 +55,33 @@ class MainActivity : ComponentActivity() {
         take(intent)
     }
 
+    override fun onStart() {
+        super.onStart()
+        app.shares.visible = true
+    }
+
+    override fun onStop() {
+        app.shares.visible = false
+        super.onStop()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (app.screen != null) app.phone.setAttentive(true)
+    }
+
+    override fun onPause() {
+        if (app.screen != null) app.phone.setAttentive(false)
+        super.onPause()
+    }
+
     private fun take(intent: Intent?) {
+        if (intent?.action == OPEN || intent?.action == ANSWER) {
+            val (server, scope) = app.notices.placeOf(intent) ?: return
+            if (app.screen == null) return
+            if (intent.action == ANSWER) answer(server, scope) else app.phone.open(server, scope)
+            return
+        }
         val address = intent?.data?.toString() ?: return
         if (app.screen != null) app.phone.signedIn(address)
     }
@@ -50,14 +93,45 @@ class MainActivity : ComponentActivity() {
             .onFailure { tell("There is no browser to sign in with.") }
     }
 
+    fun joinVoice() = talk { app.phone.joinVoice() }
+
+    fun answer(server: String, scope: String) = talk { app.phone.answer(server, scope) }
+
     /** Asks for the microphone first. Without it, the user can still listen. */
-    fun joinVoice() {
-        val wanted = buildList {
-            if (!mayRecord()) add(RECORD_AUDIO)
-            if (Build.VERSION.SDK_INT >= 33) add(POST_NOTIFICATIONS)
+    private fun talk(join: () -> Unit) = ask(listOf(RECORD_AUDIO) + notices) { join() }
+
+    /** People expect to hear of answers once they have written to someone. */
+    private fun askForNotices() {
+        if (hasAsked) return
+        hasAsked = true
+        ask(notices) {}
+    }
+
+    /** Goes on whatever the answer is. */
+    private fun ask(needed: List<String>, act: MainActivity.() -> Unit) {
+        val missing = needed.filter { checkSelfPermission(it) != PERMISSION_GRANTED }
+        if (missing.isEmpty()) return act()
+        // The system asks only once at a time.
+        if (wanted != null) {
+            wanted = { ask(needed, act) }
+            return
         }
-        val missing = wanted.filter { checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED }
-        if (missing.isEmpty()) app.phone.joinVoice() else permission.launch(missing.toTypedArray())
+        wanted = act
+        permission.launch(missing.toTypedArray())
+    }
+
+    /** The system asks what to show. */
+    fun shareScreen() {
+        val ask = getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent()
+        runCatching { projection.launch(ask) }.onFailure { tell("This phone cannot share its screen.") }
+    }
+
+    fun shareCamera() = ask(listOf(CAMERA)) {
+        when {
+            checkSelfPermission(CAMERA) != PERMISSION_GRANTED -> tell("BeamSpeak may not use the camera.")
+            VoiceService.capture(camera = true) -> app.shares.shareCamera()
+            else -> tell("Nothing is shared.")
+        }
     }
 
     fun toggleCaptions(on: Boolean) {
@@ -75,4 +149,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun tell(what: String) = Toast.makeText(this, what, Toast.LENGTH_LONG).show()
+
+    // These outlive the activity, which a turn of the phone replaces.
+    private companion object {
+        /** What the user wants once they have answered about the permissions. */
+        var wanted: (MainActivity.() -> Unit)? = null
+        var hasAsked = false
+        val notices = if (Build.VERSION.SDK_INT >= 33) listOf(POST_NOTIFICATIONS) else emptyList()
+    }
 }

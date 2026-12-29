@@ -1,5 +1,9 @@
 //! A client's connections to several servers at once.
 
+mod news;
+
+pub use news::Alert;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
@@ -9,10 +13,11 @@ use beamspeak_voice::proximity::{Gains, Hearing, Pose};
 
 use crate::accounts::{Grant, PassProblem};
 use crate::contacts::Book;
+use crate::files::{Attachment, NewFile, StoredFile};
 use crate::identity::Identity;
 use crate::invite::parse_server;
 use crate::session::{Call, Erase, Output, Past, Session, TICK};
-use crate::state::{Inviting, Limit, Member, State, Status};
+use crate::state::{Inviting, Limit, Member, Rules, ShareKind, ShareSize, State, Status};
 
 /// A channel on some server.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -85,6 +90,10 @@ pub struct Client {
     pub(crate) questions: HashMap<[u8; 32], crate::contacts::Question>,
     /// Counts them.
     pub(crate) asked: u64,
+    /// Whether the user looks at the window.
+    attentive: bool,
+    /// The tags of the alerts that they may still see.
+    alerted: BTreeSet<String>,
 }
 
 /// How long to use a pass before getting the next. They last longer.
@@ -144,6 +153,8 @@ impl Client {
             books: BTreeMap::new(),
             questions: HashMap::new(),
             asked: 0,
+            attentive: true,
+            alerted: BTreeSet::new(),
         }
     }
 
@@ -205,7 +216,7 @@ impl Client {
     pub fn ice_servers(&self, call: &Call) -> &[pb::IceServer] {
         match call {
             // Always within reach.
-            Call::Relay { .. } => &[],
+            Call::Relay { .. } | Call::Shares => &[],
             Call::Offer | Call::Answer(_) => self.host.ice_servers(),
         }
     }
@@ -573,6 +584,52 @@ impl Client {
         self.settle();
     }
 
+    /// Sends files with a message to the channel or conversation in view, once
+    /// they are there. See [`State::check_file`] and [`State::sending`].
+    pub fn send_files(&mut self, channel: &str, text: &str, files: Vec<NewFile>) {
+        if let Some(session) = self.viewing(channel) {
+            session.send_files(text, files);
+        }
+        self.settle();
+    }
+
+    /// Changes their mind about one of [`State::sending`].
+    pub fn cancel_sending(&mut self, channel: &str, id: u64) {
+        if let Some(session) = self.viewing(channel) {
+            session.cancel_sending(id);
+        }
+        self.settle();
+    }
+
+    /// Gets the content of a file, or its preview. [`Output::File`] tells how
+    /// that goes.
+    pub fn load_file(&mut self, from: &Attachment, file: &StoredFile) {
+        if let Some(session) = self.holding(from) {
+            session.load_file(from, file);
+        }
+        self.settle();
+    }
+
+    pub fn cancel_file(&mut self, from: &Attachment, file: &StoredFile) {
+        if let Some(session) = self.holding(from) {
+            session.cancel_file(&file.id);
+        }
+        self.settle();
+    }
+
+    /// The session that can get this file.
+    fn holding(&mut self, file: &Attachment) -> Option<&mut Session> {
+        if self.phone.is_some()
+            && self
+                .viewing(&file.scope)
+                .is_some_and(|it| it.state().server == file.server)
+        {
+            return self.viewing(&file.scope);
+        }
+        let main = self.main_mut();
+        (main.state().server == file.server).then_some(main)
+    }
+
     pub fn set_direct_keep(&mut self, limit: Limit) {
         if let Some(phone) = self.phone_mut() {
             phone.set_keep(limit);
@@ -587,7 +644,8 @@ impl Client {
         self.settle();
     }
 
-    /// Joins voice in the private conversation that the user looks at, or hangs
+    /// Joins voice in the private conversation that the user looks at, which has
+    /// the others ring unless a call goes on or rings already. Or hangs
     /// up wherever they are in one. There is only one call at a time. In a world
     /// with proximity voice, people nearby go on hearing the user.
     pub fn set_call(&mut self, on: bool) {
@@ -596,8 +654,17 @@ impl Client {
         }
         let shown = self.phone.clone().filter(|_| on);
         for phone in &mut self.phones {
-            let wanted = Some(&phone.destination) == shown.as_ref();
-            phone.session.set_voice(wanted);
+            if Some(&phone.destination) != shown.as_ref() {
+                phone.session.set_voice(false);
+                continue;
+            }
+            let state = phone.session.state();
+            let direct = state.directs.get(&state.channel);
+            let is_going_on = direct.is_some_and(|it| !it.talking.is_empty())
+                || state.ringing.iter().any(|it| {
+                    (&it.server, &it.scope) == (&phone.destination.url, &phone.destination.channel)
+                });
+            phone.session.call(!is_going_on);
         }
         if self.hearing.is_none() && self.call().is_some() {
             self.hang_up_channels();
@@ -640,9 +707,16 @@ impl Client {
 
     /// Tells the server's owners about someone in the channel in view. What they
     /// said matters if there is no number.
-    pub fn report(&mut self, channel: &str, user: [u8; 32], number: u64, text: &str, reason: &str) {
+    pub fn report(
+        &mut self,
+        channel: &str,
+        user: [u8; 32],
+        number: u64,
+        (text, files): (&str, &[Attachment]),
+        reason: &str,
+    ) {
         if let Some(session) = self.viewing(channel) {
-            session.report(user, number, text, reason);
+            session.report(user, number, text, files, reason);
         }
         self.settle();
     }
@@ -780,6 +854,47 @@ impl Client {
         self.settle();
     }
 
+    /// Shows something to people wherever the user is in voice, which
+    /// [`Self::voice`] tells. Returns the place for it in the connection.
+    pub fn share(&mut self, kind: ShareKind, sound: bool) -> Option<usize> {
+        let place = self.voice_mut().share(kind, sound);
+        self.settle();
+        place
+    }
+
+    pub fn stop_share(&mut self, place: usize) {
+        self.voice_mut().stop_share(place);
+        self.settle();
+    }
+
+    /// Watches one of the shares there, or no longer does.
+    pub fn watch(&mut self, number: u32, size: Option<ShareSize>) {
+        self.voice_mut().watch(number, size);
+        self.settle();
+    }
+
+    /// Watches it in full size, and any others only in the small one.
+    pub fn enlarge(&mut self, number: u32) {
+        let shares = self.voice().shares.iter();
+        let large = shares.filter(|it| it.watching == Some(ShareSize::Full));
+        for other in large.map(|it| it.number).collect::<Vec<_>>() {
+            if other != number {
+                self.watch(other, Some(ShareSize::Small));
+            }
+        }
+        self.watch(number, Some(ShareSize::Full));
+    }
+
+    /// The session that [`Self::voice`] shows.
+    fn voice_mut(&mut self) -> &mut Session {
+        let mut phones = self.phones.iter();
+        let call = phones.position(|it| it.session.state().in_voice);
+        match call.filter(|_| self.hearing.is_none()) {
+            Some(index) => &mut self.phones[index].session,
+            None => self.at_mut(self.talking()),
+        }
+    }
+
     pub fn set_muted(&mut self, muted: bool) {
         if self.host.state().muted != muted {
             self.capture += 1;
@@ -804,6 +919,12 @@ impl Client {
     /// See [`Session::create_invite`].
     pub fn create_invite(&mut self, people: u32, channel: &str, history: bool) {
         self.main_mut().create_invite(people, channel, history);
+        self.settle();
+    }
+
+    /// See [`Session::set_rules`].
+    pub fn set_rules(&mut self, rules: Rules) {
+        self.main_mut().set_rules(rules);
         self.settle();
     }
 
@@ -1154,6 +1275,8 @@ impl Client {
     /// Deals with the consequences of any change.
     pub(crate) fn settle(&mut self) {
         self.follow_blocks();
+        self.follow_rings();
+        self.follow_alerts();
         self.settle_phones();
         let in_voice = self.at(self.talking()).state().in_voice;
         for visit in &mut self.visits {
@@ -1219,7 +1342,7 @@ impl Client {
         if let Some(scope) = self.main_mut().take_opened() {
             self.show_direct(&scope);
         }
-        if let Some(wanted) = self.phone.clone() {
+        if let Some(wanted) = self.phone.clone().filter(|_| self.attentive) {
             if let Some(phone) = self.phone_mut() {
                 phone.read_direct(&wanted.channel, true);
             }
@@ -1338,12 +1461,26 @@ impl Visit {
                     voice_id,
                     key,
                 },
+                Output::Video {
+                    link,
+                    place,
+                    number: share,
+                    key,
+                } => Output::Video {
+                    link: number(tunnel, link),
+                    place,
+                    number: share,
+                    key,
+                },
                 // What people say on visits is in their `Member::remark`.
                 Output::Chat(_) | Output::Erase(_) if !is_main => continue,
                 // Only the host's concern the user.
                 Output::Object(_) => continue,
                 Output::Chat(_)
                 | Output::Erase(_)
+                | Output::Alert(_)
+                | Output::Calm(_)
+                | Output::File(_)
                 | Output::GetPass(_)
                 | Output::Keys { .. }
                 | Output::Contacts { .. }
@@ -2195,6 +2332,169 @@ mod tests {
         world.host_sends(text("are you there"));
         assert_eq!(heard(&mut world), 1);
         assert!(unread(&world));
+    }
+
+    fn call_event(from: [u8; 32], id: &str, state: pb::CallState) -> pb::CallEvent {
+        pb::CallEvent {
+            scope: "direct/1".into(),
+            call_id: id.into(),
+            from: Some(pb::Person {
+                user: from.to_vec().into(),
+                handle: "Bob".into(),
+            }),
+            state: state.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn calls_ring_until_they_are_answered_or_declined() {
+        use pb::CallState::{Answered, Cancelled, Unspecified};
+        let mut world = with_directs(None);
+        let event = |id, state| Body::CallEvent(call_event([2; 32], id, state));
+        world.host_sends(event("a", Unspecified));
+        let [ring] = &world.client.state().ringing[..] else {
+            panic!("no call");
+        };
+        assert_eq!((&*ring.title(), ring.quiet), ("Bob is calling", false));
+        world.host_sends(event("old", Cancelled));
+        assert_eq!(world.client.state().ringing.len(), 1);
+        world.client.decline(HOST, "direct/1");
+        world.collect();
+        let scope = "direct/1".to_string();
+        let declined = Body::CallDecline(pb::CallDecline { scope });
+        assert!(world.client.state().ringing.is_empty() && world.host.contains(&declined));
+
+        world.host_sends(Body::MuteList(pb::MuteList {
+            scopes: vec!["direct/1".into()],
+        }));
+        world.host_sends(event("b", Unspecified));
+        assert!(world.client.state().ringing[0].quiet);
+        world.client.answer(HOST, "direct/1");
+        world.collect();
+        let tunnel = *world.tunnels.keys().next().unwrap();
+        world.from(tunnel, named());
+        let is_ring = |it: &Body| matches!(it, Body::CallRing(_));
+        let sent = &world.tunnels[&tunnel].1;
+        assert!(sent.iter().any(|it| matches!(it, Body::VoicePublish(_))));
+        assert!(!sent.iter().any(is_ring), "they are on the line already");
+        world.host_sends(event("b", Answered));
+        assert!(world.client.state().ringing.is_empty() && world.client.call().is_some());
+
+        // Too late, and nobody wants to call back by accident.
+        world.client.set_call(false);
+        world.client.answer(HOST, "direct/1");
+        world.collect();
+        assert!(world.client.call().is_none());
+    }
+
+    #[test]
+    fn calls_have_an_end_even_if_nobody_tells() {
+        let mut world = with_directs(None);
+        let event = call_event([2; 32], "a", pb::CallState::Unspecified);
+        world.host_sends(Body::CallEvent(event));
+        (0..990).for_each(|_| world.client.tick());
+        assert_eq!(world.client.state().ringing.len(), 1);
+        (0..20).for_each(|_| world.client.tick());
+        assert!(world.client.state().ringing.is_empty());
+
+        world.client.show_direct("direct/1");
+        world.collect();
+        let tunnel = *world.tunnels.keys().next().unwrap();
+        world.client.set_call(true);
+        world.collect();
+        world.from(tunnel, named());
+        assert!(world.client.call().is_some());
+        world.host_sends(Body::GatewayClose(pb::GatewayClose {
+            tunnel,
+            reason: "offline".into(),
+        }));
+        assert!(world.client.call().is_none(), "nobody would hear of it");
+    }
+
+    #[test]
+    fn the_caller_hangs_up_if_nobody_comes() {
+        use pb::CallState::{Declined, Missed};
+        for state in [Declined, Missed] {
+            let mut world = with_directs(None);
+            world.client.show_direct("direct/1");
+            world.collect();
+            let tunnel = *world.tunnels.keys().next().unwrap();
+            world.client.set_call(true);
+            world.collect();
+            let rings = |world: &World| {
+                let sent = world.tunnels[&tunnel].1.iter();
+                sent.filter(|it| matches!(it, Body::CallRing(_))).count()
+            };
+            assert_eq!(rings(&world), 0, "not before the server knows them");
+            world.from(tunnel, named());
+            assert_eq!(rings(&world), 1);
+            let phone = world.client.phone().unwrap();
+            assert!(phone.calling.contains("Bob"));
+            let event = pb::CallEvent {
+                declined_by: if state == Declined { "Bob" } else { "" }.into(),
+                ..call_event(identity(7).public_key(), "a", state)
+            };
+            world.from(tunnel, Body::CallEvent(event));
+            assert!(world.client.call().is_none(), "{state:?}");
+            assert!(world.client.phone().unwrap().calling.is_empty());
+        }
+    }
+
+    #[test]
+    fn alerts_come_only_while_the_user_looks_elsewhere() {
+        let mut world = with_directs(None);
+        let text = |number, scope: &str, origin: &str| {
+            Body::TextEvent(pb::TextEvent {
+                scope: scope.into(),
+                origin: origin.into(),
+                handle: "Bob".into(),
+                user: vec![9; 32].into(),
+                text: "secret".into(),
+                number,
+                ..Default::default()
+            })
+        };
+        let alerts = |world: &mut World| {
+            let outputs = std::mem::take(&mut world.outputs).into_iter();
+            let alerts = outputs.filter_map(|it| match it {
+                Output::Alert(alert) => Some(alert.title),
+                Output::Calm(tag) => Some(format!("calm {tag}")),
+                _ => None,
+            });
+            alerts.collect::<Vec<_>>()
+        };
+        world.client.show_direct("direct/1");
+        world.collect();
+        let tunnel = *world.tunnels.keys().next().unwrap();
+        world.from(tunnel, named());
+        world.host_sends(text(6, "direct/1", ""));
+        assert!(alerts(&mut world).is_empty());
+
+        world.client.set_attentive(false);
+        world.tunnels.get_mut(&tunnel).unwrap().1.clear();
+        world.from(tunnel, text(7, "direct/1", ""));
+        world.host_sends(text(7, "direct/1", ""));
+        assert_eq!(alerts(&mut world), ["Bob wrote to you"], "once");
+        let is_read = |it: &Body| matches!(it, Body::DirectRead(_));
+        assert!(!world.tunnels[&tunnel].1.iter().any(is_read));
+        let (scope, number) = ("direct/1".into(), 7);
+        world.host_sends(Body::DirectRead(pb::DirectRead { scope, number }));
+        let calm = format!("calm {HOST} direct/1");
+        assert_eq!(alerts(&mut world), [&*calm], "read on another device");
+
+        world.host_sends(text(1, "inbox/1", "tower"));
+        assert_eq!(alerts(&mut world), ["Bob mentioned you in #tower"]);
+        world.host_sends(Body::MuteList(pb::MuteList {
+            scopes: vec!["direct/1".into(), "tower".into()],
+        }));
+        world.host_sends(text(2, "inbox/1", "tower"));
+        world.host_sends(text(8, "direct/1", ""));
+        assert!(alerts(&mut world).is_empty());
+        world.client.set_attentive(true);
+        world.collect();
+        assert_eq!(alerts(&mut world), [format!("calm {HOST} tower")]);
+        assert!(world.tunnels[&tunnel].1.iter().any(is_read));
     }
 
     #[test]

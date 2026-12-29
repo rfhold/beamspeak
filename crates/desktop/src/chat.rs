@@ -10,8 +10,8 @@ use gpui_kit::component::text::{MarkdownExtensions, TextView, TextViewStyle};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconNamed, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, FontWeight, ImageSource, Resource, StyleRefinement, TestSupportExt,
-    div, px, rems,
+    AnyElement, App, Context, ExternalPaths, FontWeight, ImageSource, Resource, StyleRefinement,
+    TestSupportExt, div, px, rems,
 };
 
 use crate::app::{BeamSpeak, Removal, View};
@@ -68,6 +68,7 @@ impl BeamSpeak {
             .child(div().flex_1())
             .children(state.keep.and_then(|keep| self.keep(keep, cx)))
             .children(self.call_button(main, voice, cx))
+            .children(self.silence_button(main, cx))
             .children(self.access_button(main, cx))
             .child(
                 Button::new("close-channel")
@@ -82,6 +83,11 @@ impl BeamSpeak {
             .flex_1()
             .min_w_0()
             .min_h_0()
+            // Wherever files are dropped, they go into the message.
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(system().opacity(0.07)))
+            .on_drop(cx.listener(|this, dropped: &ExternalPaths, _, cx| {
+                this.attach(dropped.paths(), cx);
+            }))
             .child(heading)
             .child(div().flex_1().min_h_0().children(self.messages(state, cx)))
             .children(captions(state, cx))
@@ -196,7 +202,18 @@ impl BeamSpeak {
             if index == 0 && log.is_some_and(|log| !log.is_full()) {
                 this.load_earlier();
             }
+            let entry = this.logs.get(&place).and_then(|log| Log::get(log, index));
+            if let Some(Entry::Message { files, .. }) = entry.map(|it| &it.entry)
+                && !files.is_empty()
+            {
+                let files = files.clone();
+                this.glimpse(&files);
+            }
             let row = this.logs.get(&place).and_then(|log| Log::get(log, index));
+            let files = row.and_then(|row| match &row.entry {
+                Entry::Message { files, .. } => this.message_files(files, cx),
+                Entry::Notice(_) => None,
+            });
             let matter = this.in_view().zip(row);
             let matter = matter.and_then(|(state, row)| Matter::message(state, &row.entry));
             let this = cx.entity();
@@ -211,7 +228,7 @@ impl BeamSpeak {
                         let id = format!("options-{}", row.id).into();
                         options(id, label, icon, matter, this).into_any_element()
                     });
-                    draw(row, options, cx)
+                    draw(row, files, options, cx)
                 },
             )
         });
@@ -222,7 +239,7 @@ impl BeamSpeak {
 
     fn composer(&self, state: &State, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let text = self.message.read(cx).value();
+        let text = self.inputs.message.read(cx).value();
         let length = text.trim().len();
         let too_long = length > MAX_TEXT_BYTES;
         let hint = if let Some(why) = &state.closed {
@@ -233,6 +250,15 @@ impl BeamSpeak {
             "Markdown works. Shift+Enter starts a new line.".into()
         };
         let can_send = state.is_online() && state.closed.is_none();
+        let is_empty = length == 0 && !self.files.has_attached();
+        let fits = !too_long && self.files.is_ready();
+        let this = cx.entity().downgrade();
+        let message = Textarea::new(&self.inputs.message)
+            .aria_label("Message")
+            .on_paste(move |clipboard, _, cx| {
+                let pasted = this.update(cx, |this, cx| this.paste(clipboard, cx));
+                pasted.unwrap_or_default()
+            });
         let color = if too_long {
             theme.danger
         } else {
@@ -243,15 +269,20 @@ impl BeamSpeak {
             .px_5()
             .pb_3()
             .gap_1p5()
+            .children(self.outgoing(state, cx))
             .child(
                 h_flex()
                     .items_end()
                     .gap_2()
+                    .children(
+                        self.attach_button(state, cx)
+                            .map(|it| it.size(px(SEND_SIZE))),
+                    )
                     .child(
                         self.with_suggestions(div(), cx)
                             .flex_1()
                             .min_w_0()
-                            .child(Textarea::new(&self.message).aria_label("Message")),
+                            .child(message),
                     )
                     .child(
                         Button::new("send")
@@ -259,7 +290,7 @@ impl BeamSpeak {
                             .size(px(SEND_SIZE))
                             .accessibility_label("Send")
                             .tooltip("Send")
-                            .disabled(length == 0 || too_long || !can_send)
+                            .disabled(is_empty || !fits || !can_send)
                             .on_click(cx.listener(|this, _, window, cx| this.say(window, cx))),
                     ),
             )
@@ -346,7 +377,7 @@ impl BeamSpeak {
                 .on_click(cx.listener(|this, _, _, _| this.sign_in()))
         });
         let redeem = state.needs_invite.then(|| {
-            let link = Input::new(&self.invite_link).small();
+            let link = Input::new(&self.inputs.invite_link).small();
             h_flex()
                 .gap_2()
                 .child(
@@ -370,7 +401,7 @@ impl BeamSpeak {
     }
 }
 
-fn draw(row: &Row, options: Option<AnyElement>, cx: &App) -> AnyElement {
+fn draw(row: &Row, files: Option<AnyElement>, options: Option<AnyElement>, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let line = h_flex().w_full().items_start().px_2().gap_3();
     let (name, text, timestamp_ms, mentions) = match &row.entry {
@@ -422,16 +453,20 @@ fn draw(row: &Row, options: Option<AnyElement>, cx: &App) -> AnyElement {
         .when(row.heading, |line| line.pt_3())
         .py_0p5()
         .child(side)
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .children(heading)
-                .map(|body| match &row.markdown {
-                    None => body.child(text.clone()),
-                    Some(text) => body.child(markdown(row.id, text, mentions.clone())),
-                }),
-        )
+        .child(v_flex().flex_1().min_w_0().children(heading).map(|body| {
+            match &row.markdown {
+                _ if row.entry.is_missed_call() => body.child(
+                    h_flex()
+                        .gap_2()
+                        .child(Icon::new(Glyph::HangUp).text_color(theme.danger))
+                        .child(text.clone()),
+                ),
+                _ if text.is_empty() => body,
+                None => body.child(text.clone()),
+                Some(text) => body.child(markdown(row.id, text, mentions.clone())),
+            }
+            .children(files)
+        }))
         .children(options)
         .when(mentions.is_some(), |line| {
             let bar = div().absolute().left_0().top_0().bottom_0();

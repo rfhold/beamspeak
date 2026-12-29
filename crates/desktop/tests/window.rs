@@ -3,15 +3,22 @@
 use std::sync::Arc;
 
 use beamspeak_core::{
-    Channel, ChannelAccess, Chat, Contact, ContactAction, Contacts, Direct, Earlier, Entry, Erase,
-    Identity, Inviting, Keep, Limit, MAX_TEXT_BYTES, OpenInvite, Person, Preview, Roster, Session,
-    State, Status, Talk,
+    Allowed, Attachment, Channel, ChannelAccess, Chat, Contact, ContactAction, Contacts, Direct,
+    Earlier, Entry, Erase, FileState, Identity, Inviting, Keep, Limit, Loaded, MAX_TEXT_BYTES,
+    Member, OpenInvite, Person, Preview, Ring, Roster, Rules, Sending, Session, Share, ShareKind,
+    ShareSize, State, Status, StoredFile, Talk,
 };
 use beamspeak_desktop::{Command, Icons, Start, Update};
+use beamspeak_native::Pictures;
 use beamspeak_tower::Layout;
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{AnyWindowHandle, App, HeadlessAppContext, Window, px, size};
+use gpui_kit::{
+    AnyWindowHandle, App, ClipboardEntry, ClipboardItem, ExternalPaths, HeadlessAppContext, Image,
+    ImageFormat, Window, px, size,
+};
+
+use tokio::sync::watch;
 
 const HERE: &str = "wss://here";
 
@@ -35,6 +42,7 @@ impl Tester {
             connect,
             direct_voice: false,
             has_3d: true,
+            keep_running: false,
         };
         cx.update(|cx| beamspeak_desktop::open(cx, start, command_sender, receiver));
         cx.run_until_parked();
@@ -79,7 +87,12 @@ impl Tester {
     }
 
     fn command(&mut self) -> Option<Command> {
-        self.commands.try_recv().ok()
+        loop {
+            match self.commands.try_recv().ok() {
+                Some(Command::Attend(_)) => {}
+                command => return command,
+            }
+        }
     }
 }
 
@@ -115,6 +128,8 @@ fn chat(text: &str) -> Chat {
             mentions: None,
             number: 3,
             user: [3; 32],
+            missed_call: false,
+            files: Vec::new(),
         },
         earlier: false,
     }
@@ -240,6 +255,88 @@ fn private_conversations_open_beside_the_channels() {
     tester.update(Update::Phone(Some(Box::new(phone))));
     tester.act(|window, cx| window.click(("channel", 0usize), cx));
     assert_eq!(tester.command(), Some(Command::Join("lobby".into())));
+}
+
+#[test]
+fn the_client_goes_on_without_a_window_if_the_user_wants_that() {
+    let mut tester = Tester::online();
+    tester.act(|window, cx| window.click("contacts", cx));
+    tester.act(|window, cx| window.click("keep-running", cx));
+    assert_eq!(tester.command(), Some(Command::KeepRunning(true)));
+    tester.act(|window, cx| window.click(("channel", 0usize), cx));
+    while tester.command().is_some() {}
+    tester.act(|window, cx| window.input("half a mess", cx));
+
+    let close = |_, window: &mut Window, _: &mut App| window.remove_window();
+    tester.cx.update_window(tester.window, close).unwrap();
+    tester.cx.run_until_parked();
+    assert!(tester.cx.update(|cx| cx.windows().is_empty()));
+    assert_eq!(tester.command(), Some(Command::Hidden(true)));
+    // Things happen meanwhile.
+    let elsewhere = State {
+        channel: "music".into(),
+        ..state()
+    };
+    for update in [
+        Update::Talk(Talk::Chat(chat("still there?"))),
+        at(&elsewhere),
+    ] {
+        tester.updates.unbounded_send(update).unwrap();
+        tester.cx.run_until_parked();
+    }
+
+    tester.cx.update(beamspeak_desktop::show);
+    tester.cx.run_until_parked();
+    tester.window = tester.cx.update(|cx| cx.windows()[0]);
+    assert_eq!(tester.command(), Some(Command::Hidden(false)));
+    tester.act(|_, _| {});
+    tester.act(|window, cx| window.input("age", cx));
+    tester.act(|window, cx| window.press("enter", cx));
+    assert_eq!(
+        tester.command(),
+        Some(Command::Say("half a message".into()))
+    );
+}
+
+#[test]
+fn calls_are_answered_and_declined_from_anywhere() {
+    let mut tester = Tester::online();
+    let ring = |scope: &str| Ring {
+        server: "wss://there".into(),
+        scope: scope.into(),
+        id: scope.into(),
+        from: "Bob".into(),
+        user: [2; 32],
+        with: Vec::new(),
+        quiet: false,
+        expires_ms: 0,
+    };
+    let ringing = State {
+        ringing: vec![ring("direct/a"), ring("direct/b")],
+        has_directs: true,
+        ..state()
+    };
+    tester.update(at(&ringing));
+    let place = |scope: &str| ("wss://there".to_string(), scope.to_string());
+    tester.act(|window, cx| window.click(("decline", 1usize), cx));
+    let (server, scope) = place("direct/b");
+    assert_eq!(tester.command(), Some(Command::Decline { server, scope }));
+    tester.act(|window, cx| window.click(("answer", 0usize), cx));
+    let (server, scope) = place("direct/a");
+    assert_eq!(tester.command(), Some(Command::Answer { server, scope }));
+
+    tester.act(|window, cx| window.click("silence", cx));
+    let silence = Command::Silence("lobby".into(), true);
+    assert_eq!(tester.command(), Some(silence));
+    let silenced = State {
+        silenced: ["lobby".to_string()].into(),
+        has_directs: true,
+        ..state()
+    };
+    tester.update(at(&silenced));
+    tester.act(|window, cx| window.click("silence", cx));
+    let silence = Command::Silence("lobby".into(), false);
+    assert_eq!(tester.command(), Some(silence));
 }
 
 #[test]
@@ -772,6 +869,7 @@ fn messages_and_people_have_options() {
         user: [3; 32],
         number: 3,
         text: "rude".into(),
+        files: Vec::new(),
         reason: "hurts".into(),
     };
     assert_eq!(tester.command(), Some(report));
@@ -800,4 +898,276 @@ fn messages_and_people_have_options() {
     tester.update(at(&account));
     tester.act(|window, cx| window.click(("unblock", 0_usize), cx));
     assert_eq!(tester.command(), Some(block(false)));
+}
+
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let mut data = std::io::Cursor::new(Vec::new());
+    let picture = image::RgbaImage::from_pixel(width, height, image::Rgba([9, 90, 200, 255]));
+    picture
+        .write_to(&mut data, image::ImageFormat::Png)
+        .unwrap();
+    data.into_inner()
+}
+
+fn paste(tester: &mut Tester, entry: ClipboardEntry) {
+    let entries = vec![entry];
+    tester.act(|window, cx| {
+        cx.write_to_clipboard(ClipboardItem { entries });
+        window.press("secondary-v", cx);
+    });
+}
+
+#[test]
+fn files_go_along_with_a_message() {
+    let mut tester = Tester::online();
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+    let file = || ClipboardEntry::ExternalPaths(ExternalPaths([path.into()].into_iter().collect()));
+    tester.act(|window, _| assert!(window.try_find("attach").is_none()));
+    paste(&mut tester, file());
+    tester.act(|window, cx| window.press("enter", cx));
+    assert_eq!(tester.command(), None, "this server takes none");
+
+    let allowed = State {
+        file_limit: 1 << 20,
+        ..state()
+    };
+    tester.update(at(&allowed));
+    tester.act(|window, _| assert!(window.try_find("attach").is_some()));
+    paste(&mut tester, file());
+    let picture = Image::from_bytes(ImageFormat::Png, png(30, 20));
+    paste(&mut tester, ClipboardEntry::Image(picture));
+    paste(&mut tester, file());
+    tester.act(|window, cx| window.click(("remove-file", 3_usize), cx));
+    tester.act(|window, cx| window.press("enter", cx));
+    let Some(Command::SendFiles {
+        channel,
+        text,
+        files,
+    }) = tester.command()
+    else {
+        panic!("nothing was sent");
+    };
+    assert_eq!((&*channel, &*text), ("lobby", ""));
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].name, "Cargo.toml");
+    assert_eq!(files[0].data, std::fs::read(path).unwrap());
+    assert_eq!((files[1].width, files[1].height), (30, 20));
+    tester.act(|window, cx| window.press("enter", cx));
+    assert_eq!(tester.command(), None, "they go only once");
+
+    let sending = Sending {
+        id: 4,
+        name: "2 files".into(),
+        percent: 30,
+    };
+    tester.update(at(&State {
+        sending: vec![sending],
+        ..allowed
+    }));
+    tester.act(|window, cx| window.click(("cancel-sending", 4_usize), cx));
+    let cancel = Command::CancelSending("lobby".into(), 4);
+    assert_eq!(tester.command(), Some(cancel));
+}
+
+#[test]
+fn pictures_show_in_messages_and_in_full() {
+    let mut tester = Tester::online();
+    let stored = |id| {
+        let mut file = StoredFile::default();
+        file.id = [id; 16];
+        file
+    };
+    let picture = Attachment {
+        server: HERE.into(),
+        scope: "lobby".into(),
+        content: stored(1),
+        preview: Some(stored(2)),
+        name: "sea.jpg".into(),
+        media_type: "image/jpeg".into(),
+        width: 1600,
+        height: 1200,
+        ..Default::default()
+    };
+    let page = Attachment {
+        content: stored(3),
+        preview: None,
+        name: "page.html".into(),
+        media_type: "text/html".into(),
+        ..picture.clone()
+    };
+    let mut said = chat("");
+    if let Entry::Message { files, .. } = &mut said.entry {
+        *files = vec![picture.clone(), page];
+    }
+    tester.update(Update::Talk(Talk::Chat(said)));
+    let load = |file: &StoredFile| Command::LoadFile(picture.clone(), file.clone());
+    assert_eq!(tester.command(), Some(load(&stored(2))));
+    assert_eq!(tester.command(), None, "only what is drawn loads by itself");
+    let loaded = |id, state| {
+        Update::Talk(Talk::File(Loaded {
+            id: [id; 16],
+            state,
+        }))
+    };
+    tester.update(loaded(2, FileState::Here(Arc::new(png(96, 72)))));
+    let hex = |id: &str| id.repeat(16);
+    tester.act(|window, _| {
+        assert!(window.try_find(format!("picture-{}", hex("03"))).is_none());
+    });
+
+    tester.act(|window, cx| window.click(format!("picture-{}", hex("01")), cx));
+    assert_eq!(tester.command(), Some(load(&stored(1))));
+    tester.update(loaded(1, FileState::Loading(50)));
+    tester.update(loaded(1, FileState::Here(Arc::new(png(1600, 1200)))));
+    tester.act(|window, cx| window.press("escape", cx));
+    tester.act(|window, _| assert!(window.try_find("close-viewer").is_none()));
+
+    // It can be tried again if it is not there.
+    for _ in 0..2 {
+        tester.act(|window, cx| window.click(format!("picture-{}", hex("01")), cx));
+        assert_eq!(tester.command(), Some(load(&stored(1))));
+        tester.update(loaded(1, FileState::Gone));
+        tester.act(|window, cx| window.click("close-viewer", cx));
+    }
+}
+
+#[test]
+fn owners_decide_about_files_and_sharing() {
+    let mut tester = Tester::online();
+    tester.act(|window, cx| {
+        window.resize(size(px(1080.), px(1400.)));
+        window.bounds_changed(cx);
+    });
+    let owner = State {
+        can_manage: true,
+        is_owner: true,
+        ..state()
+    };
+    tester.update(at(&owner));
+    tester.act(|window, cx| window.click("members", cx));
+    assert_eq!(tester.command(), Some(Command::WatchMembers(true)));
+    let rules = Rules {
+        sharing: Allowed::Members,
+        files: Allowed::Members,
+        file_space: 5 << 30,
+        file_space_used: 3 << 20,
+    };
+    tester.update(at(&State {
+        roster: Some(Roster::default()),
+        rules: Some(rules),
+        ..owner
+    }));
+    let mut choose = |id: &'static str, downs| {
+        tester.act(|window, cx| window.click(id, cx));
+        for key in vec!["down"; downs].into_iter().chain(["enter"]) {
+            tester.act(|window, cx| window.press(key, cx));
+        }
+        tester.command()
+    };
+    let nobody = Rules {
+        files: Allowed::Nobody,
+        ..rules
+    };
+    assert_eq!(choose("files", 1), Some(Command::SetRules(nobody)));
+    let everyone = Rules {
+        sharing: Allowed::Everyone,
+        ..rules
+    };
+    assert_eq!(choose("sharing", 3), Some(Command::SetRules(everyone)));
+    let small = Rules {
+        file_space: 1 << 30,
+        ..rules
+    };
+    assert_eq!(choose("space", 1), Some(Command::SetRules(small)));
+}
+
+fn sharing(shares: Vec<Share>) -> State {
+    let member = |name: &str| Member {
+        name: name.into(),
+        ..Default::default()
+    };
+    State {
+        in_voice: true,
+        can_share: true,
+        members: [("b".into(), member("Bob")), ("e".into(), member("Eve"))].into(),
+        shares,
+        ..state()
+    }
+}
+
+fn share(number: u32, watching: Option<ShareSize>) -> Share {
+    Share {
+        number,
+        sharer: "b".into(),
+        place: None,
+        kind: ShareKind::Window,
+        sound: false,
+        watching,
+        watchers: Vec::new(),
+    }
+}
+
+#[test]
+fn people_choose_what_to_watch() {
+    let mut tester = Tester::online();
+    tester.update(at(&sharing(vec![share(5, None)])));
+    tester.act(|window, cx| window.click(("watch", 5_usize), cx));
+    let watch = |number, size| Some(Command::Watch(number, size));
+    assert_eq!(tester.command(), watch(5, Some(ShareSize::Full)));
+
+    let (pictures, receiver) = watch::channel(Pictures::default());
+    tester.update(Update::Pictures(receiver));
+    let picture = |width, height| {
+        Arc::new(beamspeak_native::Image {
+            width,
+            height,
+            pixels: vec![200; width * height * 4],
+        })
+    };
+    let both = [(5, picture(64, 36)), (6, picture(16, 9))];
+    pictures.send_modify(|it| it.others = both.into());
+    let shares = vec![
+        share(5, Some(ShareSize::Full)),
+        share(6, Some(ShareSize::Small)),
+    ];
+    tester.update(at(&sharing(shares)));
+    tester.act(|window, cx| window.click(("small", 6_usize), cx));
+    assert_eq!(tester.command(), watch(6, Some(ShareSize::Full)));
+    tester.act(|window, cx| window.click(("leave", 5_usize), cx));
+    assert_eq!(tester.command(), watch(5, None));
+
+    let fills = |tester: &mut Tester| {
+        let mut fills = false;
+        tester.act(|window, _| fills = window.try_find("filled").is_some());
+        fills
+    };
+    tester.act(|window, cx| window.click(("fill", 5_usize), cx));
+    assert!(fills(&mut tester));
+    tester.act(|window, cx| window.press("escape", cx));
+    assert!(!fills(&mut tester));
+    tester.act(|window, cx| window.click(("large", 5_usize), cx));
+    assert!(fills(&mut tester));
+    // Whatever the user looked at is over.
+    tester.update(at(&sharing(Vec::new())));
+    assert!(!fills(&mut tester));
+    drop(pictures);
+    tester.act(|_, _| {});
+}
+
+#[test]
+fn people_share_and_stop() {
+    let mut tester = Tester::online();
+    tester.update(at(&sharing(Vec::new())));
+    tester.act(|window, cx| window.click("share-screen", cx));
+    assert_eq!(tester.command(), Some(Command::ShareScreen));
+    tester.act(|window, cx| window.click("share-camera", cx));
+    assert_eq!(tester.command(), Some(Command::ShareCamera));
+    let own = Share {
+        place: Some(1),
+        watchers: vec!["b".into(), "e".into()],
+        ..share(9, None)
+    };
+    tester.update(at(&sharing(vec![own])));
+    tester.act(|window, cx| window.click(("stop-share", 1_usize), cx));
+    assert_eq!(tester.command(), Some(Command::StopShare(1)));
 }

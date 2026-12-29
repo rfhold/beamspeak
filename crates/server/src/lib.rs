@@ -9,10 +9,12 @@
 
 mod access;
 mod agents;
+mod calls;
 mod connection;
 mod consent;
 mod contacts;
 mod doors;
+mod files;
 mod forget;
 pub mod gateway;
 mod history;
@@ -21,18 +23,20 @@ mod manage;
 mod mcp;
 mod members;
 mod people;
+mod rules;
 mod talk;
 mod trust;
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicU32;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use beamspeak_protocol::{Body, IceServer, ObjectPublish, TextEvent};
-use beamspeak_relay::{Entrance, Relay};
+use beamspeak_relay::{Entrance, PlayerId, Relay, Video};
 use beamspeak_store::{ABSENT, Store};
 use beamspeak_tower::{CHANNEL, LAYOUT, Layout};
 use ed25519_dalek::VerifyingKey;
@@ -41,14 +45,17 @@ use tokio::task::JoinSet;
 
 use access::Access;
 use agents::Agents;
+use calls::Calls;
 use connection::{Refusal, refuse};
 use consent::Consents;
+use files::Files;
 use gateway::Gateway;
 use history::Histories;
 use hub::Hub;
 use mcp::Bodies;
 pub use members::Members;
 use people::{Directory, is_private};
+pub use rules::{Allowed, Permissions};
 pub use trust::Trust;
 
 #[derive(Clone, Default)]
@@ -67,6 +74,9 @@ pub struct Config {
     /// Without it, voice goes directly between participants. Clients turn
     /// that down unless their users allow it.
     pub relay: Option<beamspeak_relay::Config>,
+    /// Where clients reach this machine for what people share in voice, which
+    /// needs a port of its own and the relay. Without it, nobody can share.
+    pub video: Option<SocketAddr>,
     /// STUN and TURN servers handed to clients, for direct voice.
     pub ice_servers: Vec<IceServer>,
     /// Lets clients reach other servers without showing them their address.
@@ -87,6 +97,13 @@ pub struct Config {
     /// about those from the store. An error prevents it. Otherwise this may return new
     /// [`gateway::Config::neighbors`].
     pub on_change: Option<OnChange>,
+    /// What people may do until an owner decides.
+    pub rules: Permissions,
+    /// The folder for files in messages, which also need a store. Without it,
+    /// nobody can send any.
+    pub files: Option<PathBuf>,
+    /// How long calls ring. `None` for the usual time.
+    pub ring: Option<Duration>,
 }
 
 pub type OnChange = Arc<dyn Fn(&str, &[u8]) -> Result<Option<Vec<String>>> + Send + Sync>;
@@ -180,6 +197,7 @@ struct Shared {
     config: Config,
     hub: Mutex<Hub>,
     relay: Option<Relay>,
+    video: Option<Arc<Video>>,
     gateway: Option<Gateway>,
     /// How many people the relay lets one hear at once.
     voices: u32,
@@ -190,6 +208,9 @@ struct Shared {
     histories: Option<Histories>,
     access: Access,
     consents: Consents,
+    calls: Calls,
+    rules: Mutex<Permissions>,
+    files: Option<Files>,
     /// Only with a store, as people are written to while they are away.
     directory: Option<Directory>,
     agents: Agents,
@@ -197,6 +218,21 @@ struct Shared {
 }
 
 impl Shared {
+    /// The relay's number for something new to hear or watch.
+    fn next_voice_id(&self) -> PlayerId {
+        self.last_voice_id.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Ends someone's connections to the relay.
+    fn hang_up(&self, voice_id: PlayerId) {
+        if let Some(relay) = &self.relay {
+            relay.leave(voice_id);
+        }
+        if let Some(video) = &self.video {
+            video.leave(voice_id);
+        }
+    }
+
     /// Sends messages of one scope to everyone who may read it.
     async fn announce(&self, scope: &str, news: Vec<TextEvent>) -> Result<()> {
         let people = match &self.directory {
@@ -268,7 +304,9 @@ impl Server {
         // First, as voice does without a TCP port that is taken.
         let listener = TcpListener::bind(addr).await?;
         let voices = config.relay.as_ref().map_or(0, |relay| relay.rules.slots);
-        let mut hub = Hub::default();
+        let video = config.video.filter(|_| config.relay.is_some());
+        let video = video.map(Video::start).transpose()?.map(Arc::new);
+        let mut hub = Hub::new(config.range(), video.clone());
         let mut neighbors = None;
         for object in &config.objects {
             let value = object.load(config.store.as_ref()).await?;
@@ -292,15 +330,24 @@ impl Server {
         if let (Some(neighbors), Some(gateway)) = (neighbors, &gateway) {
             gateway.set_neighbors(neighbors);
         }
+        let files = match (config.files.clone(), config.store.clone()) {
+            (Some(folder), Some(store)) => Some(Files::open(folder, store).await?),
+            _ => None,
+        };
+        let rules = Permissions::load(config.store.as_ref(), config.rules).await?;
         let shared = Shared {
             gateway,
             relay: config.relay.clone().map(Relay::start).transpose()?,
+            video,
             voices: voices as u32,
             last_voice_id: AtomicU32::new(0),
             saving: Default::default(),
             histories: config.store.clone().map(Histories::new),
             access: Access::open(config.store.clone()).await?,
             consents: Consents::default(),
+            calls: Calls::default(),
+            rules: Mutex::new(rules),
+            files,
             agents: Agents::default(),
             bodies: Bodies::default(),
             directory: config.store.clone().map(Directory::new),
@@ -322,6 +369,11 @@ impl Server {
         self.shared.relay.as_ref().map_or(&[], Relay::entrances)
     }
 
+    /// Where goes what people share, if they can.
+    pub fn video_entrance(&self) -> Option<Entrance> {
+        self.shared.video.as_ref().map(|it| it.entrance())
+    }
+
     /// Where voice for other servers goes, if this is a gateway.
     pub fn gateway_entrance(&self) -> Option<Entrance> {
         self.shared.gateway.as_ref().map(Gateway::entrance)
@@ -332,6 +384,7 @@ impl Server {
         let mut connections = JoinSet::new();
         let mut chores = JoinSet::new();
         chores.spawn(forget::run(Arc::clone(&self.shared)));
+        chores.spawn(files::run(Arc::clone(&self.shared)));
         loop {
             tokio::select! {
                 accepted = self.listener.accept() => match accepted {

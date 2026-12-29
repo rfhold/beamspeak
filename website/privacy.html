@@ -16,21 +16,25 @@
   </header>
   <main class="page">
     <h1>Privacy</h1>
-    <p>Last changed on 28 December 2026. This page describes apps and servers that use BeamSpeak protocol 6.</p>
+    <p>Last changed on 28 December 2026. This page describes apps and servers that use BeamSpeak protocol 7.</p>
     <p>The BeamSpeak apps have no advertising, analytics or tracking. They talk to the server you enter, to the account service that server uses, and through your server to others you visit.</p>
     <h2>Who is responsible</h2>
     <p>Anyone can run a BeamSpeak server. Whoever runs one decides what it keeps and is responsible for it, so ask them about your data there. For questions about the apps or this page, write to <a href="mailto:beamspeak@rholden.dev">beamspeak@rholden.dev</a>.</p>
     <h2>On your device</h2>
     <p>The app keeps your name, recent servers, a key that identifies your device and encrypted keys for reading private messages. Your operating system or browser protects the device keys. Keep your original device if you need older messages. A passkey alone cannot restore their keys. Uninstalling the app may leave some data behind. Clearing app or site data can permanently remove access to older messages.</p>
     <p>The app uses the microphone while you are in voice. If you turn on captions, your device turns your speech into text. BeamSpeak requires local speech recognition. People in the room can see captions even with their audio off.</p>
+    <p>The app uses the camera or captures the screen only after you choose to share it, and stops when you end that or leave voice. On most systems, their own dialog asks what to show.</p>
+    <p>The app sees only the photos and files you choose. Before it sends a common kind of photo or video, it removes the place, time and camera from it. Other files are sent as they are, with their names.</p>
+    <p>Notifications come from the app on your device while it is connected. They do not go through Apple or Google.</p>
     <p>In the 3D tower, you can use tower voice and a call together. People nearby can then hear your side of the call and see your captions. For a private call, leave tower voice.</p>
     <h2>What other people see</h2>
     <p>Nobody sees that you are online or that you read a channel. People see you when you write, join voice or walk around in the tower. In voice you see everyone who can hear you.</p>
+    <p>If you share a screen or camera, those who can hear you can watch it. You see who watches, and those whom you watch see you.</p>
     <p>Only contacts can write to or call you in private, and you decide who is one. If you write to a contact on a server you share, they learn that you are a member there.</p>
     <p>You can choose to show your contacts when you are online. You can also let the members of a server find you by name. Both are off at first, and neither shows where you are.</p>
     <p>The owners of a server see who its members are, and who has access to a channel. They do not see who reads.</p>
     <h2>What is encrypted</h2>
-    <p>Voice, speech captions and new private messages between people are end-to-end encrypted. The server routes them without the keys to read or play them. It sees which channels you open, when you send a message, its size and whom you mention. Earlier messages, channel text, typed bubbles in the tower, conversations with an agent and reports are readable by the server.</p>
+    <p>Voice, shared screens and cameras, speech captions and new private messages between people, with their files, are end-to-end encrypted. The server routes them without the keys to read or play them. It sees which channels you open, when you send a message or file, its size, whom you mention, whom you call and whose screen you watch. Earlier messages, channel text and the files in channels, typed bubbles in the tower, conversations with an agent and reports are readable by the server.</p>
     <p>Choose an account service you trust to identify devices. In a browser, you also trust the site that supplies the app. A server controls who can join a channel. Anyone taking part can save or share what they see and hear.</p>
     <h2>On a server</h2>
     <ul>
@@ -39,9 +43,12 @@
       <li>Whether members can find you by name.</li>
       <li>Messages in channels, for as long as the owner of the server chose. In channels that keep nothing, messages are passed on and not stored.</li>
       <li>Private messages and mentions, for 30 days unless those whom they concern choose otherwise. For encrypted mentions, the shorter of the conversation and inbox limits applies when the message is sent.</li>
+      <li>Files, encrypted, for as long as the message they belong to. Where messages are not stored, files are deleted after an hour.</li>
+      <li>Calls you missed, as part of the private conversation.</li>
+      <li>Where you turned notifications off.</li>
       <li>Whom you blocked, so that it works on all your devices. Nobody else is shown this.</li>
-      <li>What you report, including the text of a message you choose to report. The server and the owners who receive the report see it and know it came from you.</li>
-      <li>BeamSpeak relays voice and captions without recording them.</li>
+      <li>What you report, including the text and files of a message you choose to report. The server and the owners who receive the report see it and know it came from you.</li>
+      <li>BeamSpeak relays voice, video and captions without recording them.</li>
     </ul>
     <h2>At the account service</h2>
     <p>The service keeps your account’s name, the public part of your passkeys, the devices and agents you added, when you added them and public keys for your devices. It also keeps your contacts, contact requests, blocked accounts, contact link and whether you share your online status. It sees your IP address, the account IDs in your requests for keys, and on which server you write to a contact. It receives no email address, phone number, password or biometric data from the app.</p>

@@ -9,8 +9,10 @@ import android.os.Looper
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import io.beamspeak.core.FileState
 import io.beamspeak.core.Line
 import io.beamspeak.core.Listener
+import io.beamspeak.core.Notice
 import io.beamspeak.core.Phone
 import io.beamspeak.core.Screen
 import java.util.concurrent.atomic.AtomicBoolean
@@ -21,6 +23,10 @@ class App : Application(), Listener {
         private set
     lateinit var speech: PhoneSpeech
         private set
+    lateinit var notices: Notices
+        private set
+    val files = Files(this)
+    val shares = Shares(this)
     var screen by mutableStateOf<Screen?>(null)
         private set
     var log by mutableStateOf(emptyList<Line>())
@@ -32,6 +38,7 @@ class App : Application(), Listener {
     override fun onCreate() {
         super.onCreate()
         speech = PhoneSpeech(this)
+        notices = Notices(this)
         openProfile()
     }
 
@@ -55,12 +62,24 @@ class App : Application(), Listener {
         if (!waiting.getAndSet(true)) main.post(::look)
     }
 
+    override fun alert(notice: Notice) = notices.alert(notice)
+
+    override fun calm(tag: String) = notices.calm(tag)
+
+    override fun file(id: String, state: FileState) {
+        main.post { files.loaded(id, state) }
+    }
+
+    override fun pictures() = shares.changed()
+
     private fun look() {
         waiting.set(false)
         val now = phone.screen()
         val before = screen
         screen = now
         if (now.logVersion != before?.logVersion || now.place != before.place) log = phone.log()
+        notices.follow(now)
+        shares.follow(now.shares)
         if (now.voice.on) VoiceService.show(this) else VoiceService.stop(this)
     }
 }

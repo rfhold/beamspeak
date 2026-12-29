@@ -12,7 +12,7 @@ use vodozemac::megolm::{
 use zeroize::Zeroizing;
 
 use crate::keys::{authentic, context, now, prekey, unwrap, wrap};
-use crate::{Direct, Grant, Identity, Limit, hex};
+use crate::{Direct, Grant, Identity, Limit, files, hex};
 
 const CONFIG: SessionConfig = SessionConfig::version_1();
 const LIFETIME: u64 = 5 * 60 * 1000;
@@ -75,7 +75,7 @@ pub(crate) struct Waiting {
     pub request: Option<Vec<u8>>,
     pub scope: String,
     pub people: People,
-    pub messages: Vec<String>,
+    pub messages: Vec<pb::Letter>,
     pub started: u64,
     pub limit: Option<Limit>,
 }
@@ -194,12 +194,20 @@ impl Sender {
         &mut self,
         identity: &Identity,
         address: &str,
-        text: &str,
+        content: &pb::Letter,
     ) -> Option<pb::SealedText> {
         let mut letter = self.envelope.clone();
         letter.time_ms = now();
-        letter.message = self.group.encrypt(text).to_bytes().into();
-        let mentioned = pb::mentions(text);
+        let plain = match content.files.is_empty() {
+            true => content.text.clone().into_bytes(),
+            false => {
+                letter.format = 1;
+                letter.files = files::ids(&content.files);
+                content.encode_to_vec()
+            }
+        };
+        letter.message = self.group.encrypt(plain).to_bytes().into();
+        let mentioned = pb::mentions(&content.text);
         letter.mentions = self
             .people
             .values()
@@ -217,7 +225,7 @@ pub(crate) fn open(
     grant: &Grant,
     user: &[u8; 32],
     event: &pb::TextEvent,
-) -> Option<String> {
+) -> Option<pb::Letter> {
     let letter = event.sealed.as_ref()?;
     let scope = if event.origin.is_empty() {
         &event.scope
@@ -227,6 +235,7 @@ pub(crate) fn open(
     if !crate::is_direct(scope)
         || scope != &letter.scope
         || !event.text.is_empty()
+        || !event.files.is_empty()
         || (!event.origin.is_empty() && event.scope != format!("inbox/{}", hex(user)))
         || letter.session.len() != 32
         || letter.encoded_len() > MAX_ENVELOPE
@@ -262,8 +271,20 @@ pub(crate) fn open(
     {
         return None;
     }
-    let text = String::from_utf8(group.decrypt(&message).ok()?.plaintext).ok()?;
-    if text.trim().is_empty() || text.len() > pb::MAX_TEXT_BYTES {
+    let plain = group.decrypt(&message).ok()?.plaintext;
+    let content = match letter.format {
+        0 => pb::Letter {
+            text: String::from_utf8(plain).ok()?,
+            ..Default::default()
+        },
+        1 => pb::Letter::decode(&plain[..]).ok()?,
+        _ => return None,
+    };
+    // The server deletes the files that are named outside.
+    if content.text.trim().is_empty() && content.files.is_empty()
+        || content.text.len() > pb::MAX_TEXT_BYTES
+        || letter.files != files::ids(&content.files)
+    {
         return None;
     }
     if let Some(used) = used {
@@ -271,5 +292,5 @@ pub(crate) fn open(
         identity.save(&name, &secret, letter.archive_until_ms)?;
         identity.archive.remove(&hex(&used));
     }
-    Some(text)
+    Some(content)
 }

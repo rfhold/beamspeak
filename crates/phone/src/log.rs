@@ -2,8 +2,9 @@
 
 use std::collections::VecDeque;
 
-use beamspeak_core::{Entry, Erase, State, hex, name_hue};
+use beamspeak_core::{Entry, Erase, State, StoredFile, hex, name_hue};
 
+use crate::files::Attachment;
 use crate::screen::Relation;
 
 /// Older ones can be loaded again.
@@ -32,6 +33,10 @@ pub struct Line {
     pub relation: Relation,
     /// Whether the user may delete it for everyone.
     pub may_erase: bool,
+    /// Whether this is about a call that nobody answered.
+    pub missed_call: bool,
+    /// What came with it. The text may be empty then.
+    pub files: Vec<Attachment>,
 }
 
 #[derive(Default)]
@@ -64,6 +69,24 @@ impl Log {
         self.rows.len() < before
     }
 
+    /// The file, or the preview, with this id, and what it belongs to.
+    pub fn file(&self, id: &str) -> Option<(&beamspeak_core::Attachment, &StoredFile)> {
+        let files = self.rows.iter().flat_map(|(_, entry)| files(entry));
+        let mut parts = files.flat_map(|file| {
+            let parts = [Some(&file.content), file.preview.as_ref()];
+            parts.into_iter().flatten().map(move |it| (file, it))
+        });
+        parts.find(|(_, it)| hex(&it.id) == id)
+    }
+
+    /// What came with the message with this number.
+    pub fn files_of(&self, message: u64) -> &[beamspeak_core::Attachment] {
+        let is_it =
+            |entry: &&Entry| matches!(entry, Entry::Message { number, .. } if *number == message);
+        let mut entries = self.rows.iter().map(|(_, entry)| entry);
+        entries.find(is_it).map(files).unwrap_or_default()
+    }
+
     pub fn is_full(&self) -> bool {
         self.rows.len() >= MAX_ROWS
     }
@@ -79,6 +102,8 @@ impl Log {
                 mentions,
                 number,
                 user,
+                missed_call,
+                files,
             } => Line {
                 id: *id,
                 hue: name_hue(&name),
@@ -91,6 +116,8 @@ impl Log {
                 author: known(state, &user),
                 relation: Relation::of(state, &user),
                 may_erase: state.may_erase(entry),
+                missed_call,
+                files: files.iter().map(Attachment::from).collect(),
             },
             Entry::Notice(text) => Line {
                 id: *id,
@@ -104,6 +131,8 @@ impl Log {
                 author: String::new(),
                 relation: Relation::Unknown,
                 may_erase: false,
+                missed_call: false,
+                files: Vec::new(),
             },
         };
         let mut lines = Vec::with_capacity(self.rows.len());
@@ -113,6 +142,13 @@ impl Log {
             above = Some(&row.1);
         }
         lines
+    }
+}
+
+fn files(entry: &Entry) -> &[beamspeak_core::Attachment] {
+    match entry {
+        Entry::Message { files, .. } => files,
+        Entry::Notice(_) => &[],
     }
 }
 
@@ -140,6 +176,8 @@ mod tests {
             mentions: None,
             number: timestamp_ms as u64 / 1000,
             user: [1; 32],
+            missed_call: false,
+            files: Vec::new(),
         };
         let session = Session::new(Identity::from_seed([7; 32]), None);
         let state = session.state();

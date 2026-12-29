@@ -81,11 +81,18 @@ pub struct Person {
 
 /// Where someone is heading.
 #[derive(Component)]
-struct Target(Vec3);
+pub struct Target(Vec3);
 
 /// People by participant id, and by channel as well for guests.
 #[derive(Resource, Default)]
-struct Known(HashMap<(Option<Destination>, String), Entity>);
+pub struct Known(HashMap<(Option<Destination>, String), Entity>);
+
+impl Known {
+    /// Someone in the tower itself, by participant id.
+    pub fn mate(&self, id: &str) -> Option<Entity> {
+        self.0.get(&(None, id.to_string())).copied()
+    }
+}
 
 /// The channels being visited, and how loud the user is there.
 #[derive(Resource, Default)]
@@ -289,7 +296,7 @@ fn visit(
 }
 
 /// Makes the people match those in the tower and those on its servers.
-fn update_people(
+pub fn update_people(
     mut commands: Commands,
     mut client: NonSendMut<Client>,
     tower: Res<Tower>,

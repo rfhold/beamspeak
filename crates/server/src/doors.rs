@@ -196,8 +196,10 @@ impl Shared {
     }
 
     pub fn tell_channels(&self) {
-        let hub = self.hub.lock().unwrap();
+        let mut hub = self.hub.lock().unwrap();
         hub.tell_each(|user| Body::ChannelList(self.channel_list(&hub, user)));
+        // Guests may have become members, or the other way around.
+        self.tell_allowances(&mut hub);
     }
 
     /// Has everyone out who may no longer be where they are, and tells the others
@@ -217,10 +219,8 @@ impl Shared {
 
     /// Ends the voice of these.
     pub fn silence(&self, gone: Vec<u32>) {
-        if let Some(relay) = &self.relay {
-            for voice_id in gone {
-                relay.leave(voice_id);
-            }
+        for voice_id in gone {
+            self.hang_up(voice_id);
         }
     }
 }

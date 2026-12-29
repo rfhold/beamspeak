@@ -8,10 +8,15 @@
 
 #![cfg(target_arch = "wasm32")]
 
+mod attention;
 mod engine;
+mod files;
 mod identity;
 mod link;
 mod microphone;
+mod notices;
+mod ringer;
+mod shares;
 mod sign_in;
 mod socket;
 mod standing;
@@ -20,8 +25,16 @@ mod voice_meter;
 use wasm_bindgen::prelude::*;
 use web_sys::{Document, Window};
 
-pub use engine::{Config, Engine};
+pub use attention::{is_attentive, on_attention};
+pub use engine::{Config, Engine, Remote};
+pub use files::{
+    accept_files, link_file, on_seen, pick_files, picture, read_file, save_file, unlink,
+    watch_element,
+};
 pub use identity::{load_alias, load_identity, save_alias};
+pub use notices::Notices;
+pub use ringer::Ringer;
+pub use shares::{Capture, Pictures, can_share_screens};
 pub use sign_in::{SignIn, gave_up, leave, returned};
 pub use standing::{Standing, look_up};
 

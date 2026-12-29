@@ -55,7 +55,9 @@ impl Device {
     }
 
     fn read(&self, event: &pb::TextEvent) -> Option<String> {
-        open(&self.identity, ADDRESS, &self.grant, &self.user, event)
+        let letter = open(&self.identity, ADDRESS, &self.grant, &self.user, event)?;
+        assert!(letter.files.is_empty());
+        Some(letter.text)
     }
 }
 
@@ -166,7 +168,11 @@ fn start(alice: &Device, waiting: &Waiting, answer: &pb::KeyAnswer) -> Option<Se
 }
 
 fn say(sender: &mut Sender, alice: &Device, text: &str) -> pb::TextEvent {
-    let letter = sender.encrypt(&alice.identity, ADDRESS, text).unwrap();
+    let content = pb::Letter {
+        text: text.into(),
+        ..Default::default()
+    };
+    let letter = sender.encrypt(&alice.identity, ADDRESS, &content).unwrap();
     pb::TextEvent {
         handle: alice.grant.name.clone(),
         user: alice.user.to_vec().into(),
@@ -346,4 +352,36 @@ fn message_cost() {
             );
         }
     }
+}
+
+#[test]
+fn files_are_named_outside_for_the_server_and_inside_with_their_keys() {
+    let alice = Device::new(ALICE, "Alice");
+    let bob = Device::new(BOB, "Bob");
+    let (waiting, answer) = setup(&[&alice, &bob], Limit::Forever);
+    let mut sender = start(&alice, &waiting, &answer).unwrap();
+    let content = pb::Letter {
+        text: String::new(),
+        files: vec![pb::Attachment {
+            content: Some(pb::File {
+                id: vec![1; 16].into(),
+                key: vec![2; 32].into(),
+                size: 5,
+            }),
+            name: "secret plan.txt".into(),
+            ..Default::default()
+        }],
+    };
+    let mut event = say(&mut sender, &alice, "");
+    let letter = sender.encrypt(&alice.identity, ADDRESS, &content).unwrap();
+    assert_eq!(letter.files, [vec![1; 16]]);
+    let bytes = letter.encode_to_vec();
+    for secret in [&b"secret plan"[..], &[2; 32]] {
+        assert!(!bytes.windows(secret.len()).any(|it| it == secret));
+    }
+    event.sealed = Some(Box::new(letter));
+    let read = |event: &pb::TextEvent| open(&bob.identity, ADDRESS, &bob.grant, &bob.user, event);
+    assert_eq!(read(&event), Some(content));
+    event.sealed.as_mut().unwrap().files.clear();
+    assert_eq!(read(&event), None);
 }

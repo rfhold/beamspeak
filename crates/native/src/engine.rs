@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use beamspeak_core::{
-    Call, Client, Frames, Grant, Guest, Identity, Object, Output, PassProblem, State, Status, TICK,
-    Talk, hex, parse_server,
+    Call, Client, Frames, Grant, Guest, Identity, Object, Output, PassProblem, Sound, State,
+    Status, TICK, Talk, hex, parse_server,
 };
 use beamspeak_voice::mixer::Mixer;
 use beamspeak_voice::proximity::Hearing;
@@ -17,6 +17,7 @@ use tokio::time::{MissedTickBehavior, interval};
 use crate::audio::{Audio, AudioEvent, AudioThread, Wanted};
 use crate::captions::{self, Caption, CaptionThread, Recognizer};
 use crate::link::{Link, LinkCommand, LinkEvent};
+use crate::shares::{Capture, Gallery, Pictures, ShareLink};
 use crate::sign_in;
 use crate::socket::{self, SocketEvent};
 
@@ -41,6 +42,8 @@ pub struct Config {
     pub captions: bool,
     /// How loud the user must be to transmit, in dB of full scale.
     pub gate_db: f32,
+    /// Whether to sound when someone calls. Phones have their own way.
+    pub rings: bool,
     /// Whether to use voice on servers without a relay, where others in voice
     /// can see this machine's IP address.
     pub direct_voice: bool,
@@ -61,6 +64,8 @@ pub struct Engine {
     pub chat: mpsc::UnboundedReceiver<Talk>,
     /// People on the servers being visited.
     pub guests: watch::Receiver<Vec<Guest>>,
+    /// What the user watches and shares.
+    pub pictures: watch::Receiver<Pictures>,
     /// See [`Client::access`].
     pub access: watch::Receiver<BTreeMap<String, Status>>,
     /// What the server or the channel shares, whenever it changes.
@@ -88,6 +93,7 @@ impl Engine {
         let (call_sender, call) = watch::channel(None);
         let (chat_sender, chat) = mpsc::unbounded_channel();
         let (guests_sender, guests) = watch::channel(Vec::new());
+        let (pictures_sender, pictures) = watch::channel(Pictures::default());
         let (access_sender, access) = watch::channel(BTreeMap::new());
         let (objects_sender, objects) = mpsc::unbounded_channel();
         let (inputs, inbox) = mpsc::unbounded_channel();
@@ -132,8 +138,12 @@ impl Engine {
             // Replaced as soon as the driver dials.
             socket: mpsc::unbounded_channel().0,
             links: HashMap::new(),
+            share_link: None,
+            captures: BTreeMap::new(),
+            pictures: Arc::new(pictures_sender),
             mixer,
             wanted,
+            rings: config.rings,
             told: None,
         };
 
@@ -166,6 +176,7 @@ impl Engine {
             call,
             chat,
             guests,
+            pictures,
             access,
             objects,
             inputs,
@@ -191,6 +202,27 @@ impl Engine {
     pub fn update(&self, change: impl FnOnce(&mut Client) + Send + 'static) {
         let _ = self.inputs.send(Input::Update(Box::new(change)));
     }
+
+    pub fn remote(&self) -> Remote {
+        Remote(self.inputs.clone())
+    }
+}
+
+/// Changes the client for as long as its [`Engine`] exists.
+#[derive(Clone)]
+pub struct Remote(Inputs);
+
+impl Remote {
+    /// See [`Engine::update`].
+    pub fn update(&self, change: impl FnOnce(&mut Client) + Send + 'static) {
+        let _ = self.0.send(Input::Update(Box::new(change)));
+    }
+
+    /// Shows this to people wherever the user is in voice, until they or the
+    /// client end that.
+    pub fn share(&self, capture: Capture) {
+        let _ = self.0.send(Input::Share(capture));
+    }
 }
 
 impl Drop for Engine {
@@ -207,6 +239,7 @@ type Inputs = mpsc::UnboundedSender<Input>;
 /// Everything that can happen to a client.
 enum Input {
     Update(Box<dyn FnOnce(&mut Client) + Send>),
+    Share(Capture),
     /// By the number of the connection.
     Socket(u64, SocketEvent),
     /// From the account service at this URL.
@@ -248,8 +281,14 @@ struct Driver {
     inputs: Inputs,
     socket: mpsc::UnboundedSender<Vec<u8>>,
     links: HashMap<u64, Transport>,
+    /// The connection for what people share.
+    share_link: Option<ShareLink>,
+    /// What the user shares, by place.
+    captures: BTreeMap<usize, Capture>,
+    pictures: Gallery,
     mixer: Arc<Mutex<Mixer>>,
     wanted: std::sync::mpsc::Sender<Wanted>,
+    rings: bool,
     /// What the audio thread was told last.
     told: Option<Wanted>,
 }
@@ -285,6 +324,7 @@ impl Driver {
     fn handle(&mut self, input: Input) {
         match input {
             Input::Update(change) => change(&mut self.client),
+            Input::Share(capture) => self.share(capture),
             Input::Socket(connection, event) if connection == self.connection => {
                 self.socket_event(event);
             }
@@ -361,9 +401,25 @@ impl Driver {
         while let Some(output) = self.client.poll() {
             match output {
                 Output::Send(message) => drop(self.socket.send(message)),
+                Output::Open {
+                    link,
+                    call: Call::Shares,
+                } => self.open_shares(link),
+                Output::Video {
+                    link,
+                    place,
+                    number,
+                    key,
+                } => {
+                    if let Some(shares) = self.share_link.as_ref().filter(|it| it.id == link) {
+                        shares.install(place, number, key.as_bytes());
+                    }
+                }
                 Output::Open { link, call } => self.open_link(link, call),
                 Output::Answer { link, sdp } => {
-                    if let Some(transport) = self.links.get(&link) {
+                    if let Some(shares) = self.share_link.as_ref().filter(|it| it.id == link) {
+                        shares.answer(sdp);
+                    } else if let Some(transport) = self.links.get(&link) {
                         let _ = transport.commands.try_send(LinkCommand::Answer(sdp));
                     }
                 }
@@ -383,9 +439,15 @@ impl Driver {
                     }
                 }
                 // The link shuts down once nobody can send it commands.
-                Output::Close { link } => drop(self.links.remove(&link)),
+                Output::Close { link } => {
+                    self.links.remove(&link);
+                    self.share_link.take_if(|it| it.id == link);
+                }
                 Output::Chat(chat) => drop(self.chat.send(Talk::Chat(chat))),
                 Output::Erase(erase) => drop(self.chat.send(Talk::Erase(erase))),
+                Output::Alert(alert) => drop(self.chat.send(Talk::Alert(alert))),
+                Output::Calm(tag) => drop(self.chat.send(Talk::Calm(tag))),
+                Output::File(loaded) => drop(self.chat.send(Talk::File(loaded))),
                 Output::Object(object) => drop(self.objects.send(object)),
                 Output::GetPass(accounts) => self.get_pass(accounts),
                 Output::Keys {
@@ -461,6 +523,7 @@ impl Driver {
         let gains = self.client.gains();
         self.mixer.lock().unwrap().set_gains(gains);
 
+        self.follow_shares();
         share(&self.access, &self.client.access());
         share(&self.guests, &self.client.guests());
         share(&self.state, self.client.state());
@@ -473,11 +536,60 @@ impl Driver {
             in_voice: self.client.is_talking(),
             muted: state.muted,
             captions: state.captioning,
+            sound: Sound::of(state).filter(|it| self.rings || *it != Sound::Ring),
         };
         if self.told != Some(wanted) {
             self.told = Some(wanted);
             let _ = self.wanted.send(wanted);
         }
+    }
+
+    fn share(&mut self, capture: Capture) {
+        if let Some(place) = self.client.share(capture.kind, capture.sound.is_some()) {
+            self.send_share(place, &capture);
+            self.captures.insert(place, capture);
+        }
+    }
+
+    fn send_share(&self, place: usize, capture: &Capture) {
+        let inputs = self.inputs.clone();
+        let ended = move || {
+            let stop = move |client: &mut Client| client.stop_share(place);
+            let _ = inputs.send(Input::Update(Box::new(stop)));
+        };
+        if let Some(link) = &self.share_link {
+            link.send(place, capture, ended);
+        }
+    }
+
+    fn open_shares(&mut self, id: u64) {
+        let inputs = self.inputs.clone();
+        self.share_link = Some(ShareLink::open(
+            id,
+            self.client.ice_servers(&Call::Shares).to_vec(),
+            Arc::clone(&self.mixer),
+            self.pictures.clone(),
+            move |event| drop(inputs.send(Input::Link(id, event))),
+        ));
+        for (place, capture) in &self.captures {
+            self.send_share(*place, capture);
+        }
+    }
+
+    /// Stops capturing what is not shared any more, and forgets old pictures.
+    fn follow_shares(&mut self) {
+        let voice = self.client.voice();
+        let places: Vec<_> = voice.sharing().filter_map(|it| it.place).collect();
+        self.captures.retain(|place, _| places.contains(place));
+        let watched = voice.shares.iter().filter(|it| it.watching.is_some());
+        let watched: Vec<_> = watched.map(|it| it.number).collect();
+        self.pictures.send_if_modified(|pictures| {
+            let count = |it: &Pictures| it.others.len() + it.own.len();
+            let before = count(pictures);
+            pictures.others.retain(|number, _| watched.contains(number));
+            pictures.own.retain(|place, _| places.contains(place));
+            count(pictures) != before
+        });
     }
 
     /// Connects to the server after `delay`.

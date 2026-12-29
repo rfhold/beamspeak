@@ -25,6 +25,7 @@ fn start(identity: Identity, hz: f64) -> Result<Engine> {
         recognizer: None,
         captions: false,
         gate_db: VoiceGate::DEFAULT_DB,
+        rings: false,
         direct_voice: false,
         hearing: None,
     })?;

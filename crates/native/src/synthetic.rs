@@ -1,13 +1,16 @@
-//! Pretend sound devices, for testing without real ones.
+//! Pretend sound devices and screens, for testing without real ones.
 
 use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use anyhow::Result;
+use beamspeak_video::Order;
 use beamspeak_voice::tone::{self, frequency, rms};
 use beamspeak_voice::{FRAME, MonoFrame, StereoFrame};
 
 use crate::audio::{Audio, Microphone, Speaker};
+use crate::shares::{Film, Image};
 
 const AMPLITUDE: f32 = 0.3;
 
@@ -122,4 +125,33 @@ impl Speaker for RecordingSpeaker {
         let (pairs, _) = frame.as_chunks::<2>();
         self.recorder.0.lock().unwrap().extend(pairs);
     }
+}
+
+/// Shows one color, given as blue, green and red, below a line that changes.
+/// Plays a tone too, until nobody wants it any more.
+pub fn play(film: Film, size: (usize, usize), bgr: [u8; 3], hz: f64) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let mut sound = Clock::start();
+        let stride = size.0 * 4;
+        let mut pixels = [bgr[0], bgr[1], bgr[2], 255].repeat(size.0 * size.1);
+        loop {
+            let Some(frame) = sound.next() else {
+                thread::sleep(FRAME / 10);
+                continue;
+            };
+            film.play(tone::frame(frame as usize, hz, AMPLITUDE).to_vec());
+            if frame.is_multiple_of(2) {
+                pixels[..stride].fill(frame as u8);
+                if !film.show(&pixels, stride, size, Order::Bgra) {
+                    return;
+                }
+            }
+        }
+    })
+}
+
+/// Blue, green and red of the pixel in the middle.
+pub fn color(image: &Image) -> [u8; 3] {
+    let at = (image.height / 2 * image.width + image.width / 2) * 4;
+    image.pixels[at..at + 3].try_into().unwrap()
 }

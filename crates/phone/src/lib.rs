@@ -5,18 +5,26 @@
 //! calls what the user does, and draws [`Phone::screen`] and [`Phone::log`].
 
 mod app;
+mod files;
 mod log;
 mod screen;
+mod shares;
 mod sound;
 mod speech;
 
-pub use app::{ContactAct, Listener, Phone};
+pub use app::{ContactAct, Listener, Notice, Phone};
+pub use files::{
+    Attachment, FileKind, FileLimits, FileState, NewFile, Sending, file_limits, media_type_of,
+};
 pub use log::Line;
 pub use screen::{
-    Book, Caption, Conversation, Face, Group, Invitation, Invite, Place, Relation, Room, Screen,
-    Site, Voice,
+    Book, Caption, Conversation, Face, Group, Invitation, Invite, Place, Relation, Ringing, Room,
+    Screen, Site, Voice,
 };
-pub use sound::{Sound, SoundLine};
+pub use shares::{
+    Plane, Share, ShareFilm, ShareId, ShareSource, Size, Still, Watching, share_size,
+};
+pub use sound::{Sound, SoundLine, ring_tone};
 pub use speech::Speech;
 
 /// Why something did not work, for the user to read.

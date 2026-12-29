@@ -13,7 +13,9 @@ anyhow.workspace = true
 async-trait = "0.1"
 beamspeak-core.workspace = true
 beamspeak-protocol.workspace = true
+beamspeak-video.workspace = true
 beamspeak-voice = { workspace = true, features = ["opus"] }
+bytes = "1"
 futures-util.workspace = true
 if-addrs = "0.15"
 open = "5"
@@ -33,6 +35,7 @@ webrtc = "0.21.5"
 clap.workspace = true
 cpal = "0.18"
 dirs = "6"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
 zeroize = "1"
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }

@@ -19,7 +19,7 @@ use crate::world::Client;
 
 pub fn run() {
     match connect() {
-        Ok((engine, sign_in)) => {
+        Ok((mut engine, sign_in)) => {
             let window = Window {
                 canvas: Some("#tower".into()),
                 resolution: size().into(),
@@ -43,6 +43,7 @@ pub fn run() {
             app.insert_resource(TouchScreen(touch));
             app.insert_non_send(listen_for_words())
                 .add_systems(Update, say);
+            crate::notices::start(&mut app, &mut engine);
             crate::add_client(&mut app, engine, sign_in);
             app.run();
         }

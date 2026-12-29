@@ -6,11 +6,19 @@
 mod arrange;
 mod building;
 mod camera;
+#[cfg_attr(target_arch = "wasm32", path = "films_browser.rs")]
+#[cfg_attr(not(target_arch = "wasm32"), path = "films_native.rs")]
+mod films;
 mod hud;
 mod labels;
 mod look;
+#[cfg_attr(target_arch = "wasm32", path = "notices_browser.rs")]
+#[cfg_attr(not(target_arch = "wasm32"), path = "notices_native.rs")]
+mod notices;
 mod people;
 mod phone;
+mod pictures;
+mod screens;
 #[cfg_attr(target_arch = "wasm32", path = "start_browser.rs")]
 #[cfg_attr(not(target_arch = "wasm32"), path = "start_native.rs")]
 mod start;
@@ -49,6 +57,7 @@ fn add_client(app: &mut App, engine: Engine, sign_in: bool) {
         touch::plugin,
         phone::plugin,
         hud::plugin,
+        screens::plugin,
         arrange::plugin,
     ));
 }

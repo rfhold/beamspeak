@@ -182,7 +182,7 @@ async fn hear(shared: Arc<Shared>, principal: Principal, id: String, mut queues:
                 return;
             };
             let news = match body {
-                Some(Body::TextEvent(event)) if event.erased => continue,
+                Some(Body::TextEvent(event)) if event.erased || event.missed_call => continue,
                 Some(Body::TextEvent(event)) => {
                     if event.number == 0 {
                         let heard = agent.heard.entry(event.scope.clone()).or_default();

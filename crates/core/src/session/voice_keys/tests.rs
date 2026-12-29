@@ -1,4 +1,5 @@
 use super::*;
+use crate::session::LINK_RETRY;
 use crate::{Frames, Identity, Status};
 use std::time::Instant;
 
@@ -368,4 +369,340 @@ fn continuous_audio(count: u32) {
         joined_at.unwrap() - 100,
         missed_on_leave * 20
     );
+}
+
+/// Lets each see what the other says about shares, as the server would.
+fn news(session: &mut Session, body: Body) {
+    session.received(&pb::Envelope::new(0, body).encode_to_vec());
+}
+
+fn share_event(sharer: &str, id: &str, number: u32, active: bool) -> Body {
+    Body::ShareEvent(pb::ShareEvent {
+        scope: "lobby".into(),
+        participant_id: sharer.into(),
+        share_id: id.into(),
+        active,
+        kind: pb::ShareKind::Screen.into(),
+        sound: false,
+        video_id: number,
+    })
+}
+
+fn watchers(number: u32, ids: &[&str]) -> Body {
+    Body::ShareWatchers(pb::ShareWatchers {
+        video_id: number,
+        participant_ids: ids.iter().map(|it| it.to_string()).collect(),
+    })
+}
+
+/// What a session wants done about shares.
+#[derive(Default)]
+struct Wants {
+    bodies: Vec<Body>,
+    opened: Vec<u64>,
+    closed: Vec<u64>,
+}
+
+fn follow(session: &mut Session, frames: &mut Frames) -> Wants {
+    let mut wants = Wants::default();
+    while let Some(output) = session.poll() {
+        match output {
+            Output::Send(bytes) => {
+                wants
+                    .bodies
+                    .extend(pb::Envelope::decode(&bytes[..]).unwrap().body);
+            }
+            Output::Open {
+                link,
+                call: crate::Call::Shares,
+            } => wants.opened.push(link),
+            Output::Close { link } => wants.closed.push(link),
+            Output::Video {
+                place, number, key, ..
+            } => match place {
+                Some(_) => frames.set_sender(number, key.as_bytes()),
+                None => frames.set_receiver(number, key.as_bytes()),
+            },
+            _ => {}
+        }
+    }
+    wants
+}
+
+fn secrets(wants: &Wants) -> Vec<pb::VoiceShare> {
+    let mut shares = Vec::new();
+    for body in &wants.bodies {
+        match body {
+            Body::VoiceShare(it) => shares.push(it.clone()),
+            Body::VoiceShares(it) => shares.extend(it.shares.clone()),
+            _ => {}
+        }
+    }
+    shares.retain(|it| it.video_id != 0);
+    shares
+}
+
+/// Ticks until nothing is left to hand out.
+fn settle(session: &mut Session, frames: &mut Frames) -> Vec<pb::VoiceShare> {
+    let mut all = Vec::new();
+    for _ in 0..4 {
+        session.tick();
+        all.extend(secrets(&follow(session, frames)));
+    }
+    all
+}
+
+/// Ann, who shares her screen as number 9, and two others in voice.
+fn sharing() -> ([Session; 3], [Frames; 3], String) {
+    let mut people = [channel(1, true), channel(2, true), channel(3, true)];
+    let hellos = people.each_ref().map(|it| it.1.clone());
+    for (index, (session, _)) in people.iter_mut().enumerate() {
+        for (other, hello) in hellos.iter().enumerate() {
+            if other != index {
+                introduce(session, hello, true);
+            }
+        }
+        session.state.can_share = true;
+    }
+    let mut sessions = people.map(|it| it.0);
+    let mut frames = [Frames::new(), Frames::new(), Frames::new()];
+    let place = sessions[0].share(crate::ShareKind::Screen, false);
+    assert_eq!(place, Some(0));
+    let wants = follow(&mut sessions[0], &mut frames[0]);
+    assert_eq!(wants.opened.len(), 1);
+    let published = wants.bodies.iter().find_map(|it| match it {
+        Body::SharePublish(it) => Some(it.share_id.clone()),
+        _ => None,
+    });
+    let id = published.unwrap();
+    for session in &mut sessions {
+        news(session, share_event("p1", &id, 9, true));
+    }
+    (sessions, frames, id)
+}
+
+#[test]
+fn only_watchers_get_the_secret_of_a_share() {
+    let ([mut a, mut b, mut c], [mut af, mut bf, mut cf], _) = sharing();
+    assert!(settle(&mut a, &mut af).is_empty());
+    assert!(af.encrypt(b"nobody watches").is_none());
+
+    b.watch(9, Some(crate::ShareSize::Full));
+    let wants = follow(&mut b, &mut bf);
+    assert_eq!(wants.opened.len(), 1);
+    assert!(wants.bodies.iter().any(|it| matches!(it,
+        Body::ShareWatch(it) if it.video_id == 9 && it.size() == pb::ShareSize::Full)));
+    news(&mut a, watchers(9, &["p2"]));
+    let shares = settle(&mut a, &mut af);
+    assert_eq!(shares.iter().map(|it| &*it.to).collect::<Vec<_>>(), ["p2"]);
+    let frame = af.encrypt(b"picture").unwrap();
+
+    // The server can neither use it for voice nor for another share.
+    for number in [0, 8] {
+        let mut wrong = shares[0].clone();
+        wrong.video_id = number;
+        b.receive_share(wrong);
+    }
+    c.receive_share(shares[0].clone());
+    follow(&mut b, &mut bf);
+    follow(&mut c, &mut cf);
+    assert!(bf.decrypt(9, &frame).is_none());
+    assert!(cf.decrypt(9, &frame).is_none());
+    b.receive_share(shares[0].clone());
+    follow(&mut b, &mut bf);
+    assert_eq!(bf.decrypt(9, &frame).unwrap(), b"picture");
+
+    // Whoever comes later cannot see what was before.
+    c.watch(9, Some(crate::ShareSize::Small));
+    follow(&mut c, &mut cf);
+    news(&mut a, watchers(9, &["p2", "p3"]));
+    let between = af.encrypt(b"goes on").unwrap();
+    let later = settle(&mut a, &mut af);
+    assert_eq!(later.len(), 2);
+    for share in &later {
+        b.receive_share(share.clone());
+        c.receive_share(share.clone());
+    }
+    follow(&mut b, &mut bf);
+    follow(&mut c, &mut cf);
+    let both = af.encrypt(b"both").unwrap();
+    assert_eq!(bf.decrypt(9, &between).unwrap(), b"goes on");
+    assert!(cf.decrypt(9, &between).is_none());
+    assert_eq!(bf.decrypt(9, &both).unwrap(), b"both");
+    assert_eq!(cf.decrypt(9, &both).unwrap(), b"both");
+
+    // Nothing more goes out until the one who left cannot read it.
+    news(&mut a, watchers(9, &["p3"]));
+    follow(&mut a, &mut af);
+    assert!(af.encrypt(b"wait").is_none());
+    let last = settle(&mut a, &mut af);
+    assert_eq!(last.iter().map(|it| &*it.to).collect::<Vec<_>>(), ["p3"]);
+    c.receive_share(last[0].clone());
+    follow(&mut c, &mut cf);
+    let after = af.encrypt(b"after").unwrap();
+    assert!(bf.decrypt(9, &after).is_none());
+    assert_eq!(cf.decrypt(9, &after).unwrap(), b"after");
+
+    // Old secrets stay old, also for someone who begins again.
+    c.watch(9, None);
+    c.watch(9, Some(crate::ShareSize::Full));
+    follow(&mut c, &mut cf);
+    c.receive_share(last[0].clone());
+    follow(&mut c, &mut cf);
+    assert!(cf.decrypt(9, &af.encrypt(b"again").unwrap()).is_none());
+}
+
+#[test]
+fn shares_have_a_connection_only_while_it_is_of_use() {
+    let ([mut a, mut b, _], [mut af, mut bf, _], id) = sharing();
+    b.watch(9, Some(crate::ShareSize::Small));
+    let link = follow(&mut b, &mut bf).opened[0];
+    b.link_described(link, "v=0".into());
+    let offer = follow(&mut b, &mut bf).bodies.pop();
+    assert!(matches!(offer, Some(Body::RtcSignal(it)) if it.video));
+    b.watch(9, Some(crate::ShareSize::Full));
+    let wants = follow(&mut b, &mut bf);
+    assert!(wants.opened.is_empty() && wants.closed.is_empty());
+    // They went too far away.
+    news(
+        &mut b,
+        Body::ShareWatch(pb::ShareWatch {
+            video_id: 9,
+            size: pb::ShareSize::Unspecified.into(),
+        }),
+    );
+    assert_eq!(b.state().shown().next().unwrap().0.watching, None);
+    assert_eq!(follow(&mut b, &mut bf).closed, [link]);
+
+    // A new connection never uses a secret again.
+    news(&mut a, watchers(9, &["p2"]));
+    settle(&mut a, &mut af);
+    assert!(af.encrypt(b"first").is_some());
+    let first = a.state().video.unwrap().id;
+    a.link_failed(first);
+    let mut replacement = Frames::new();
+    let mut opened: Vec<u64> = Vec::new();
+    let mut again = Vec::new();
+    for _ in 0..LINK_RETRY + 5 {
+        a.tick();
+        let wants = follow(&mut a, &mut replacement);
+        opened.extend(&wants.opened);
+        again.extend(secrets(&wants));
+    }
+    assert_eq!(opened.len(), 1);
+    assert_eq!(again.len(), 1);
+    assert!(replacement.encrypt(b"second").is_some());
+
+    a.stop_share(0);
+    let wants = follow(&mut a, &mut replacement);
+    assert_eq!(wants.closed, opened);
+    assert!(matches!(&wants.bodies[..], [Body::ShareStop(it)] if it.share_id == id));
+    assert!(replacement.encrypt(b"over").is_none());
+    assert!(a.state().shares.is_empty());
+    news(&mut b, share_event("p1", &id, 9, false));
+    assert!(b.state().shares.is_empty());
+}
+
+fn unwatched(wants: &Wants) -> bool {
+    let is_end = |it: &Body| {
+        matches!(it, Body::ShareWatch(it)
+            if it.video_id == 9 && it.size() == pb::ShareSize::Unspecified)
+    };
+    wants.bodies.iter().any(is_end)
+}
+
+#[test]
+fn the_server_learns_what_nobody_watches_any_more() {
+    let ([_, mut b, mut c], [_, mut bf, mut cf], _) = sharing();
+    b.watch(9, Some(crate::ShareSize::Full));
+    assert!(!unwatched(&follow(&mut b, &mut bf)));
+    let ann = b.state().members["p1"].user;
+    b.set_blocked(&[(ann, "Ann".to_string())].into());
+    assert!(unwatched(&follow(&mut b, &mut bf)));
+
+    c.watch(9, Some(crate::ShareSize::Small));
+    follow(&mut c, &mut cf);
+    c.watch(9, Some(crate::ShareSize::Full));
+    let request = c.last_id;
+    follow(&mut c, &mut cf);
+    let error = Body::Error(pb::Error::default());
+    c.received(&pb::Envelope::new(request, error).encode_to_vec());
+    assert_eq!(c.state().shown().next().unwrap().0.watching, None);
+    assert!(unwatched(&follow(&mut c, &mut cf)), "it knows of the first");
+}
+
+#[test]
+fn nobody_can_show_an_old_share_again() {
+    let ([mut a, mut b, _], [mut af, mut bf, _], id) = sharing();
+    b.watch(9, Some(crate::ShareSize::Full));
+    follow(&mut b, &mut bf);
+    news(&mut a, watchers(9, &["p2"]));
+    let shares = settle(&mut a, &mut af);
+    b.receive_share(shares[0].clone());
+    follow(&mut b, &mut bf);
+    let frame = af.encrypt(b"picture").unwrap();
+    news(&mut b, share_event("p1", &id, 9, false));
+    news(&mut b, share_event("p1", "another", 9, true));
+    b.watch(9, Some(crate::ShareSize::Full));
+    b.receive_share(shares[0].clone());
+    let mut later = Frames::new();
+    follow(&mut b, &mut later);
+    assert!(later.decrypt(9, &frame).is_none());
+}
+
+#[test]
+fn shares_end_if_the_user_cannot_come_back() {
+    let ([mut a, ..], ..) = sharing();
+    a.state.status = Status::Refused("you are no longer a member".into());
+    assert!(a.closed("gone").is_none());
+    assert_eq!(a.state().sharing().count(), 0, "or the camera stays on");
+
+    let ([mut a, ..], ..) = sharing();
+    a.closed("gone");
+    assert_eq!(a.state().sharing().count(), 1);
+    // This one no longer has a relay.
+    let ready = pb::SessionReady::default();
+    a.received(&pb::Envelope::new(0, Body::SessionReady(ready)).encode_to_vec());
+    assert!(!a.state().in_voice);
+    assert_eq!(a.state().sharing().count(), 0);
+}
+
+#[test]
+fn shares_end_with_voice_but_not_with_the_connection() {
+    let ([mut a, mut b, _], [mut af, mut bf, _], id) = sharing();
+    b.watch(9, Some(crate::ShareSize::Full));
+    follow(&mut b, &mut bf);
+    a.closed("gone");
+    let share = a.state().sharing().next().unwrap();
+    assert_eq!((share.number, share.place), (0, Some(0)));
+    assert!(af.encrypt(b"offline").is_none());
+    follow(&mut a, &mut af);
+    a.state.status = Status::Online;
+    a.publish_voice();
+    let wants = follow(&mut a, &mut af);
+    assert!(wants.bodies.iter().any(|it| matches!(it,
+        Body::SharePublish(it) if it.share_id == id && it.place == 0)));
+    assert_eq!(wants.opened.len(), 1);
+
+    a.set_voice(false);
+    assert!(a.state().shares.is_empty() && a.state().video.is_none());
+    a.set_voice(true);
+    assert!(a.state().shares.is_empty(), "nothing is shared by surprise");
+    b.set_voice(false);
+    assert_eq!(b.state().shown().next().unwrap().0.watching, None);
+    assert!(b.state().video.is_none());
+
+    // The server may say no.
+    a.share(crate::ShareKind::Camera, false).unwrap();
+    let request = a.last_id;
+    let request = (request - 5..=request)
+        .find(|it| a.shares.are_asked(*it))
+        .unwrap();
+    let refusal = Body::Error(pb::Error {
+        code: "too_many_shares".into(),
+        message: "only 4 things can be shared here at once".into(),
+    });
+    a.received(&pb::Envelope::new(request, refusal).encode_to_vec());
+    assert!(a.state().shares.is_empty() && a.state().video.is_none());
+    assert!(a.state().tip.is_some());
 }

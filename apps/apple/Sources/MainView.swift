@@ -3,6 +3,7 @@ import SwiftUI
 /// Everything once a server was chosen: a list of places beside a conversation,
 /// or on small screens one of the two.
 struct MainView: View {
+    @Environment(Model.self) private var model
     @State private var column = NavigationSplitViewColumn.detail
 
     var body: some View {
@@ -12,6 +13,7 @@ struct MainView: View {
             ConversationView { column = .detail }
         }
         .navigationSplitViewStyle(.balanced)
+        .onChange(of: model.arrivals) { column = .detail }
     }
 }
 
@@ -170,6 +172,12 @@ struct PeopleView: View {
                         Section(title: group.title)
                         ForEach(Array(group.people.enumerated()), id: \.offset) { row($0.element) }
                     }
+                }
+                if model.screen.canSilence {
+                    Button(model.screen.silenced ? "Turn notifications on here" : "Turn notifications off here") {
+                        model.phone.silence(on: !model.screen.silenced)
+                    }
+                    .frame(minHeight: 44).padding(.top, 12)
                 }
                 if let room = model.screen.room, !model.screen.place.isPrivate { about(room) }
             }

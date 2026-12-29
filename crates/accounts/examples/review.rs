@@ -185,6 +185,7 @@ fn connect(url: &str, name: &str, identity: Identity, audio: Box<dyn Audio>) -> 
         recognizer: None,
         captions: false,
         gate_db: -50.0,
+        rings: false,
         direct_voice: false,
         hearing: None,
     })?;

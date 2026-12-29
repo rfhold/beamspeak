@@ -1,7 +1,8 @@
 # BeamSpeak
 
-Text chat and voice with a small Rust server. Voice goes through the server, so
-participants never see each other's IP addresses. In 3D, servers are the floors
+Text chat, voice, calls and screen sharing with a small Rust server. Voice and
+video go through the server, so participants never see each other's IP addresses.
+In 3D, servers are the floors
 of a tower: ride the lift, hear the lobbies you pass, and walk into a room to
 join its channel.
 
@@ -21,6 +22,9 @@ join its channel.
 | `crates/accounts` | Service for accounts with passkeys, shared by several servers |
 | `crates/pass` | Lets a central service vouch for users of many servers |
 | `crates/voice` | Voice detection, jitter buffer, proximity, Opus, mixing |
+| `crates/video` | Encodes and decodes VP9 with libvpx, which is a submodule |
+| `crates/capture` | Screens, windows and cameras on desktops, through each system's own dialog |
+| `crates/phone` | What the apps for Android, iPhones and iPads share |
 | `crates/protocol` | Messages generated from `proto/` |
 | `website` | The page at beamspeak.io |
 
@@ -29,11 +33,13 @@ together, and [proto/README.md](proto/README.md) describes the protocol.
 
 ## Run it
 
-Linux needs the ALSA, Opus, Fontconfig, Wayland and xkbcommon (with X11)
-development packages. `rust-toolchain.toml` picks the Rust version, which
-`rustup` installs by itself.
+Linux needs the ALSA, Opus, Fontconfig, PipeWire, Wayland and xkbcommon (with X11)
+development packages, and libclang. `rust-toolchain.toml` picks the Rust version,
+which `rustup` installs by itself. Release builds for x64 also need `nasm`. Without
+it, a debug build encodes video slowly.
 
 ```sh
+git submodule update --init   # libvpx, for video
 scripts/build-web.sh   # only for the browser client
 cargo run -p beamspeak-server -- --web-dir target/web
 
@@ -226,6 +232,75 @@ An encrypted mention stays in your inbox for the shorter of the two limits
 in effect when it was sent: the conversation's and your inbox's. If either
 keeps nothing, you only see it live.
 
+## Calls and notifications
+
+"Call" makes the devices of everyone else in a private conversation ring for up to
+45 seconds. They can answer or decline on any device, and the others stop. A call
+that nobody answered stays in the conversation as a missed call. Channels never
+ring, and agents cannot call.
+
+Clients can show a system notification for private messages, calls, contact
+requests and mentions, but never for other messages in a channel. The bell in a
+conversation or channel turns its notifications off on all your devices. Browsers
+ask for permission first, and need an open tab. The desktop client can keep
+running when its window is closed.
+
+A phone notifies you only while the app is connected, as during voice. Waking a
+closed app needs the push services of Apple and Google. The protocol is ready for
+them, but no client uses them yet.
+
+## Sharing screens and cameras
+
+While in voice, share a screen, a window or a camera with the buttons there. The
+system's own dialog asks what to show. Others see an offer, and nothing of the
+picture reaches them before they choose "Watch". You see who watches. Four things
+can be shared at once in a channel or call, two of them by the same person.
+
+| Where | Screens and windows | Sound of the screen | Cameras |
+| --- | --- | --- | --- |
+| Linux | Yes, through the desktop portal and PipeWire | No | Yes |
+| macOS | From macOS 14 | Yes | Yes |
+| Windows | Yes | No | Yes |
+| Browsers on computers | Yes | If the browser offers it | Yes |
+| Browsers on phones | If the browser can | If the browser offers it | Yes |
+| Android | Yes | Yes, of apps that allow it | Yes |
+| iPhone and iPad | From iOS 27 | Yes | Yes |
+
+Everyone can watch. In the tower, a large screen takes the place of the head of
+whoever shares, for those who could also hear them. Shares reach only people on the
+same server, and not those met through a door to another one.
+
+Screens have up to 1920x1080 pixels. One viewer of a full screen takes about
+2.5 Mbit/s from the server, or 1.1 GB an hour.
+
+## Files
+
+Messages can have up to ten files of up to 25 MB each. Pictures show in the
+conversation. Browsers and phones also play video and sound there. The 3D client
+only shows previews: open or save files in another client. SVG and HTML files are
+never drawn.
+
+Each file is encrypted on the device with a key of its own, which is in the message.
+So in an encrypted conversation the server cannot open files, and in a channel it
+could. The clients remove the place, time and camera from JPEG, PNG, WebP, HEIC, AVIF
+and JPEG XL pictures, from raw photos in TIFF formats such as DNG, and from MP4 and MOV
+videos. Other files stay as they are.
+
+A server keeps files only with `--files-dir FOLDER`, and only encrypted. A file goes
+with its message. Where messages are not kept, files go after an hour. Whoever
+reports an encrypted message also gives its files to the owners. The report has copies
+of the files, which stay when the message goes. The copies of all reports together can
+take as much space again as the files. Beyond that, or after 100 copies from one person,
+a report comes without files.
+
+### What owners decide
+
+On the "Members" page, owners choose who can send files, who can share screens and
+cameras, and how much space all files may take, which is 5 GB at first. Each file
+counts as at least 64 KB. Both begin
+with the members, without guests. `--files` and `--sharing` set another beginning,
+such as `nobody` for a server that is open to strangers.
+
 ## Agents
 
 A server with accounts and a store has an MCP endpoint at `/mcp`, for the
@@ -321,6 +396,16 @@ copies of both keys and `issuer.key` separately. A backup without its key
 cannot restore a server. Plain SQLite and NATS remain available for local
 tests. Public deployments use one machine.
 
+### Upgrading to protocol 7
+
+Protocol 7 adds calls that ring, notifications, sharing and files. The account
+service, all servers and all clients have to change together, as older versions
+cannot connect. The stores of protocol 6 work as they are. Back them up first, and
+start the account service before the servers.
+
+Sharing needs one more open port per server, see [Other machines](#other-machines).
+Files need `--files-dir`.
+
 ### Upgrading to protocol 6
 
 Protocol 6 adds contacts, private channels and quiet reading. The account
@@ -379,6 +464,9 @@ a backup over SSH, checks it, and deletes those older than 30 days. Its key can
 be limited to this one command, as described there, and nothing at home has to be
 reachable. Have something tell you when the job fails or no longer runs.
 
+Files that people sent are not in the backup. After a restore onto a new disk, the
+messages are back, and their files show as gone.
+
 The tar contains encrypted SQLite files, their names and checksums. Messages
 deleted since the backup can come back on restore. The keys stay outside the
 archive. Keep each backup key for as long as you need its backups.
@@ -402,6 +490,7 @@ sent to keys that disappeared, including messages already in flight.
 | Enter | Say something in a bubble that nearby people see for a few seconds |
 | X | Go to the text view, in browsers |
 | V, M, C | Voice, mute, captions |
+| G, B | Share a screen or window, share a camera |
 | T | Arrange, for owners: drag servers and rooms around |
 | P | Take out your phone, or put it away |
 | Mouse wheel | Zoom |
@@ -491,13 +580,16 @@ cargo run -p beamspeak-desktop -- wss://voice.example.com
   it works.
 - A server with a tower or `--gateway-to` needs one more port, by default the
   next one: 8081 beside 8080.
+- What people share has a port of its own, over UDP and TCP, by default the one after
+  that: 8082 beside 8080. If it is closed, voice still works, and only sharing
+  fails. `--video-port` changes it.
 - The server prints the address where it expects voice. If that is not one that
   others can reach, as behind a router, pass `--voice-address IP`.
 - `--voice-workers 4` uses more threads for hundreds of people in voice, and as
   many ports, counting up.
 - `--direct-voice` turns the relay off for small private servers: people in voice
   then connect to each other, see each other's IP addresses, and must each allow
-  that when connecting. This may need `--ice-server turn:HOST:3478,USER,PASSWORD`,
+  that when connecting. Sharing is off there. This may need `--ice-server turn:HOST:3478,USER,PASSWORD`,
   which is untested.
 
 - `--max-clients COUNT` limits how many can be connected to an open server.
@@ -642,6 +734,11 @@ refuses to start without a backup, unless told to begin with `none`.
   SFrame packets and sees their timing, size and source. It controls public
   channel access and proximity, so an operator can admit a listener. In a
   private call the clients also check who belongs to the conversation.
+- What people share is encrypted the same way, with a new key for each share. Only
+  those who watch get the key, and it changes when one of them stops. The relay sees
+  who watches what, and the sizes of the pictures.
+- Files say nothing true about themselves: name, type and size come from the sender.
+  Open only those from people you trust.
 - Private channels, contacts and quiet reading limit what other people see. The
   server still sees which channels you open. The account service knows your
   contacts, and which contacts you write to on which server.

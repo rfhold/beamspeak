@@ -13,10 +13,12 @@ beamspeak-pass = { path = "crates/pass" }
 beamspeak-core = { path = "crates/core" }
 beamspeak-media = { path = "crates/media" }
 beamspeak-voice = { path = "crates/voice" }
+beamspeak-video = { path = "crates/video" }
 beamspeak-relay = { path = "crates/relay" }
 beamspeak-server = { path = "crates/server" }
 beamspeak-store = { path = "crates/store" }
 beamspeak-tower = { path = "crates/tower" }
+beamspeak-capture = { path = "crates/capture" }
 beamspeak-browser = { path = "crates/browser" }
 beamspeak-native = { path = "crates/native" }
 
@@ -31,6 +33,10 @@ tokio-tungstenite = "0.30"
 
 # Bevy and Opus are unusably slow without optimized dependencies.
 [profile.dev.package."*"]
+opt-level = 2
+
+# So is video.
+[profile.dev.package.beamspeak-video]
 opt-level = 2
 
 # People download this one.

@@ -3,6 +3,7 @@ use std::fmt;
 
 use beamspeak_voice::proximity::Pose;
 
+use crate::files::{self, Sending};
 use crate::session::Entry;
 
 /// More would leave no room for the chat.
@@ -80,8 +81,21 @@ pub struct State {
     pub keep: Option<Keep>,
     /// Whether there is more to see from before.
     pub earlier: Earlier,
+    /// The most bytes that a file may have which the user sends here. Zero if
+    /// they cannot send any. See [`Self::check_file`].
+    pub file_limit: u64,
+    /// Their messages whose files are still on the way.
+    pub sending: Vec<Sending>,
+    /// What people may do on this server, for owners who look at the roster.
+    pub rules: Option<Rules>,
     pub in_voice: bool,
     pub muted: bool,
+    /// Who rings because the user calls them here, by their handles.
+    pub calling: BTreeSet<String>,
+    /// Calls that the user can answer, on any of the servers they have open.
+    pub ringing: Vec<Ring>,
+    /// The channels and conversations that the user wants no alerts of.
+    pub silenced: BTreeSet<String>,
     pub speaking: bool,
     /// Whether to transcribe what the user says.
     pub captioning: bool,
@@ -93,6 +107,13 @@ pub struct State {
     pub audio: String,
     /// The connection to the server's voice relay, unless voice is direct.
     pub relay: Option<Link>,
+    /// The second one to it, while the user shares or watches something.
+    pub video: Option<Link>,
+    /// Whether the user may share something here while in voice.
+    pub can_share: bool,
+    /// What people in the channel share, the user included. See
+    /// [`Self::shown`].
+    pub shares: Vec<Share>,
     /// Everyone else in voice or nearby in the channel, by participant id.
     /// Nobody learns who only reads.
     pub members: BTreeMap<String, Member>,
@@ -180,6 +201,55 @@ impl Inviting {
     }
 }
 
+/// Who may do something on a server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Allowed {
+    Nobody,
+    /// Not guests of single channels.
+    #[default]
+    Members,
+    Everyone,
+}
+
+impl Allowed {
+    pub const CHOICES: [Self; 3] = [Self::Nobody, Self::Members, Self::Everyone];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nobody => "Nobody",
+            Self::Members => "Members",
+            Self::Everyone => "Members and guests",
+        }
+    }
+}
+
+/// What the owners of a server let people do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Rules {
+    pub sharing: Allowed,
+    pub files: Allowed,
+    /// How much all files may take, and how much they do, in bytes.
+    pub file_space: u64,
+    pub file_space_used: u64,
+}
+
+impl Rules {
+    /// How much space owners can choose from, with what to call it.
+    pub fn spaces(&self) -> Vec<(u64, String)> {
+        const GB: u64 = 1024 * 1024 * 1024;
+        let mut spaces: Vec<_> = [1, 5, 10, 20, 50, 100].map(|it| it * GB).into();
+        if !spaces.contains(&self.file_space) {
+            spaces.push(self.file_space);
+            spaces.sort_unstable();
+        }
+        let label = |space: u64| match space % GB {
+            0 => format!("{} GB", space / GB),
+            _ => files::file_size(space),
+        };
+        spaces.into_iter().map(|it| (it, label(it))).collect()
+    }
+}
+
 /// Who may enter a channel.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ChannelAccess {
@@ -248,6 +318,34 @@ impl Contacts {
         let name = handle.split('/').next()?;
         let mut people = self.people.iter();
         people.find(|it| it.handle.eq_ignore_ascii_case(name))
+    }
+}
+
+/// Someone calls the user.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Ring {
+    /// The URL of the server.
+    pub server: String,
+    pub scope: String,
+    /// Tells it apart from other calls in this conversation.
+    pub id: String,
+    /// The handle of the caller.
+    pub from: String,
+    pub user: [u8; 32],
+    /// Who else is in the conversation.
+    pub with: Vec<String>,
+    /// Whether to show it without a sound, as the user silenced this.
+    pub quiet: bool,
+    /// When it stops by itself, in Unix time.
+    pub expires_ms: i64,
+}
+
+impl Ring {
+    pub fn title(&self) -> String {
+        match &self.with[..] {
+            [] => format!("{} is calling", self.from),
+            with => format!("{} is calling you and {}", self.from, with.join(", ")),
+        }
     }
 }
 
@@ -511,6 +609,48 @@ pub struct Remark {
     pub(crate) until: u64,
 }
 
+/// A screen, a window or a camera that someone in voice shows others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Share {
+    /// Marks its packets from the relay. Zero for the user's own until the
+    /// server knows of it.
+    pub number: u32,
+    /// Their participant id.
+    pub sharer: String,
+    /// Where it goes in the connection, if it is the user's own.
+    pub place: Option<usize>,
+    pub kind: ShareKind,
+    pub sound: bool,
+    /// How large the user watches it, if at all.
+    pub watching: Option<ShareSize>,
+    /// The participant ids of whoever watches it, if it is the user's own.
+    pub watchers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareKind {
+    Screen,
+    Window,
+    Camera,
+}
+
+impl ShareKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Screen => "a screen",
+            Self::Window => "a window",
+            Self::Camera => "a camera",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareSize {
+    /// For previews, without sound.
+    Small,
+    Full,
+}
+
 /// A voice connection, to the relay or to one member.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Link {
@@ -592,6 +732,49 @@ impl State {
     /// Whether this is someone whom the user can block or report.
     pub fn is_other(&self, user: &[u8; 32]) -> bool {
         *user != [0; 32] && *user != self.user
+    }
+
+    /// What others share, other than whom the user has blocked.
+    pub fn shown(&self) -> impl Iterator<Item = (&Share, &Member)> {
+        let shares = self.shares.iter().filter(|it| it.place.is_none());
+        let shares = shares.filter_map(|it| Some((it, self.members.get(&it.sharer)?)));
+        shares.filter(|(_, sharer)| !sharer.blocked)
+    }
+
+    /// The server and channel where the user is in voice.
+    pub fn voice_place(&self) -> Option<(String, String)> {
+        let place = || (self.server.clone(), self.channel.clone());
+        self.in_voice.then(place)
+    }
+
+    /// What the user shares.
+    pub fn sharing(&self) -> impl Iterator<Item = &Share> {
+        self.shares.iter().filter(|it| it.place.is_some())
+    }
+
+    /// Says what it is and whose.
+    pub fn share_title(&self, share: &Share) -> String {
+        let label = share.kind.label();
+        match self.members.get(&share.sharer) {
+            Some(sharer) if share.place.is_none() => format!("{} shares {label}", sharer.name),
+            _ => format!("You share {label}"),
+        }
+    }
+
+    /// Says who watches what the user shares.
+    pub fn share_audience(&self, share: &Share) -> String {
+        let watchers = share.watchers.iter();
+        let names = watchers.filter_map(|it| Some(self.members.get(it)?.name.as_str()));
+        match &names.collect::<Vec<_>>()[..] {
+            [] => "Nobody watches yet".into(),
+            [one] => format!("{one} watches"),
+            all => format!("{} watch", all.join(", ")),
+        }
+    }
+
+    /// Whether the user can send a file of this size here, or why not.
+    pub fn check_file(&self, name: &str, size: u64) -> Result<(), String> {
+        files::check(name, size, self.file_limit)
     }
 
     /// Whether the user may erase this message in the channel in view.
@@ -710,6 +893,10 @@ impl State {
                 Some(LinkPhase::Connecting) => "connecting voice".into(),
                 Some(LinkPhase::Failed) => {
                     "voice is blocked by this network or browser, trying again".into()
+                }
+                _ if !self.calling.is_empty() => {
+                    let calling: Vec<_> = self.calling.iter().map(String::as_str).collect();
+                    format!("calling {}", calling.join(", "))
                 }
                 Some(LinkPhase::Connected) | None => match &self.caption_problem {
                     Some(problem) => format!("no captions: {problem}"),

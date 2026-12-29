@@ -42,7 +42,7 @@ interface Site { name: string; url: string; rooms: string[] }
 
 interface Server {
   name: string;
-  /** Behind Caddy, and for voice on the public address. The next one is for voice to other servers. */
+  /** Behind Caddy, and for voice on the public address. The next one is for voice to other servers, and the one after for what people share. */
   port: number;
   /** The tower it starts with. Its owner rearranges it from the 3D client. */
   tower: { left?: Site; right?: Site }[];
@@ -76,7 +76,8 @@ const servers: Server[] = [
     port: 8090,
     tower: [{ left: site("public", "Public") }],
     gateways: ["private", "bool"],
-    flags: ["--max-clients=100"],
+    // Strangers can come in here, and moderation is by report only.
+    flags: ["--max-clients=100", "--files=nobody", "--sharing=nobody"],
   },
   {
     name: "thinktank",
@@ -118,7 +119,7 @@ const firewall = new hcloud.Firewall("beamspeak", {
     // Caddy tells browsers to use HTTP/3, and they stall if that is blocked.
     inbound("udp", "443", everyone, "HTTP/3"),
     ...servers.flatMap(it => ["udp", "tcp"].map(protocol =>
-      inbound(protocol, `${it.port}-${it.port + 1}`, everyone, `Voice for ${it.name}`))),
+      inbound(protocol, `${it.port}-${it.port + 2}`, everyone, `Voice for ${it.name}`))),
     inbound("icmp", undefined, everyone, "ICMP"),
   ],
 }, { additionalSecretOutputs: ["rules"] });
@@ -202,6 +203,8 @@ const serverFlags = (machine: Machine, server: Server) => [
   // The 3D client enters every server in the tower through its home, even that one.
   ...[server.name, ...server.gateways].map(it => `--trust-gateway=${url(it)}`),
   `--store=${serverPlace(server)}`,
+  // Not in the backups.
+  `--files-dir=/var/lib/beamspeak/${server.name}/files`,
   // Only people with an invite may enter. Both files matter only until there is a store.
   `--members=/var/lib/beamspeak/${server.name}/members`,
   `--tower=/var/lib/beamspeak/${server.name}/tower.json`, ...server.flags,

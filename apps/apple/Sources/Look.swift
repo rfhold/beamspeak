@@ -38,6 +38,8 @@ extension Font {
 enum Glyph: String {
     case mic, micOff = "mic-off", call = "phone", hangUp = "phone-off", captions, user, people = "users", send
     case hash, lock, message = "message-circle", leave = "log-out", server, more = "ellipsis", voice = "audio-lines"
+    case paperclip, file, download, play, pause, close = "x"
+    case screen = "monitor-up", camera = "video", flip = "repeat", maximize
 }
 
 struct Sign: View {

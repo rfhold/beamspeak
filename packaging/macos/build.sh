@@ -30,7 +30,7 @@ if [[ ${BEAMSPEAK_PACKAGE_LOCAL:-0} != 1 ]]; then
     ') || die 'select exactly one valid Developer ID Application identity'
 fi
 
-export MACOSX_DEPLOYMENT_TARGET=12.0
+export MACOSX_DEPLOYMENT_TARGET=12.3
 # Rather than one from Homebrew, which others do not have.
 export OPUS_NO_PKG=1
 architectures=(aarch64-apple-darwin x86_64-apple-darwin)
@@ -75,7 +75,9 @@ cat >"$app/Contents/Info.plist" <<PLIST
     <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.social-networking</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>LSFileQuarantineEnabled</key><true/>
     <key>NSMicrophoneUsageDescription</key><string>So that others hear you when you join voice.</string>
+    <key>NSCameraUsageDescription</key><string>So that others see you when you share your camera.</string>
 </dict>
 </plist>
 PLIST

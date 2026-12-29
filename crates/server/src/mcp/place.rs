@@ -355,7 +355,7 @@ impl Agent {
             (messages, more) = or_unsaved(page)?;
         }
         let older = messages.first().filter(|_| more).map(|it| it.number);
-        messages.retain(|it| !it.erased);
+        messages.retain(|it| !it.erased && !it.missed_call);
         if before.is_none() {
             // What was said while nothing was kept.
             let agents = &self.0.shared.agents;
@@ -389,6 +389,9 @@ pub fn describe_time(ms: i64) -> String {
 
 pub fn describe_message(event: &pb::TextEvent) -> Value {
     let mut message = json!({ "time": describe_time(event.timestamp_ms), "text": event.text });
+    if !event.files.is_empty() {
+        message["files"] = event.files.iter().map(crate::files::describe).collect();
+    }
     if event.handle.is_empty() {
         // Anyone may call themselves that.
         message["name"] = event.alias.clone().into();

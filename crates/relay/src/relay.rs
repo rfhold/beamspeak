@@ -8,14 +8,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use str0m::change::SdpOffer;
+use str0m::Rtc;
 use str0m::crypto::{CryptoProvider, from_feature_flags};
-use str0m::net::TcpType;
-use str0m::{Candidate, Rtc};
 use tokio::sync::mpsc;
 
 use crate::crowd::{Crowd, PlayerId, Rules, Turn};
 use crate::port::{Entrance, Port};
+use crate::wire;
 use crate::worker::{self, Work};
 
 /// How often to decide who hears whom. Also how late the start of a sentence
@@ -140,26 +139,16 @@ impl Relay {
     /// The offer needs one audio track to send, and one to receive for every
     /// voice to hear at once. Call this only for players who have logged in.
     pub fn join(&self, id: PlayerId, offer: &str) -> Result<String> {
-        let offer = SdpOffer::from_sdp_string(offer).context("bad offer")?;
         let worker = self.shared.worker_of(id);
-        let mut rtc = Rtc::builder()
+        let config = Rtc::builder()
             .set_crypto_provider(Arc::clone(&self.crypto))
-            .set_ice_lite(true)
-            .set_rtp_mode(true)
             .clear_codecs()
-            .enable_opus(true, false)
-            .build(Instant::now());
-        let Entrance { address, tcp } = self.entrances[worker];
-        rtc.add_local_candidate(Candidate::host(address, "udp")?);
-        if tcp {
-            let candidate = Candidate::builder().tcp().host(address);
-            rtc.add_local_candidate(candidate.tcptype(TcpType::Passive).build()?);
-        }
-        let answer = rtc.sdp_api().accept_offer(offer)?;
+            .enable_opus(true, false);
+        let (rtc, answer) = wire::answer(config, self.entrances[worker], offer)?;
         let seat = Arc::new(Seat {
             talked: AtomicU64::new(0),
         });
-        let work = Work::Join(id, Box::new(rtc), Arc::clone(&seat));
+        let work = Work::Join(id, rtc, Arc::clone(&seat));
         // Workers must not see one without the other: they drop players who
         // have no seat.
         let mut seats = self.shared.seats.lock().unwrap();
@@ -168,7 +157,7 @@ impl Relay {
             .context("the voice server is overloaded")?;
         seats.insert(id, seat);
         drop(seats);
-        Ok(answer.to_sdp_string())
+        Ok(answer)
     }
 
     /// Disconnects a player and forgets where they are.

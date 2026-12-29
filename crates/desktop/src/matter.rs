@@ -1,6 +1,6 @@
 //! What the user can do about someone, or about a message of theirs.
 
-use beamspeak_core::{ContactAction, Entry, Relation, State};
+use beamspeak_core::{Attachment, ContactAction, Entry, Relation, State};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
@@ -22,11 +22,13 @@ pub struct Matter {
     /// Zero if this is not about a message, or it is not kept.
     pub number: u64,
     pub text: String,
+    pub files: Vec<Attachment>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Act {
     Copy,
+    Save,
     Write,
     Ask,
     Accept,
@@ -42,6 +44,7 @@ impl Act {
     fn label(self) -> &'static str {
         match self {
             Self::Copy => "Copy text",
+            Self::Save => "Save files",
             Self::Write => "Write in private",
             Self::Ask => "Ask to be a contact",
             Self::Accept => "Accept as a contact",
@@ -62,18 +65,26 @@ impl Matter {
             text,
             number,
             user,
+            files,
             ..
         } = entry
         else {
             return None;
         };
-        let mut acts = vec![Act::Copy];
+        let mut acts = Vec::new();
+        if !text.is_empty() {
+            acts.push(Act::Copy);
+        }
+        if !files.is_empty() {
+            acts.push(Act::Save);
+        }
         if state.may_erase(entry) {
             acts.push(Act::Delete);
         }
         let matter = Self {
             number: *number,
             text: text.clone(),
+            files: files.clone(),
             ..Self::person(state, name, *user)
         };
         acts.extend(about(state, user));
@@ -87,6 +98,7 @@ impl Matter {
             user,
             number: 0,
             text: String::new(),
+            files: Vec::new(),
         }
     }
 }
@@ -143,6 +155,7 @@ impl BeamSpeak {
     fn act(&mut self, act: Act, matter: Matter, window: &mut Window, cx: &mut Context<Self>) {
         match act {
             Act::Copy => cx.write_to_clipboard(ClipboardItem::new_string(matter.text)),
+            Act::Save => self.save_files(matter.files, cx),
             Act::Unblock => self.send(Command::Block {
                 user: matter.user,
                 name: matter.name,
@@ -165,7 +178,7 @@ impl BeamSpeak {
                     self.turn_to(View::Chat, cx);
                 }
                 if act == Act::Report {
-                    self.reason.update(cx, |reason, cx| {
+                    self.inputs.reason.update(cx, |reason, cx| {
                         reason.set_value("", window, cx);
                         reason.focus(window, cx);
                     });
@@ -187,6 +200,7 @@ impl BeamSpeak {
             user,
             number,
             text,
+            files,
         } = matter;
         self.send(match act {
             Act::Report => Command::Report {
@@ -194,7 +208,8 @@ impl BeamSpeak {
                 user,
                 number,
                 text,
-                reason: self.reason.read(cx).value().trim().to_string(),
+                files,
+                reason: self.inputs.reason.read(cx).value().trim().to_string(),
             },
             Act::Delete => Command::Erase { channel, number },
             Act::Remove => Command::Contact(ContactAction::Remove(user)),
@@ -209,11 +224,16 @@ impl BeamSpeak {
 
     /// Asks whether to go through with it.
     pub(crate) fn question(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let (act, Matter { name, text, .. }) = self.asking.as_ref()?;
+        let (
+            act,
+            Matter {
+                name, text, files, ..
+            },
+        ) = self.asking.as_ref()?;
         let (title, note) = match act {
             Act::Report => (
                 format!("Report {name}?"),
-                if text.is_empty() {
+                if text.is_empty() && files.is_empty() {
                     "The server and its owners will see your report and your name. They can answer only if they are your contacts."
                 } else {
                     "The server and its owners will see this message, your report and your name. They can answer only if they are your contacts."
@@ -236,7 +256,7 @@ impl BeamSpeak {
         };
         let theme = cx.theme();
         let reason = (*act == Act::Report)
-            .then(|| Input::new(&self.reason).aria_label("What is wrong? (optional)"));
+            .then(|| Input::new(&self.inputs.reason).aria_label("What is wrong? (optional)"));
         let go = Button::new("confirm").danger().small().label(act.label());
         let go = go.on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx)));
         let stay = Button::new("cancel").small().label("Cancel");

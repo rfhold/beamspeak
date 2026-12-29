@@ -4,14 +4,19 @@ use std::path::Path;
 use std::sync::Arc;
 
 use beamspeak_core::{
-    Channel, ChannelAccess, Chat, Contact, Contacts, Direct, Entry, Identity, Inviting, Keep,
-    Limit, Member, OpenInvite, Person, Preview, Roster, Session, State, Status, Talk,
+    Allowed, Attachment, Channel, ChannelAccess, Chat, Contact, Contacts, Direct, Entry, FileState,
+    Identity, Inviting, Keep, Limit, Loaded, Member, OpenInvite, Person, Preview, Roster, Rules,
+    Sending, Session, Share, ShareKind, ShareSize, State, Status, StoredFile, Talk,
 };
 use beamspeak_desktop::{Icons, Start, Update};
+use beamspeak_native::{Image, Pictures};
 use beamspeak_tower::Layout;
 use futures_channel::mpsc::unbounded;
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{AnyWindowHandle, HeadlessAppContext, px, size};
+use gpui_kit::{
+    AnyWindowHandle, ClipboardEntry, ClipboardItem, ExternalPaths, HeadlessAppContext, px, size,
+};
+use tokio::sync::watch;
 
 const HOME: &str = "ws://127.0.0.1:8080";
 const THERE: &str = "wss://b";
@@ -62,6 +67,30 @@ fn main() -> gpui_kit::Result<()> {
         status: Status::Refused("you need an invite to this server".into()),
         ..state.clone()
     };
+    let share = |number, sharer: &str, kind, watching| Share {
+        number,
+        sharer: sharer.into(),
+        place: None,
+        kind,
+        sound: false,
+        watching,
+        watchers: Vec::new(),
+    };
+    let own = Share {
+        place: Some(0),
+        watchers: vec!["3fa1c2d4".into()],
+        ..share(4, "", ShareKind::Screen, None)
+    };
+    let sharing = State {
+        can_share: true,
+        shares: vec![
+            share(1, "3fa1c2d4", ShareKind::Window, Some(ShareSize::Full)),
+            share(2, "c91e07ab", ShareKind::Camera, Some(ShareSize::Small)),
+            share(3, "c91e07ab", ShareKind::Screen, None),
+            own,
+        ],
+        ..state.clone()
+    };
     let offline = State {
         status: Status::Offline("connection lost".into()),
         members: Default::default(),
@@ -93,6 +122,12 @@ fn main() -> gpui_kit::Result<()> {
             people: vec![person(0, "Robin"), person(1, "Ann"), person(2, "Zoe")],
             invites: invites.clone(),
             inviting: Inviting::Selected([[1; 32]].into()),
+        }),
+        rules: Some(Rules {
+            sharing: Allowed::Members,
+            files: Allowed::Everyone,
+            file_space: 5 << 30,
+            file_space_used: 1_234_567_890,
         }),
         ..state.clone()
     };
@@ -145,6 +180,15 @@ fn main() -> gpui_kit::Result<()> {
         server: THERE.into(),
         ..state.clone()
     };
+    let files = State {
+        file_limit: 25 << 20,
+        sending: vec![Sending {
+            id: 1,
+            name: "holiday.mp4".into(),
+            percent: 40,
+        }],
+        ..state.clone()
+    };
     for (name, width, state) in [
         ("welcome", 1080., None),
         ("voice", 1080., Some(state.clone())),
@@ -153,6 +197,8 @@ fn main() -> gpui_kit::Result<()> {
         ("reporting", 1080., Some(state.clone())),
         ("options", 1080., Some(state.clone())),
         ("mentions", 1080., Some(state.clone())),
+        ("files", 1080., Some(files.clone())),
+        ("viewer", 1080., Some(files)),
         ("private", 1080., Some(state.clone())),
         ("contacts", 1080., Some(contacts)),
         ("invited", 1080., Some(invited)),
@@ -168,6 +214,9 @@ fn main() -> gpui_kit::Result<()> {
             }),
         ),
         ("elsewhere", 1080., Some(elsewhere)),
+        ("sharing", 1080., Some(sharing.clone())),
+        ("sharing-narrow", 480., Some(sharing.clone())),
+        ("sharing-filled", 1080., Some(sharing)),
         ("moving", 1080., Some(there)),
         ("servers", 1080., Some(owner)),
     ] {
@@ -243,6 +292,66 @@ fn state() -> State {
     }
 }
 
+/// A made-up evening at the sea, as a PNG file.
+fn picture(width: u32, height: u32) -> gpui_kit::Result<Vec<u8>> {
+    let picture = image::RgbImage::from_fn(width, height, |x, y| {
+        let (x, y) = (x as f32 / width as f32, y as f32 / height as f32);
+        let sun = (x - 0.7).hypot((y - 0.5) * 0.75) < 0.09;
+        let color = match y < 0.6 {
+            true if sun => [255., 236., 170.],
+            true => [60. + 300. * y, 80. + 130. * y, 150. - 40. * y],
+            false => [30., 70. + 40. * (60. * y).sin(), 110.],
+        };
+        image::Rgb(color.map(|it| it as u8))
+    });
+    let mut data = std::io::Cursor::new(Vec::new());
+    picture.write_to(&mut data, image::ImageFormat::Png)?;
+    Ok(data.into_inner())
+}
+
+/// Stripes, blue above and red below, to see that no colors are swapped.
+fn shared(width: usize, height: usize) -> Image {
+    let pixel = |at| match (at / width, at % width) {
+        (_, x) if x / 40 % 4 == 0 => [240, 240, 240, 255],
+        (y, _) if y < height / 2 => [200, 80, 30, 255],
+        _ => [40, 30, 200, 255],
+    };
+    Image {
+        width,
+        height,
+        pixels: (0..width * height).flat_map(pixel).collect(),
+    }
+}
+
+fn files(server: &str) -> Vec<Attachment> {
+    let file = |id, name: &str, media_type: &str, size| {
+        let mut content = StoredFile::default();
+        (content.id, content.size) = ([id; 16], size);
+        Attachment {
+            server: server.into(),
+            scope: "lobby".into(),
+            content,
+            name: name.into(),
+            media_type: media_type.into(),
+            ..Default::default()
+        }
+    };
+    let sea = Attachment {
+        width: 1600,
+        height: 1200,
+        ..file(1, "sea.jpg", "image/jpeg", 200_000)
+    };
+    let film = Attachment {
+        duration_ms: 83_000,
+        ..file(3, "waves.mp4", "video/mp4", 9_300_000)
+    };
+    vec![
+        sea,
+        film,
+        file(4, "travel plans.pdf", "application/pdf", 482_000),
+    ]
+}
+
 fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
     let platform = gpui_kit::platform::current_platform(true);
     let mut cx = HeadlessAppContext::with_platform(
@@ -259,6 +368,7 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
         connect: state.is_some(),
         direct_voice: false,
         has_3d: true,
+        keep_running: true,
     };
     cx.update(|cx| beamspeak_desktop::open(cx, start, commands, receiver));
     cx.run_until_parked();
@@ -298,6 +408,8 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
                 mentions: text.contains("**@robin").then(|| "Robin".into()),
                 number: 1,
                 user: [1; 32],
+                missed_call: false,
+                files: Vec::new(),
             };
             let channel = channel.into();
             let server = server.clone();
@@ -305,6 +417,23 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
                 server,
                 channel,
                 entry,
+                earlier: false,
+            })));
+        }
+        if path.ends_with("files.png") || path.ends_with("viewer.png") {
+            let _ = updates.unbounded_send(Update::Talk(Talk::Chat(Chat {
+                server: server.clone(),
+                channel: channel.into(),
+                entry: Entry::Message {
+                    name: "3fa1c2d4".into(),
+                    text: "From last night:".into(),
+                    timestamp_ms: 1_800_000_600_000,
+                    mentions: None,
+                    number: 1,
+                    user: [1; 32],
+                    missed_call: false,
+                    files: files(&server),
+                },
                 earlier: false,
             })));
         }
@@ -344,6 +473,57 @@ fn draw(path: &Path, width: f32, state: Option<State>) -> gpui_kit::Result<()> {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.input("ask @z", cx)
+        })?;
+    }
+    if path.ends_with("files.png") || path.ends_with("viewer.png") {
+        let folder = std::env::temp_dir().join("beamspeak-preview");
+        std::fs::create_dir_all(&folder)?;
+        let (sea, notes) = (folder.join("beach.png"), folder.join("notes.txt"));
+        std::fs::write(&sea, picture(640, 480)?)?;
+        std::fs::write(&notes, "Bring towels")?;
+        cx.run_until_parked();
+        // Only what was asked for is taken.
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))?;
+        let _ = updates.unbounded_send(Update::Talk(Talk::File(Loaded {
+            id: [1; 16],
+            state: FileState::Here(Arc::new(picture(1600, 1200)?)),
+        })));
+        cx.run_until_parked();
+        for path in [sea, notes] {
+            cx.update_window(window, |_, window, cx| {
+                let entry =
+                    ClipboardEntry::ExternalPaths(ExternalPaths([path].into_iter().collect()));
+                cx.write_to_clipboard(ClipboardItem {
+                    entries: vec![entry],
+                });
+                window.press("secondary-v", cx);
+            })?;
+            cx.run_until_parked();
+        }
+        if path.ends_with("viewer.png") {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(format!("picture-{}", "01".repeat(16)), cx);
+            })?;
+        }
+        std::fs::remove_dir_all(&folder)?;
+    }
+    let mut pictures = Pictures::default();
+    if path.to_string_lossy().contains("sharing") {
+        let image = Arc::new(shared(1280, 720));
+        pictures.others = [(1, image.clone()), (2, image.clone())].into();
+        pictures.own = [(0, image)].into();
+    }
+    // Has to live for as long as they are to be seen.
+    let (shown, receiver) = watch::channel(Pictures::default());
+    let _ = updates.unbounded_send(Update::Pictures(receiver));
+    cx.run_until_parked();
+    shown.send_replace(pictures);
+    if path.ends_with("sharing-filled.png") {
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("fill", 1_usize), cx);
         })?;
     }
     if managing {

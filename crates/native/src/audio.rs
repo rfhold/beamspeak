@@ -6,10 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use beamspeak_core::Sound;
 use beamspeak_voice::codec::Encoder;
 use beamspeak_voice::mixer::Mixer;
 use beamspeak_voice::vad::VoiceGate;
-use beamspeak_voice::{MonoFrame, StereoFrame};
+use beamspeak_voice::{FRAME_SAMPLES, MonoFrame, SAMPLE_RATE, StereoFrame};
 
 use crate::captions::Heard;
 
@@ -38,13 +39,16 @@ const REOPEN_INTERVAL: Duration = Duration::from_secs(2);
 /// Frames for which the gate stays open after speech.
 const GATE_HOLD: u32 = 15;
 
-/// Devices are open only in voice, and the microphone only while unmuted.
+/// Devices are open only in voice or for the sound of a call, and the
+/// microphone only while unmuted.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Wanted {
     pub capture: u64,
     pub in_voice: bool,
     pub muted: bool,
     pub captions: bool,
+    /// Of a call. Outside of voice too.
+    pub sound: Option<Sound>,
 }
 
 pub enum AudioEvent {
@@ -76,15 +80,47 @@ struct Capture {
 impl AudioThread {
     /// Runs until the sender of `wanted` is gone.
     pub fn run(mut self) {
-        while let Ok(wanted) = self.wanted.recv() {
-            if wanted.in_voice {
-                self.talk(wanted);
+        let mut wanted = self.wanted.recv().ok();
+        while let Some(now) = wanted {
+            wanted = if now.in_voice {
+                self.talk(now)
+            } else if now.sound.is_some() {
+                self.ring(now)
+            } else {
+                self.wanted.recv().ok()
+            };
+        }
+    }
+
+    /// Plays the sound of a call. Returns what is wanted instead, or `None` if
+    /// the sender is gone.
+    fn ring(&mut self, mut wanted: Wanted) -> Option<Wanted> {
+        let mut speaker = Device::closed();
+        let mut chime = Chime::default();
+        loop {
+            speaker.with(
+                || self.audio.speaker(),
+                |speaker| {
+                    while speaker.wants_frame()? {
+                        let mut frame = [0.; FRAME_SAMPLES * 2];
+                        chime.mix(wanted.sound, &mut frame);
+                        speaker.play(&frame);
+                    }
+                    Ok(())
+                },
+            );
+            match self.wanted.recv_timeout(POLL_INTERVAL) {
+                Ok(latest) if latest.in_voice || latest.sound.is_none() => return Some(latest),
+                Ok(latest) => wanted = latest,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return None,
             }
         }
     }
 
-    /// Runs until the user leaves voice.
-    fn talk(&mut self, mut wanted: Wanted) {
+    /// The same for voice, until the user leaves it.
+    fn talk(&mut self, mut wanted: Wanted) -> Option<Wanted> {
+        let mut chime = Chime::default();
         let mut microphone = Device::closed();
         let mut speaker = Device::closed();
         let mut talking = false;
@@ -93,10 +129,10 @@ impl AudioThread {
         loop {
             let previous = wanted.capture;
             match self.wanted.recv_timeout(POLL_INTERVAL) {
-                Ok(latest) if !latest.in_voice => return,
+                Ok(latest) if !latest.in_voice => return Some(latest),
                 Ok(latest) => wanted = latest,
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Disconnected) => return None,
             }
 
             if wanted.muted || previous != wanted.capture {
@@ -142,7 +178,8 @@ impl AudioThread {
                 || self.audio.speaker(),
                 |speaker| {
                     while speaker.wants_frame()? {
-                        let frame = self.mixer.lock().unwrap().mix();
+                        let mut frame = self.mixer.lock().unwrap().mix();
+                        chime.mix(wanted.sound, &mut frame);
                         speaker.play(&frame);
                     }
                     Ok(())
@@ -165,6 +202,32 @@ impl AudioThread {
                 reported_status.clone_from(&status);
                 (self.report)(AudioEvent::Status(status));
             }
+        }
+    }
+}
+
+/// Adds the sound of a call to what is played.
+#[derive(Default)]
+struct Chime {
+    sound: Option<Sound>,
+    /// How many samples of it were played.
+    played: usize,
+}
+
+impl Chime {
+    fn mix(&mut self, wanted: Option<Sound>, frame: &mut StereoFrame) {
+        if self.sound != wanted {
+            (self.sound, self.played) = (wanted, 0);
+        }
+        let Some(sound) = wanted else {
+            return;
+        };
+        let rate = SAMPLE_RATE as f32;
+        for both in frame.as_chunks_mut::<2>().0 {
+            let sample = sound.sample(self.played as f32 / rate);
+            both.iter_mut()
+                .for_each(|it| *it = (*it + sample).clamp(-1., 1.));
+            self.played = (self.played + 1) % (sound.period() * rate) as usize;
         }
     }
 }
@@ -218,7 +281,7 @@ impl<T: ?Sized> Device<T> {
 mod tests {
     use super::*;
     use crate::synthetic::ToneAudio;
-    use beamspeak_voice::{FRAME_SAMPLES, tone};
+    use beamspeak_voice::tone;
     use std::sync::mpsc;
 
     type Samples = Arc<Mutex<Vec<f32>>>;
@@ -249,6 +312,75 @@ mod tests {
         }
     }
 
+    struct Recorder(mpsc::Sender<StereoFrame>, usize);
+    struct Room(mpsc::Sender<StereoFrame>);
+
+    impl Audio for Room {
+        fn microphone(&self) -> Result<Box<dyn Microphone>> {
+            anyhow::bail!("nobody talks")
+        }
+
+        fn speaker(&self) -> Result<Box<dyn Speaker>> {
+            Ok(Box::new(Recorder(self.0.clone(), 3)))
+        }
+    }
+
+    impl Speaker for Recorder {
+        fn wants_frame(&mut self) -> Result<bool> {
+            Ok(self.1 > 0)
+        }
+
+        fn play(&mut self, frame: &StereoFrame) {
+            self.1 -= 1;
+            self.0.send(*frame).unwrap();
+        }
+    }
+
+    #[test]
+    fn calls_sound_in_and_out_of_voice() {
+        let (played, frames) = mpsc::channel();
+        let (send, wanted) = mpsc::channel();
+        let audio = AudioThread {
+            audio: Box::new(Room(played)),
+            gate_db: VoiceGate::DEFAULT_DB,
+            mixer: Arc::default(),
+            wanted,
+            captions: None,
+            report: Box::new(|_| ()),
+        };
+        let thread = std::thread::spawn(move || audio.run());
+        let quiet = Wanted {
+            capture: 0,
+            in_voice: false,
+            muted: true,
+            captions: false,
+            sound: None,
+        };
+        send.send(quiet).unwrap();
+        for (in_voice, sound) in [
+            (false, Some(Sound::Ring)),
+            (true, Some(Sound::Calling)),
+            (true, None),
+        ] {
+            // A new device each time, so that the frames are told apart.
+            send.send(quiet).unwrap();
+            let wanted = Wanted {
+                in_voice,
+                sound,
+                ..quiet
+            };
+            send.send(wanted).unwrap();
+            for _ in 0..3 {
+                let frame = frames.recv_timeout(Duration::from_secs(3)).unwrap();
+                let is_loud = frame.iter().any(|it| it.abs() > 0.03);
+                assert_eq!(is_loud, sound.is_some(), "{in_voice} {sound:?}");
+            }
+        }
+        drop(send);
+        thread.join().unwrap();
+        assert!(frames.try_recv().is_err());
+    }
+
     #[test]
     fn changing_destinations_discards_partial_samples_and_encoder_history() {
         let (open, inputs) = mpsc::channel();
@@ -274,6 +406,7 @@ mod tests {
             in_voice: true,
             muted: false,
             captions: true,
+            sound: None,
         };
         send.send(route(1)).unwrap();
         let old = inputs.recv_timeout(wait).unwrap();

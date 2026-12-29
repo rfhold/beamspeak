@@ -144,3 +144,29 @@ impl Drop for OpenSpeaker {
         self.sound.close_speaker();
     }
 }
+
+/// A WAV file to repeat while someone calls, for phones whose own ringtone
+/// apps cannot play.
+#[uniffi::export]
+pub fn ring_tone() -> Vec<u8> {
+    const RATE: u32 = 24_000;
+    let ring = beamspeak_core::Sound::Ring;
+    let count = (ring.period() * RATE as f32) as u32;
+    let size = 2 * count;
+    let mut wav = Vec::with_capacity(44 + size as usize);
+    wav.extend(b"RIFF");
+    wav.extend((36 + size).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    // Uncompressed, one channel.
+    wav.extend([1u16, 1].map(u16::to_le_bytes).concat());
+    wav.extend([RATE, 2 * RATE].map(u32::to_le_bytes).concat());
+    wav.extend([2u16, 16].map(u16::to_le_bytes).concat());
+    wav.extend(b"data");
+    wav.extend(size.to_le_bytes());
+    for i in 0..count {
+        let sample = ring.sample(i as f32 / RATE as f32) * f32::from(i16::MAX);
+        wav.extend((sample as i16).to_le_bytes());
+    }
+    wav
+}

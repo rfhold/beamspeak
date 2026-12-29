@@ -1,0 +1,52 @@
+[package]
+name = "beamspeak-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+beamspeak-core.workspace = true
+beamspeak-native.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# As in GPUI, without a runtime of its own.
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "screencast"] }
+futures-channel = "0.3"
+futures-executor = "0.3"
+futures-util.workspace = true
+pipewire = "0.10"
+zune-jpeg = "0.5"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+futures-channel = "0.3"
+objc2 = "0.6"
+objc2-av-foundation = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+objc2-foundation = "0.3"
+objc2-screen-capture-kit = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Devices_Enumeration",
+    "Foundation",
+    "Foundation_Collections",
+    "Graphics_Capture",
+    "Graphics_DirectX_Direct3D11",
+    "Graphics_Imaging",
+    "Media_Capture_Frames",
+    "Media_MediaProperties",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+futures-executor = "0.3"

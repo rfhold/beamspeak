@@ -345,6 +345,7 @@ async fn negotiate(
             (transceiver, pc.create_answer())
         }
         Call::Offer => (add(both_ways), pc.create_offer()),
+        Call::Shares => return Err("that is for a `ShareLink`".into()),
     };
     let sender = transceiver.sender();
     frames.attach(&sender, true, false)?;

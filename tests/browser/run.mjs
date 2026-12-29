@@ -29,7 +29,7 @@ function run(program, args) {
 
 const serve = async (...options) => {
   const server = run("target/debug/beamspeak-server", [
-    `127.0.0.1:${PORT}`, "--web-dir", "target/web", "--web-addr", `127.0.0.1:${WEB}`,
+    `127.0.0.1:${PORT}`, "--video-port", "18795", "--web-dir", "target/web", "--web-addr", `127.0.0.1:${WEB}`,
     ...options,
   ]);
   await until("server", () => server.log.includes("web client"));

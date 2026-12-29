@@ -16,10 +16,6 @@ use tokio::time::{sleep, timeout};
 
 /// Holds a burst from everyone at once.
 const UDP_BUFFER: usize = 8 << 20;
-/// Small, as voice that waits here is late already.
-const TCP_BUFFER: usize = 16 << 10;
-/// Packets waiting for one TCP connection. Any more are lost.
-const BACKLOG: usize = 64;
 /// Packets waiting to be taken in, from all TCP connections.
 const ARRIVALS: usize = 1024;
 const MAX_STREAMS: usize = 2000;
@@ -29,6 +25,27 @@ const MAX_STREAMS_PER_IP: usize = 50;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// More than any network carries in one piece.
 const MAX_PACKET: usize = 2048;
+
+/// How much may wait for one TCP connection. Any more is lost.
+#[derive(Debug, Clone, Copy)]
+pub struct Room {
+    packets: usize,
+    /// In bytes, once handed to the system.
+    buffer: usize,
+}
+
+impl Room {
+    /// Small, as voice that waits is late already.
+    pub const VOICE: Self = Self {
+        packets: 64,
+        buffer: 16 << 10,
+    };
+    /// Holds whole pictures.
+    pub const VIDEO: Self = Self {
+        packets: 512,
+        buffer: 128 << 10,
+    };
+}
 
 /// Whom packets come from or go to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -106,12 +123,12 @@ pub type Arrivals = mpsc::Receiver<(SocketAddr, Vec<u8>)>;
 impl Streams {
     /// Accepts connections until the packets that arrive are dropped. Nothing
     /// arrives without a listener.
-    pub fn accept(listener: Option<TcpListener>) -> io::Result<(Arc<Self>, Arrivals)> {
+    pub fn accept(listener: Option<TcpListener>, room: Room) -> io::Result<(Arc<Self>, Arrivals)> {
         let streams = Arc::new(Self::default());
         let (sender, arrivals) = mpsc::channel(ARRIVALS);
         if let Some(listener) = listener {
             let listener = tokio::net::TcpListener::from_std(listener)?;
-            tokio::spawn(Arc::clone(&streams).listen(listener, sender));
+            tokio::spawn(Arc::clone(&streams).listen(listener, room, sender));
         }
         Ok((streams, arrivals))
     }
@@ -128,6 +145,7 @@ impl Streams {
     async fn listen(
         self: Arc<Self>,
         listener: tokio::net::TcpListener,
+        room: Room,
         sender: mpsc::Sender<(SocketAddr, Vec<u8>)>,
     ) {
         loop {
@@ -140,13 +158,13 @@ impl Streams {
                 sleep(Duration::from_millis(100)).await;
                 continue;
             };
-            let Some(outgoing) = self.admit(from) else {
+            let Some(outgoing) = self.admit(from, room.packets) else {
                 continue;
             };
             let (streams, sender) = (Arc::clone(&self), sender.clone());
             tokio::spawn(async move {
                 tokio::select! {
-                    _ = converse(stream, from, outgoing, &sender) => {}
+                    _ = converse(stream, from, room.buffer, outgoing, &sender) => {}
                     () = sender.closed() => {}
                 }
                 streams.0.lock().unwrap().remove(&from);
@@ -154,13 +172,13 @@ impl Streams {
         }
     }
 
-    fn admit(&self, from: SocketAddr) -> Option<mpsc::Receiver<Vec<u8>>> {
+    fn admit(&self, from: SocketAddr, packets: usize) -> Option<mpsc::Receiver<Vec<u8>>> {
         let mut streams = self.0.lock().unwrap();
         let neighbors = streams.keys().filter(|it| it.ip() == from.ip()).count();
         if streams.len() >= MAX_STREAMS || neighbors >= MAX_STREAMS_PER_IP {
             return None;
         }
-        let (sender, outgoing) = mpsc::channel(BACKLOG);
+        let (sender, outgoing) = mpsc::channel(packets);
         streams.insert(from, sender);
         Some(outgoing)
     }
@@ -169,11 +187,12 @@ impl Streams {
 async fn converse(
     stream: TcpStream,
     from: SocketAddr,
+    buffer: usize,
     mut outgoing: mpsc::Receiver<Vec<u8>>,
     arrivals: &mpsc::Sender<(SocketAddr, Vec<u8>)>,
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
-    SockRef::from(&stream).set_send_buffer_size(TCP_BUFFER)?;
+    SockRef::from(&stream).set_send_buffer_size(buffer)?;
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     let read = async {

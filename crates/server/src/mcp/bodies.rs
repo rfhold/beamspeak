@@ -745,7 +745,6 @@ pub fn say(shared: &Shared, principal: &Principal, text: &str) -> Result<Vec<Str
     let near = body.near(shared, &scene).into_iter().map(|(name, _)| name);
     let near = near.collect();
     let utterance_id = now_ms() as u64;
-    let range = shared.config.range();
     let mut hub = shared.hub.lock().unwrap();
     for scope in [CHANNEL].into_iter().chain(body.audible()) {
         let utterance = pb::UtterancePublish {
@@ -755,7 +754,7 @@ pub fn say(shared: &Shared, principal: &Principal, text: &str) -> Result<Vec<Str
             spoken: false,
             caption: None,
         };
-        hub.utter(utterance, &body.tower.member().id, range)?;
+        hub.utter(utterance, &body.tower.member().id)?;
     }
     Ok(near)
 }

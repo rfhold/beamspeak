@@ -73,6 +73,25 @@ message Envelope {
     Discoverable discoverable = 73;
     PeopleSearch people_search = 74;
     PeopleFound people_found = 75;
+    CallRing call_ring = 76;
+    CallDecline call_decline = 77;
+    CallEvent call_event = 78;
+    Mute mute = 79;
+    MuteList mute_list = 80;
+    Allowances allowances = 81;
+    ServerRulesRequest server_rules_request = 82;
+    ServerRules server_rules = 83;
+    FileStart file_start = 84;
+    FileState file_state = 85;
+    FileData file_data = 86;
+    FileRequest file_request = 87;
+    FileDrop file_drop = 88;
+    SharePublish share_publish = 89;
+    ShareStop share_stop = 90;
+    ShareEvent share_event = 91;
+    ShareWatch share_watch = 92;
+    ShareWatchers share_watchers = 93;
+    WakeAddress wake_address = 94;
   }
 }
 
@@ -281,6 +300,58 @@ message DirectCall {
   repeated string talking = 2;
 }
 
+// Has the devices of everyone else in a conversation ring. The sender must be in
+// voice there, which others answer by joining. Leaving takes it back. Agents
+// cannot do this, and do not ring.
+message CallRing {
+  string scope = 1;
+}
+
+// Has the sender's devices stop ringing, without an answer.
+message CallDecline {
+  string scope = 1;
+}
+
+enum CallState {
+  // It rings.
+  CALL_STATE_UNSPECIFIED = 0;
+  // The recipient answered on one of their devices.
+  CALL_STATE_ANSWERED = 1;
+  // The recipient declined. The caller also learns of this, with their handle.
+  CALL_STATE_DECLINED = 2;
+  // The caller left before the recipient answered.
+  CALL_STATE_CANCELLED = 3;
+  // It rang for as long as it may. The caller also learns of this.
+  CALL_STATE_MISSED = 4;
+}
+
+// A call to the recipient rings or no longer does. Sent to all of their
+// connections, and after the DirectList for one that rings already.
+message CallEvent {
+  string scope = 1;
+  // Tells calls in one conversation apart.
+  string call_id = 2;
+  Person from = 3;
+  CallState state = 4;
+  // When it stops by itself, in Unix time in milliseconds.
+  int64 expires_ms = 5;
+  // Who declined, if the recipient is the caller.
+  string declined_by = 6;
+}
+
+// Whether the sender wants to be notified of a conversation or channel. Agents
+// have no notifications.
+message Mute {
+  string scope = 1;
+  bool muted = 2;
+}
+
+// Everything that the recipient muted. Sent after SessionReady, and to all of
+// their connections after a change.
+message MuteList {
+  repeated string scopes = 1;
+}
+
 // Asks for all conversations of the sender. Answered with one DirectList. Later
 // ones follow as they are opened.
 message DirectsRequest {}
@@ -320,6 +391,37 @@ message InvitePolicy {
   Inviting who = 1;
   // Users as in PresenceEvent, for INVITING_SELECTED.
   repeated bytes selected = 2;
+}
+
+enum Allowed {
+  ALLOWED_UNSPECIFIED = 0;
+  ALLOWED_NOBODY = 1;
+  // Not guests of single channels.
+  ALLOWED_MEMBERS = 2;
+  ALLOWED_EVERYONE = 3;
+}
+
+// Asks for the ServerRules, for owners.
+message ServerRulesRequest {}
+
+// What people may do on this server. Owners send it to change that. Files that
+// are there already stay.
+message ServerRules {
+  // Screens, windows and cameras.
+  Allowed sharing = 1;
+  Allowed files = 2;
+  // How much all files may take, in bytes.
+  uint64 file_space = 3;
+  // How much they take now. Ignored on ingest.
+  uint64 file_space_used = 4;
+}
+
+// What the recipient may do. Sent after SessionReady and after changes.
+message Allowances {
+  bool share = 1;
+  bool send_files = 2;
+  // The most bytes that a File may have. Zero if this server keeps none.
+  uint64 max_file_bytes = 3;
 }
 
 // Decides who can let people into the server, for owners.
@@ -480,7 +582,71 @@ message Unsubscribe {
 
 message TextPublish {
   string scope = 1;
+  // May be empty if there are files.
   string text = 2;
+  repeated Attachment files = 3;
+}
+
+// Encrypted by the sender. The server keeps only that, and deletes it with the
+// message that it belongs to.
+message File {
+  // 16 random bytes.
+  bytes id = 1;
+  // 32 random bytes, for this file alone.
+  bytes key = 2;
+  // Before encryption, in bytes.
+  uint64 size = 3;
+}
+
+// Everything here is what the sender says, so clients must not trust it.
+message Attachment {
+  File content = 1;
+  // A small JPEG or PNG picture of it. Absent if there is none.
+  File preview = 2;
+  string name = 3;
+  // Such as "image/png".
+  string media_type = 4;
+  // In pixels, for images and video.
+  uint32 width = 5;
+  uint32 height = 6;
+  // For sound and video.
+  uint32 duration_ms = 7;
+}
+
+// Begins to upload a file for a message in this scope, or goes on after a break.
+// Answered with a FileState.
+message FileStart {
+  string scope = 1;
+  bytes id = 2;
+  // Encrypted, in bytes.
+  uint64 size = 3;
+}
+
+message FileState {
+  bytes id = 1;
+  // How many bytes the server has. The next FileData begins there.
+  uint64 received = 2;
+}
+
+// A piece of an encrypted file, up to 64 KiB. Clients send them in order.
+message FileData {
+  bytes id = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+}
+
+// Asks for one piece of a file that belongs to a message in this scope. Answered
+// with a FileData, which is shorter at the end of the file.
+message FileRequest {
+  string scope = 1;
+  bytes id = 2;
+  uint64 offset = 3;
+}
+
+// Deletes an upload that no message has yet. The server does that by itself
+// after an hour.
+message FileDrop {
+  bytes id = 1;
 }
 
 // Signed by device. Sent to the account service alone. Publish unused HPKE
@@ -587,6 +753,12 @@ message WrappedKey {
   bytes sealed = 3;
 }
 
+// What is encrypted in a SealedText whose format is 1.
+message Letter {
+  string text = 1;
+  repeated Attachment files = 2;
+}
+
 message SealedText {
   string scope = 1;
   bytes device = 2;
@@ -599,6 +771,10 @@ message SealedText {
   bytes signature = 9;
   // Shared by every copy. Zero for memory only, UINT64_MAX for no expiry.
   uint64 archive_until_ms = 10;
+  // The ids of all files in the Letter, which the server deletes with it.
+  repeated bytes files = 11;
+  // Zero for plain text, as before version 7. One for a Letter.
+  uint32 format = 12;
 }
 
 message TextEvent {
@@ -624,6 +800,9 @@ message TextEvent {
   // this to everyone who may have it.
   bool erased = 12;
   SealedText sealed = 13;
+  repeated Attachment files = 14;
+  // Nobody wrote this. The user called here, and the recipient did not answer.
+  bool missed_call = 15;
 }
 
 // Erases a message that a scope keeps, which the sender must be in: their own,
@@ -664,6 +843,8 @@ message Report {
   string text = 4;
   // What is wrong with it, in the sender's words. May be empty.
   string reason = 5;
+  // The files of an encrypted message, so that the owners can look at them.
+  repeated Attachment files = 6;
 }
 
 // Decides which messages a scope keeps, for owners of the server, or for those
@@ -759,6 +940,9 @@ message VoiceShare {
   uint64 epoch = 4;
   bytes sealed = 5;
   bytes signature = 6;
+  // For this share, whose secret goes only to those who watch it. Zero for
+  // voice.
+  uint32 video_id = 7;
 }
 
 // A sender can serve a crowd without starving other control traffic.
@@ -771,6 +955,8 @@ message VoiceShares {
 message MediaSecrets {
   bytes audio = 1;
   bytes captions = 2;
+  // Alone, for a VoiceShare with a video_id.
+  bytes video = 3;
 }
 
 // May be repeated with the same stream to change the volume.
@@ -799,6 +985,64 @@ message VoiceEvent {
   bool muted = 7;
 }
 
+enum ShareKind {
+  SHARE_KIND_UNSPECIFIED = 0;
+  SHARE_KIND_SCREEN = 1;
+  SHARE_KIND_WINDOW = 2;
+  SHARE_KIND_CAMERA = 3;
+}
+
+// Offers others in a scope to watch something. The sender must be in voice
+// there. Ends with their voice.
+message SharePublish {
+  string scope = 1;
+  // Chosen by the sender. The same again changes nothing.
+  string share_id = 2;
+  ShareKind kind = 3;
+  // Whether it has a sound of its own.
+  bool sound = 4;
+  // Which tracks of the sender's second connection to the relay carry it. That
+  // connection offers, for place 0 and then 1: the full video, the small one
+  // and the sound, and then what it receives. Only one share can be in a place.
+  uint32 place = 5;
+}
+
+message ShareStop {
+  string share_id = 1;
+}
+
+// Someone shares something, or no longer does. Also sent to the one who shares.
+message ShareEvent {
+  string scope = 1;
+  string participant_id = 2;
+  string share_id = 3;
+  bool active = 4;
+  ShareKind kind = 5;
+  bool sound = 6;
+  // Marks its packets from the relay, as their only CSRC.
+  uint32 video_id = 7;
+}
+
+enum ShareSize {
+  // Does not watch.
+  SHARE_SIZE_UNSPECIFIED = 0;
+  SHARE_SIZE_SMALL = 1;
+  SHARE_SIZE_FULL = 2;
+}
+
+// Whether the sender watches a share, which they must be able to hear.
+message ShareWatch {
+  uint32 video_id = 1;
+  ShareSize size = 2;
+}
+
+// Everyone who watches a share now, for the one who shares it. Whoever is no
+// longer among them must not get the next secret.
+message ShareWatchers {
+  uint32 video_id = 1;
+  repeated string participant_ids = 2;
+}
+
 message RtcSignal {
   oneof signal {
     string offer_sdp = 1;
@@ -810,6 +1054,9 @@ message RtcSignal {
   string to_participant_id = 4;
   // Stamped by the server; ignored on ingest. Empty for its voice relay.
   string from_participant_id = 5;
+  // For the second connection to the relay, which carries shares and never
+  // voice.
+  bool video = 6;
 }
 
 message IceCandidate {
@@ -907,4 +1154,86 @@ message SealedCaption {
   uint64 sequence = 1;
   bytes ciphertext = 2;
   bytes signature = 3;
+}
+
+// Lets this server wake one of the sender's phones through the account service.
+// Replaces the one before from the same device.
+message WakeAddress {
+  // From a PushAnswer. Empty to stop.
+  string address = 1;
+  // The HPKE public key that only this phone can open WakeNews with.
+  bytes key = 2;
+}
+
+enum WakeKind {
+  WAKE_KIND_UNSPECIFIED = 0;
+  WAKE_KIND_MESSAGE = 1;
+  WAKE_KIND_CALL = 2;
+  WAKE_KIND_CALL_ENDED = 3;
+}
+
+// Sent by a server to the account service alone, which passes it on to Apple or
+// Google. All of them have the same size.
+message Wake {
+  string address = 1;
+  WakeKind kind = 2;
+  // A WakeNews, with padding, for the key in the WakeAddress.
+  bytes sealed = 3;
+  // As in DirectConsent. Without it, the account service turns down calls.
+  bytes consent = 4;
+}
+
+// Never holds what someone wrote.
+message WakeNews {
+  // As in AuthProof.
+  string server = 1;
+  string scope = 2;
+  // Who wrote or called, as in Person.
+  string handle = 3;
+  int64 time_ms = 4;
+  // As in CallEvent. Empty for messages.
+  string call_id = 5;
+  WakeKind kind = 6;
+}
+
+enum PushService {
+  PUSH_SERVICE_UNSPECIFIED = 0;
+  PUSH_SERVICE_APPLE = 1;
+  // For apps from Xcode.
+  PUSH_SERVICE_APPLE_SANDBOX = 2;
+  PUSH_SERVICE_GOOGLE = 3;
+}
+
+message PushToken {
+  PushService service = 1;
+  string token = 2;
+  // Apple has another one for calls.
+  string call_token = 3;
+}
+
+// Signed by device. Sent to the account service alone. Answered with a
+// PushAnswer.
+message PushRequest {
+  bytes device = 1;
+  bytes account = 2;
+  bytes issuer = 3;
+  uint64 time_ms = 4;
+  bytes nonce = 5;
+  bytes signature = 6;
+  oneof action {
+    // Lets the service wake this device from now on.
+    PushToken register = 10;
+    // Forgets the token and all addresses.
+    bool stop = 11;
+    // Asks for the address for one server, as in AuthProof. A new one replaces
+    // the one before.
+    string address_for = 12;
+    // Makes that server's address worthless.
+    string revoke_for = 13;
+  }
+}
+
+message PushAnswer {
+  // For a WakeAddress.
+  string address = 1;
 }

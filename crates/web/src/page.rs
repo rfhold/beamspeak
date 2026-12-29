@@ -5,9 +5,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use beamspeak_browser::{Standing, default_server, window};
 use beamspeak_core::{
-    ChannelAccess, Chat, Contact, Contacts, Earlier, Entry, Erase, Inviting, Keep, Limit,
-    LinkPhase, MAX_TEXT_BYTES, Member, NAME_DOTS, OpenInvite, Person, Relation, Roster, State,
-    Status, clean_alias, hex, is_direct, name_dots, name_hue, parse_hex, parse_server,
+    Allowed, Attachment, ChannelAccess, Chat, Contact, Contacts, Earlier, Entry, Erase, Inviting,
+    Keep, Limit, LinkPhase, MAX_TEXT_BYTES, Member, NAME_DOTS, NewFile, OpenInvite, Person,
+    Relation, Ring, Roster, State, Status, clean_alias, file_size, hex, is_direct, name_dots,
+    name_hue, parse_hex, parse_server,
 };
 use beamspeak_tower::{Layout, Site};
 use wasm_bindgen::prelude::*;
@@ -17,6 +18,7 @@ use web_sys::{
 
 use crate::actions::{self, Action};
 use crate::dom::{create, document, get, listen, part, set, set_text};
+use crate::files::{self, Attached};
 use crate::{markdown, mention, menu};
 
 const MAX_ROWS: u32 = 10_000;
@@ -52,12 +54,15 @@ pub struct Page {
     roster: Option<Listed>,
     /// What the page with contacts shows.
     book: Option<(Contacts, Blocked, Option<Vec<Contact>>)>,
+    /// The calls on display, and whether the user talks to someone else.
+    calls: (Vec<Ring>, bool),
     /// What is shown now. Absent until the user connects.
     state: Option<State>,
     /// The same for where the user is in voice.
     voice: Option<State>,
     /// The private conversation that takes the place of the channel, if any.
     phone: Option<State>,
+    pub attached: Attached,
 }
 
 /// What the page about a channel or server lists, and its name.
@@ -101,6 +106,7 @@ pub struct Matter {
     pub user: [u8; 32],
     pub number: u64,
     pub text: String,
+    pub files: Vec<Attachment>,
 }
 
 /// What was said in one channel.
@@ -145,9 +151,11 @@ impl Page {
             managed: String::new(),
             roster: None,
             book: None,
+            calls: Default::default(),
             state: None,
             voice: None,
             phone: None,
+            attached: Attached::default(),
         }
     }
 
@@ -203,6 +211,11 @@ impl Page {
     /// Whether that is a private conversation.
     pub fn is_private(&self) -> bool {
         self.phone.is_some()
+    }
+
+    /// The channel or conversation in view.
+    pub fn channel(&self) -> String {
+        self.chat().map(|it| it.channel.clone()).unwrap_or_default()
     }
 
     /// The server in view.
@@ -453,6 +466,8 @@ impl Page {
         self.show_people(chat);
         self.show_controls(state, voice);
         show_call(state, voice, phone);
+        self.show_silence();
+        self.show_calls(voice);
         self.show_managing(state);
         show_preview(state);
         let manages = phone.is_none() && self.may_manage(state, &state.channel);
@@ -464,7 +479,66 @@ impl Page {
         self.show_contacts(state);
         self.show_roster(state);
         show_captions(chat);
+        files::show_sending(&chat.sending);
         self.check_message();
+    }
+
+    /// The channel or conversation in view, and whether the user silenced it.
+    /// Only people with a name can.
+    pub fn silenced(&self) -> Option<(String, bool)> {
+        let state = self.state.as_ref()?;
+        let scope = &self.chat()?.channel;
+        let can = state.has_directs && !scope.is_empty();
+        can.then(|| (scope.clone(), state.silenced.contains(scope)))
+    }
+
+    fn show_silence(&self) {
+        let silenced = self.silenced();
+        let button = get::<HtmlButtonElement>("silence");
+        button.set_hidden(silenced.is_none());
+        let (icon, label) = match silenced {
+            Some((_, true)) => ("bell-off", "Turn notifications on here"),
+            _ => ("bell", "Turn notifications off here"),
+        };
+        if button.title() != label {
+            set(&button, "title", label);
+            set(&button, "aria-label", label);
+            button.set_text_content(None);
+            append(&button, &create("i", &format!("icon {icon}")));
+        }
+    }
+
+    /// Those that the user can answer, whatever else is in view.
+    fn show_calls(&mut self, voice: &State) {
+        let calls = (voice.ringing.clone(), voice.in_voice);
+        if self.calls == calls {
+            return;
+        }
+        let list = get::<HtmlElement>("calls");
+        list.set_hidden(calls.0.is_empty());
+        list.set_text_content(None);
+        for ring in &calls.0 {
+            let row = create("div", "");
+            append(&row, &person_dots(&ring.from));
+            let words = create("p", "");
+            append(&words, &labelled("strong", "", &ring.title()));
+            if voice.in_voice {
+                let note = "If you answer, you leave the voice that you are in";
+                append(&words, &labelled("small", "", note));
+            }
+            append(&row, &words);
+            for (class, icon, label) in [("", "hang-up", "Decline"), ("primary", "call", "Answer")]
+            {
+                let button = create("button", "");
+                label_button(button.unchecked_ref(), class, icon, label);
+                set(&button, "data-server", &ring.server);
+                set(&button, "data-scope", &ring.scope);
+                set(&button, "data-action", label);
+                append(&row, &button);
+            }
+            append(&list, &row);
+        }
+        self.calls = calls;
     }
 
     fn show_place(&mut self, state: &State) {
@@ -805,6 +879,7 @@ impl Page {
             let choices = choices.map(|it| (it.label().to_string(), it.label().to_string()));
             menu::fill("inviting", &choices, inviting.label());
         }
+        show_rules(state.rules.filter(|_| is_server && current.is_some()));
         let granted = listed.is_some_and(|it| it.granted);
         get::<HtmlElement>("give-up").set_hidden(!granted);
         get::<HtmlElement>("delete-channel").set_hidden(is_server || !state.is_owner);
@@ -1003,6 +1078,10 @@ impl Page {
         } else {
             label_button(&mute, "", "mic", "Mute");
         }
+        let may_share = voice.in_voice && voice.can_share;
+        let has_screens = beamspeak_browser::can_share_screens();
+        get::<HtmlElement>("share").set_hidden(!may_share || !has_screens);
+        get::<HtmlElement>("camera").set_hidden(!may_share);
         let choice = voice.in_voice && menu::count("microphone") > 1;
         get::<HtmlElement>("microphone").set_hidden(!choice);
     }
@@ -1052,6 +1131,7 @@ impl Page {
             user: [0; 32],
             number: 0,
             text: String::new(),
+            files: Vec::new(),
         };
         let mut offered = Vec::new();
         if let Some(user) = button.get_attribute("data-user") {
@@ -1067,15 +1147,22 @@ impl Page {
                 text,
                 number,
                 user,
+                files,
                 ..
             } = entry
             {
+                matter.files.clone_from(files);
                 matter.name.clone_from(name);
                 matter.text.clone_from(text);
                 matter.number = *number;
                 matter.user = *user;
             }
-            offered.push(Action::Copy);
+            if !matter.text.is_empty() {
+                offered.push(Action::Copy);
+            }
+            if !matter.files.is_empty() {
+                offered.push(Action::Save);
+            }
             if chat.may_erase(entry) {
                 offered.push(Action::Delete);
             }
@@ -1100,6 +1187,19 @@ impl Page {
         }
         self.matter = Some(matter);
         actions::open(button, &offered);
+    }
+
+    /// The file of a message that this element belongs to.
+    pub fn file_of(&self, element: &Element) -> Option<Attachment> {
+        let id = element.closest("[data-file]").ok()??;
+        let id = id.get_attribute("data-file")?;
+        let mut logs = self.logs.values();
+        let log = logs.find(|it| it.scroller.contains(Some(element)))?;
+        let Entry::Message { files, .. } = log.entry_of(element)? else {
+            return None;
+        };
+        let file = files.iter().find(|it| hex(&it.content.id) == id);
+        file.cloned()
     }
 
     pub fn matter(&self) -> Option<Matter> {
@@ -1145,23 +1245,43 @@ impl Page {
             set_text(&hint, "Markdown works. Shift+Enter starts a new line.");
         }
         let online = self.chat().is_some_and(State::is_online);
-        let ready = length > 0 && excess == 0 && online && closed.is_none();
+        let may_attach = self.chat().is_some_and(|it| it.file_limit > 0) && closed.is_none();
+        get::<HtmlElement>("attach").set_hidden(!may_attach);
+        let has_content = length > 0 || !self.attached.is_empty();
+        let fits = excess == 0 && self.attached.is_ready();
+        let ready = has_content && fits && online && closed.is_none();
         get::<HtmlButtonElement>("send").set_disabled(!ready);
         ready
     }
 
     /// The message the user wrote, if it can be sent, leaving room for the
     /// next. What cannot be sent stays, so that it can be sent later.
-    pub fn take_message(&self) -> Option<String> {
+    pub fn take_message(&mut self) -> Option<(String, Vec<NewFile>)> {
         if !self.check_message() {
             return None;
         }
         let input = get::<HtmlTextAreaElement>("text");
         let text = input.value().trim().to_string();
         input.set_value("");
+        let files = self.attached.take();
+        attach_problem("");
         self.check_message();
         self.scroll_to_latest();
-        Some(text)
+        Some((text, files))
+    }
+
+    /// Announces a file that the user wants to send, or tells why they cannot.
+    /// Its content follows.
+    pub fn attach(&mut self, name: &str, size: u64) -> Option<u32> {
+        let checked = self.chat()?.check_file(name, size);
+        let added = checked.and_then(|()| self.attached.add(name, size));
+        self.check_message();
+        added.map_err(|why| attach_problem(&why)).ok()
+    }
+
+    /// Whether the user can write something now.
+    pub fn is_writing(&self) -> bool {
+        self.in_view() == View::Chat
     }
 
     pub fn scroll_to_latest(&self) {
@@ -1305,14 +1425,15 @@ fn show_keep(keep: Option<Keep>) {
 }
 
 fn row(entry: &Entry, heading: bool) -> Element {
-    let (name, text, timestamp_ms, mentions) = match entry {
+    let (name, text, timestamp_ms, mentions, files) = match entry {
         Entry::Message {
             name,
             text,
             timestamp_ms,
             mentions,
+            files,
             ..
-        } => (name, text, *timestamp_ms, mentions.as_deref()),
+        } => (name, text, *timestamp_ms, mentions.as_deref(), files),
         Entry::Notice(text) => {
             let row = create("div", "row");
             append(&row, &labelled("p", "notice", text));
@@ -1332,12 +1453,32 @@ fn row(entry: &Entry, heading: bool) -> Element {
     if mentions.is_some() {
         let _ = row.class_list().add_1("called");
     }
-    append(&row, &markdown::draw(text, mentions));
+    if entry.is_missed_call() {
+        let note = create("p", "missed");
+        append(&note, &create("i", "icon hang-up"));
+        append(&note, &labelled("span", "", text));
+        append(&row, &note);
+    } else if !text.is_empty() {
+        append(&row, &markdown::draw(text, mentions));
+    }
+    if !files.is_empty() {
+        append(&row, &files::draw(files));
+    }
     append(
         &row,
         &actions::button(&format!("Options for what {name} wrote")),
     );
     row
+}
+
+/// Tells why nothing is shared.
+pub fn share_problem(why: &str) {
+    set_text(&get("share-problem"), why);
+}
+
+/// Tells why a file cannot go along.
+pub fn attach_problem(why: &str) {
+    set_text(&get("attach-problem"), why);
 }
 
 /// Names the channel or conversation in view.
@@ -1362,8 +1503,8 @@ fn show_call(state: &State, voice: &State, phone: Option<&State>) {
     };
     button.set_disabled(!phone.in_voice && !phone.is_online());
     let direct = state.directs.get(&phone.channel);
-    let ringing = direct.is_some_and(|it| !it.talking.is_empty());
-    match (phone.in_voice, ringing) {
+    let goes_on = direct.is_some_and(|it| !it.talking.is_empty());
+    match (phone.in_voice, goes_on) {
         (true, _) => label_button(&button, "danger", "hang-up", "Hang up"),
         (false, true) => label_button(&button, "primary", "call", "Join call"),
         (false, false) => label_button(&button, "", "call", "Call"),
@@ -1371,6 +1512,27 @@ fn show_call(state: &State, voice: &State, phone: Option<&State>) {
     let moves = voice.in_voice && !phone.in_voice;
     let hint = if moves { "Moves your voice here" } else { "F2" };
     set(&button, "title", hint);
+}
+
+/// What people may do on the whole server, for its owners.
+fn show_rules(rules: Option<beamspeak_core::Rules>) {
+    for id in ["files-rule", "sharing-rule", "space-rule"] {
+        get::<HtmlElement>(id).set_hidden(rules.is_none());
+    }
+    let Some(rules) = rules else {
+        return;
+    };
+    let choices = Allowed::CHOICES.map(|it| (it.label().to_string(), it.label().to_string()));
+    menu::fill("files", &choices, rules.files.label());
+    menu::fill("sharing", &choices, rules.sharing.label());
+    let spaces = rules.spaces().into_iter();
+    let spaces: Vec<_> = spaces.map(|(it, label)| (label, it.to_string())).collect();
+    menu::fill("space", &spaces, &rules.file_space.to_string());
+    let used = format!(
+        "{} used. Once it is full, nobody can send more.",
+        file_size(rules.file_space_used)
+    );
+    set_text(&get("space-note"), &used);
 }
 
 /// What an invite to a channel leads to.

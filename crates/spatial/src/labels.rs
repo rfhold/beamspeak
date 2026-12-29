@@ -8,6 +8,7 @@ use bevy::ui::UiSystems;
 
 use crate::hud::show_dots;
 use crate::look::{FAILED, Fonts, MUTED, PANEL, RAISED, SYSTEM, TEXT, name_color};
+use crate::screens::Screens;
 use crate::world::{Person, Player, in_earshot};
 
 /// Text on screen keeps its shape, so signs change size only in steps.
@@ -334,7 +335,7 @@ fn show_remarks(
 }
 
 /// Whether a floor or ceiling is in the way.
-fn is_behind_floor(eye: Vec3, at: Vec3) -> bool {
+pub fn is_behind_floor(eye: Vec3, at: Vec3) -> bool {
     // There is none around the lift.
     if at.x.abs() < LIFT_EDGE {
         return false;
@@ -357,6 +358,7 @@ fn place(
     )>,
     mut fonts: Query<&mut TextFont>,
     people: Query<&Person>,
+    screens: Query<&Screens>,
 ) {
     // Each with the height of what is there.
     let mut names: Vec<(Vec2, f32)> = Vec::new();
@@ -369,7 +371,10 @@ fn place(
             commands.entity(label).despawn();
             continue;
         };
-        let at = target.translation() + Vec3::Y * follows.above;
+        let above = screens
+            .get(follows.target)
+            .map_or(Vec2::ZERO, |it| it.above);
+        let at = target.translation() + Vec3::Y * follows.above + above.extend(0.0);
         let mut place = camera.world_to_viewport(eye, at).ok();
         if !follows.stays_visible && is_behind_floor(eye.translation(), at) {
             place = None;

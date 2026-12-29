@@ -39,10 +39,12 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSApplicationCategoryType: public.app-category.social-networking
+        NSCameraUsageDescription: So that others in voice see what your camera does, once you share it.
         NSMicrophoneUsageDescription: So that others hear you when you join voice.
+        NSPhotoLibraryAddUsageDescription: So that you can save pictures and videos from messages.
         NSSpeechRecognitionUsageDescription: So that this device can write down what you say, if you turn on captions. Your voice is not sent to Apple.
         UIAppFonts: [NotoSans-Regular.ttf, NotoSans-Medium.ttf, NotoSans-Bold.ttf]
-        UIBackgroundModes: [audio]
+        UIBackgroundModes: [audio, screen-capture]
         UILaunchScreen:
           UIColorName: Launch
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]

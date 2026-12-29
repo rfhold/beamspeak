@@ -118,6 +118,15 @@ a:hover { color: var(--bright); }
 .icon.hang-up { --icon: url(icons/phone-off.svg); }
 .icon.message { --icon: url(icons/message-circle.svg); }
 .icon.call { --icon: url(icons/phone.svg); }
+.icon.bell { --icon: url(icons/bell.svg); }
+.icon.bell-off { --icon: url(icons/bell-off.svg); }
+.icon.paperclip { --icon: url(icons/paperclip.svg); }
+.icon.file { --icon: url(icons/file.svg); }
+.icon.download { --icon: url(icons/download.svg); }
+.icon.play { --icon: url(icons/play.svg); }
+.icon.screen { --icon: url(icons/monitor-up.svg); }
+.icon.camera { --icon: url(icons/video.svg); }
+.icon.maximize { --icon: url(icons/maximize.svg); }
 .icon.failed { --icon: url(icons/triangle-alert.svg); color: var(--failed); }
 
 /* Dots: the name, and a field that lights up where you are. */
@@ -242,7 +251,35 @@ i.busy::after { content: none; }
 /* Whatever takes the place of the chat. */
 #stage { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 #stage > main { min-height: 0; }
+#calls > div { display: flex; align-items: center; gap: 0.75rem; padding: 0.6rem 1.25rem; background: rgb(from var(--you) r g b / 0.1); border-bottom: 1px solid var(--border); }
+#calls p { flex: 1; min-width: 0; }
+#calls strong, #calls small { display: block; overflow: hidden; text-overflow: ellipsis; }
+#calls small { color: var(--muted); }
+#calls button { flex: none; }
+#calls .icon { color: inherit; }
 #tip { flex: none; padding: 0.5rem 1.25rem; font-size: 0.875rem; color: var(--bright); background: rgb(from var(--system) r g b / 0.1); border-bottom: 1px solid var(--border); }
+#share-problem { flex: none; padding: 0.5rem 1.25rem; font-size: 0.875rem; color: var(--failed); border-bottom: 1px solid var(--border); }
+#share-problem:empty { display: none; }
+
+/* The large ones share the width, and the others follow below. */
+#shares { flex: none; max-height: 65%; overflow-y: auto; display: flex; flex-wrap: wrap; gap: 0.5rem; padding: 0.5rem 1.25rem; border-bottom: 1px solid var(--border); }
+#shares article { position: relative; min-width: 0; overflow: hidden; background: var(--plate); border: 1px solid var(--line); border-radius: 12px; }
+#shares .full { flex: 1 0 min(28rem, 100%); order: -1; }
+#shares .offer { flex: 1 1 100%; }
+#shares :is(.small, .own) { width: 15rem; max-width: 100%; }
+#shares video { display: block; width: 100%; background: #000; object-fit: contain; }
+#shares video[hidden] { display: none; }
+#shares .full video { max-height: 40dvh; }
+#shares :is(.small, .own) video { aspect-ratio: 16 / 9; }
+#shares [data-action="watch"] { cursor: pointer; }
+#shares footer { display: flex; align-items: center; gap: 0.5rem; padding: 0.4rem 0.4rem 0.4rem 0.7rem; }
+#shares footer > .icon { color: var(--muted); }
+#shares footer > div { flex: 1; min-width: 0; font-size: 0.875rem; }
+#shares :is(strong, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#shares strong { font-weight: 500; }
+#shares small { font-size: 0.75rem; color: var(--muted); }
+#shares small:empty { display: none; }
+#shares button { flex: none; }
 .managed { flex: 1; min-width: 0; display: flex; flex-direction: column; outline: 0; }
 .managed header { gap: 0.5rem; padding: 0 1.25rem; }
 .managed h1 { flex: 1; font-size: 1.125rem; }
@@ -275,7 +312,7 @@ i.busy::after { content: none; }
 .managed li button:has(.icon) { width: 2rem; padding: 0; }
 .plate { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; }
 .managed li { display: flex; align-items: center; gap: 0.75rem; padding: 0.6rem 0.75rem 0.6rem 1rem; }
-.managed li + li { border-top: 1px solid var(--border); }
+.managed li:not([hidden]) ~ li { border-top: 1px solid var(--border); }
 .managed li div { flex: 1; min-width: 0; }
 .managed li :is(strong, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .managed li small { font-size: 0.75rem; color: var(--muted); }
@@ -295,6 +332,7 @@ i.busy::after { content: none; }
 #controls .buttons { flex-wrap: wrap; }
 #controls .buttons button { flex: 1; }
 #controls #talk-here { flex-basis: 100%; }
+#controls :is(#share, #camera) { flex-basis: 40%; }
 
 #chat { flex: 1; min-width: 0; position: relative; display: flex; flex-direction: column; }
 #chat header { gap: 0.5rem; padding: 0 1.25rem; }
@@ -305,6 +343,7 @@ i.busy::after { content: none; }
 #keep { flex: none; }
 #keep button { min-width: 10.5rem; }
 #call { flex: none; }
+#silence { flex: none; }
 #call .icon { color: inherit; }
 /* It is at the bottom. */
 #microphone { min-width: 0; }
@@ -356,6 +395,8 @@ i.busy::after { content: none; }
 .author strong { color: hsl(var(--hue, 0) 50% 75%); }
 .author time { font-size: 0.75rem; color: var(--muted); }
 .notice::before { content: ""; display: inline-block; width: 5px; height: 5px; margin-right: 0.5rem; vertical-align: 2px; border-radius: 50%; background: var(--system); }
+.missed { grid-column: 2; display: flex; align-items: center; gap: 0.5rem; }
+.missed .icon { color: var(--failed); }
 .notice { grid-column: 2; padding: 0.15rem 0; font-size: 0.875rem; color: var(--muted); }
 
 .body { unicode-bidi: isolate; line-height: 1.45; }
@@ -390,6 +431,33 @@ i.busy::after { content: none; }
 .body .image { color: var(--muted); }
 .body .image::before { content: "\1f5bc\fe0e  "; }
 
+/* Files in messages. A picture has its place before it is there. */
+.files { grid-column: 2; min-width: 0; display: flex; flex-wrap: wrap; align-items: start; gap: 0.5rem; padding: 0.2rem 0; }
+.files figure { max-width: 100%; margin: 0; display: grid; gap: 0.35rem; }
+.picture { position: relative; display: grid; place-items: center; max-width: 100%; height: auto; padding: 0; overflow: hidden; background: var(--plate); border-radius: 10px; }
+.picture img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.picture.gone::after { content: "Not available any more"; }
+.picture.huge::after { content: "Too large to show"; }
+.picture:is(.gone, .huge)::after { padding: 0 0.5rem; font-size: 0.75rem; color: var(--muted); white-space: normal; }
+.picture > .icon { position: relative; width: 3rem; height: 3rem; padding: 0.9rem; background: var(--bright) content-box; mask: none; }
+.picture > .play { background: rgb(0 0 0 / 0.65); border-radius: 50%; }
+.picture > .play::after { content: ""; display: block; width: 100%; height: 100%; background: #fff; mask: var(--icon) center / contain no-repeat; }
+.files :is(video, audio) { display: block; max-width: min(400px, 100%); max-height: 300px; border-radius: 10px; }
+.card { display: flex; align-items: center; gap: 0.6rem; width: min(20rem, 100%); padding: 0.5rem 0.5rem 0.5rem 0.75rem; background: var(--plate); border: 1px solid var(--line); border-radius: 12px; }
+.card > div, .files-out li > div { flex: 1; min-width: 0; }
+.card > .icon { color: var(--muted); }
+.card > button { flex: none; width: 2rem; padding: 0; }
+.card :is(strong, small), .files-out :is(strong, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card small, .files-out small { font-size: 0.75rem; color: var(--muted); }
+
+#viewer { width: 100vw; height: 100dvh; max-width: none; max-height: none; margin: 0; padding: 0; background: #000; color: inherit; border: 0; }
+#viewer[open] { display: flex; flex-direction: column; }
+#viewer img { flex: 1; min-height: 0; width: 100%; object-fit: scale-down; }
+#viewer footer { flex: none; display: flex; align-items: center; gap: 0.5rem; padding: 0.6rem 1.25rem; border-top: 1px solid var(--border); }
+#viewer footer div { flex: 1; min-width: 0; }
+#viewer :is(strong, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#viewer small { color: var(--muted); }
+
 #logs .earlier { flex: none; align-self: center; margin: 0.75rem; }
 /* Nothing to see unless it takes a while. */
 #logs .earlier.first { opacity: 0; animation: late 0.2s 0.5s forwards; }
@@ -403,7 +471,7 @@ i.busy::after { content: none; }
 #captions p:last-child { margin-bottom: 0.5rem; padding-bottom: 6px; border-radius: 0 0 10px 10px; }
 #captions p:only-child { border-radius: 10px; }
 #captions strong { color: hsl(var(--hue, 0) 50% 75%); }
-#composer { position: relative; flex: none; display: grid; grid-template-columns: 1fr auto; align-items: end; gap: 6px 0.5rem; padding: 3px 1.25rem 0.75rem; }
+#composer { position: relative; flex: none; display: flex; flex-wrap: wrap; align-items: end; gap: 6px 0.5rem; padding: 3px 1.25rem 0.75rem; }
 #mentions { position: absolute; z-index: 10; bottom: calc(100% + 1px); left: 1.25rem; width: min(22rem, 100% - 2.5rem); padding: 4px; background: var(--plate); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 8px 24px #000; font-size: 0.875rem; }
 #mentions li { display: flex; align-items: center; gap: 0.6rem; padding: 0.25rem 0.5rem; border-radius: 8px; cursor: pointer; }
 #mentions li:hover { background: var(--hover); }
@@ -412,9 +480,21 @@ i.busy::after { content: none; }
 #mentions :is(strong, small) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #mentions small { flex: none; max-width: 40%; margin-left: auto; font-size: 0.75rem; color: var(--muted); }
 /* Grows to eight lines, then scrolls. */
-#text { display: block; field-sizing: content; max-height: calc(10rem + 18px); padding: 8px 10px; resize: none; }
-#send { width: calc(1.25rem + 18px); height: calc(1.25rem + 18px); padding: 0; }
-#hint { grid-column: 1 / -1; font-size: 0.75rem; color: var(--muted); }
+#text { flex: 1 1 0; min-width: 0; field-sizing: content; max-height: calc(10rem + 18px); padding: 8px 10px; resize: none; }
+#send, #attach { flex: none; width: calc(1.25rem + 18px); height: calc(1.25rem + 18px); padding: 0; }
+#hint, #attach-problem, .files-out { flex: 1 0 100%; }
+#attach { color: var(--muted); }
+#attach-problem { font-size: 0.75rem; color: var(--failed); }
+#attach-problem:empty { display: none; }
+.files-out { display: flex; flex-wrap: wrap; gap: 0.5rem; font-size: 0.875rem; }
+.files-out li { display: flex; align-items: center; gap: 0.6rem; max-width: 100%; padding: 0.35rem 0.35rem 0.35rem 0.6rem; background: var(--plate); border: 1px solid var(--line); border-radius: 12px; }
+#attached li { width: min(15rem, 100%); }
+.files-out span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.files-out img { width: 2.25rem; height: 2.25rem; object-fit: cover; border-radius: 6px; }
+.files-out .progress { flex: none; margin: 0; }
+/* Wherever files are dropped, they go into the message. */
+.dropping #composer { outline: 2px dashed var(--system); outline-offset: -4px; border-radius: 12px; }
+#hint { font-size: 0.75rem; color: var(--muted); }
 #hint.wrong { color: var(--failed); }
 
 .unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
@@ -445,7 +525,7 @@ i.busy::after { content: none; }
   .managed li div { flex-basis: 60%; }
   #return { grid-column: 1 / -1; }
   #chat header { height: auto; justify-content: end; padding: 0.4rem 1rem; }
-  #chat header > :not(#keep, #kept, #call, #access, #close-channel) { display: none; }
+  #chat header > :not(#keep, #kept, #call, #silence, #access, #close-channel) { display: none; }
   /* The strips mark the channel in view, but a conversation may be out of sight there. */
   #chat header:has(> .message) { display: flex; flex-wrap: wrap; }
   #chat header:has(> .message) > :is(#kind, #title, #count) { display: block; }
@@ -453,6 +533,9 @@ i.busy::after { content: none; }
   #managing { order: 4; display: flex; background: var(--panel); }
   #controls { order: 4; grid-template-columns: 1fr auto; align-items: center; padding-block: 0.5rem; background: var(--panel); }
   #microphone { grid-row: 2; grid-column: 1 / -1; }
+  /* Four of them need the whole width. */
+  #controls:has(#camera:not([hidden])) .buttons { grid-row: 3; grid-column: 1 / -1; }
+  #controls :is(#share, #camera) { flex-basis: auto; }
 }
 
 /* A new version of the client: how far it is, as a row of dots, then the offer to use it. */

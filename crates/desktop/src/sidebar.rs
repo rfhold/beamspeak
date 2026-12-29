@@ -95,7 +95,7 @@ impl BeamSpeak {
                     .icon(Glyph::Leave)
                     .tooltip("Leave this server")
                     .accessibility_label("Leave this server")
-                    .on_click(cx.listener(|this, _, window, cx| this.disconnect(window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.disconnect(Some(window), cx))),
             )
     }
 
@@ -141,7 +141,7 @@ impl BeamSpeak {
             .child(contacts)
             .children(channels)
             .children(may_enter.then(|| {
-                Input::new(&self.new_channel)
+                Input::new(&self.inputs.new_channel)
                     .aria_label("Join a channel")
                     .appearance(false)
                     .prefix(Icon::new(Glyph::Plus).small().text_color(muted))
@@ -185,7 +185,7 @@ impl BeamSpeak {
         let section = v_flex().gap_0p5().child(heading.child("Private"));
         Some(
             section.children(directs).child(
-                Input::new(&self.new_person)
+                Input::new(&self.inputs.new_person)
                     .aria_label("Write to someone in private, by name")
                     .appearance(false)
                     .prefix(Icon::new(Glyph::Plus).small().text_color(muted)),
@@ -379,36 +379,41 @@ impl BeamSpeak {
                     }),
                 )
         });
-        panel.child(myself).children(elsewhere).child(
-            h_flex()
-                .gap_2()
-                .child(
-                    Button::new("mute")
-                        .flex_1()
-                        .icon(glyph)
-                        .label(label)
-                        .selected(voice.muted)
-                        .when(voice.muted, |button| button.danger())
-                        .tooltip("F3")
-                        .on_click(cx.listener(|this, _, _, _| this.toggle_mute())),
-                )
-                .child(
-                    Button::new("captions")
-                        .icon(Glyph::Captions)
-                        .selected(voice.captioning)
-                        .tooltip("Show people what you say as text (F4). Needs Hex.")
-                        .on_click(cx.listener(|this, _, _, _| this.toggle_captions())),
-                )
-                .child(
-                    Button::new("voice")
-                        .flex_1()
-                        .danger()
-                        .icon(Glyph::HangUp)
-                        .label("Leave")
-                        .tooltip("F2")
-                        .on_click(cx.listener(|this, _, _, _| this.toggle_voice())),
-                ),
-        )
+        let shares = self.share_buttons(voice, cx);
+        panel
+            .child(myself)
+            .children(elsewhere)
+            .children(shares)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("mute")
+                            .flex_1()
+                            .icon(glyph)
+                            .label(label)
+                            .selected(voice.muted)
+                            .when(voice.muted, |button| button.danger())
+                            .tooltip("F3")
+                            .on_click(cx.listener(|this, _, _, _| this.toggle_mute())),
+                    )
+                    .child(
+                        Button::new("captions")
+                            .icon(Glyph::Captions)
+                            .selected(voice.captioning)
+                            .tooltip("Show people what you say as text (F4). Needs Hex.")
+                            .on_click(cx.listener(|this, _, _, _| this.toggle_captions())),
+                    )
+                    .child(
+                        Button::new("voice")
+                            .flex_1()
+                            .danger()
+                            .icon(Glyph::HangUp)
+                            .label("Leave")
+                            .tooltip("F2")
+                            .on_click(cx.listener(|this, _, _, _| this.toggle_voice())),
+                    ),
+            )
     }
 }
 

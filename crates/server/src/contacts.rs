@@ -134,7 +134,11 @@ impl Talker {
     pub async fn end_contact(&self, other: &User) -> Result<(), Refusal> {
         let (me, shared) = (&self.member.user, &self.shared);
         shared.consents.end(me, other, now_ms() as u64);
-        let gone = shared.hub.lock().unwrap().end_calls(me, other);
+        let gone = {
+            let mut hub = shared.hub.lock().unwrap();
+            shared.calls.end_between(&hub, me, other);
+            hub.end_calls(me, other)
+        };
         shared.silence(gone);
         match &shared.directory {
             Some(directory) => or_unsaved(directory.end_answers(me, other).await),

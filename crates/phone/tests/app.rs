@@ -1,15 +1,20 @@
 //! Two phones on a real server. Only the microphones, the speakers and speech
 //! recognition are pretend.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use beamspeak_core::{Identity, hex};
-use beamspeak_phone::{Listener, Phone, Problem, Relation, Screen, Sound, SoundLine, Speech};
+use beamspeak_phone::{
+    FileKind, FileState, Listener, NewFile, Notice, Phone, Problem, Relation, Screen, ShareId,
+    ShareSource, Sound, SoundLine, Speech, Watching,
+};
 use beamspeak_relay::Rules;
 use beamspeak_server::Server;
+use beamspeak_store::Store;
 use beamspeak_voice::{FRAME, FRAME_SAMPLES, tone};
 use tokio::time::sleep;
 
@@ -84,12 +89,23 @@ impl Speech for Parrot {
     fn cancel(&self) {}
 }
 
-struct Bell(AtomicBool);
+#[derive(Default)]
+struct Bell(AtomicBool, Mutex<HashMap<String, FileState>>);
 
 impl Listener for Bell {
     fn changed(&self) {
         self.0.store(true, Ordering::Relaxed);
     }
+
+    fn alert(&self, _: Notice) {}
+
+    fn calm(&self, _: String) {}
+
+    fn file(&self, id: String, state: FileState) {
+        self.1.lock().unwrap().insert(id, state);
+    }
+
+    fn pictures(&self) {}
 }
 
 struct User {
@@ -104,7 +120,7 @@ impl User {
             hz,
             ..Default::default()
         });
-        let bell = Arc::new(Bell(AtomicBool::new(false)));
+        let bell = Arc::new(Bell::default());
         let phone = Phone::new(
             directory.display().to_string(),
             [seed, [9; 32]].concat(),
@@ -153,8 +169,8 @@ impl User {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn two_phones_write_and_talk() {
+/// A server where people can talk and share.
+fn with_voice() -> beamspeak_server::Config {
     let relay = beamspeak_relay::Config {
         address: "127.0.0.1".parse().unwrap(),
         port: 0,
@@ -164,10 +180,16 @@ async fn two_phones_write_and_talk() {
             slots: 8,
         },
     };
-    let config = beamspeak_server::Config {
+    beamspeak_server::Config {
+        video: Some((relay.address, 0).into()),
         relay: Some(relay),
         ..Default::default()
-    };
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_phones_write_and_talk() {
+    let config = with_voice();
     let server = Server::bind("127.0.0.1:0".parse().unwrap(), config).await;
     let server = server.unwrap();
     let url = format!("ws://{}", server.local_addr().unwrap());
@@ -295,6 +317,172 @@ async fn two_phones_write_and_talk() {
     std::fs::remove_dir_all(files).unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_goes_to_another_phone() {
+    let folder = std::env::temp_dir().join(format!("beamspeak-files-{}", std::process::id()));
+    let config = beamspeak_server::Config {
+        store: Some(Store::memory().unwrap()),
+        files: Some(folder.join("server")),
+        ..Default::default()
+    };
+    let server = Server::bind("127.0.0.1:0".parse().unwrap(), config).await;
+    let server = server.unwrap();
+    let url = format!("ws://{}", server.local_addr().unwrap());
+    tokio::spawn(server.run());
+    let ann = User::new(&folder.join("ann"), [1; 32], 440.0);
+    let bob = User::new(&folder.join("bob"), [2; 32], 700.0);
+    for (user, name) in [(&ann, "Ann"), (&bob, "Bob")] {
+        user.phone.connect(url.clone(), name.into());
+        user.until("first page", |it| it.online).await;
+        assert!(!user.phone.screen().can_attach);
+        user.phone.show(url.clone(), "lobby".into());
+        user.until("lobby", |it| it.can_attach).await;
+    }
+    // The server may still be letting the other one in.
+    sleep(Duration::from_millis(500)).await;
+
+    assert_eq!(ann.phone.check_file("sea.jpg".into(), 1000), None);
+    let problem = ann.phone.check_file("sea.jpg".into(), 1 << 30);
+    assert!(problem.unwrap().contains("sea.jpg"));
+    // Not really a picture, so nothing is removed from it.
+    let data: Vec<u8> = (0..300_000_u32).map(|it| (it % 251) as u8).collect();
+    let picture = NewFile {
+        name: "sea.jpg".into(),
+        media_type: "image/jpeg".into(),
+        data: data.clone(),
+        preview: Some(vec![7; 1000]),
+        width: 1600,
+        height: 1200,
+        duration_ms: 0,
+    };
+    let elsewhere = beamspeak_phone::Place::default();
+    let nothing = ann.phone.send_files(elsewhere, String::new(), vec![]);
+    assert!(!nothing);
+    let place = ann.phone.screen().place;
+    assert!(ann.phone.send_files(place, String::new(), vec![picture]));
+    let arrived = |_: &Screen| bob.phone.log().iter().any(|it| !it.files.is_empty());
+    bob.until("the picture", arrived).await;
+    ann.until("nothing on its way", |it| it.sending.is_empty())
+        .await;
+    let line = bob.phone.log().pop().unwrap();
+    assert_eq!((&*line.name, &*line.text), ("Ann", ""));
+    let file = &line.files[0];
+    assert_eq!((file.kind, file.width), (FileKind::Image, 1600));
+    assert_eq!((&*file.name, &*file.about), ("sea.jpg", "300 KB"));
+
+    let glimpse = file.glimpse.clone().unwrap();
+    assert_ne!(glimpse, file.id);
+    for (id, wanted) in [(glimpse, vec![7; 1000]), (file.id.clone(), data)] {
+        bob.phone.load_file(id.clone());
+        let here = FileState::Here { data: wanted };
+        let loaded = |_: &Screen| bob.bell.1.lock().unwrap().get(&id) == Some(&here);
+        bob.until("content", loaded).await;
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+struct Camera(AtomicBool);
+
+impl ShareSource for Camera {
+    fn stop(&self) {
+        assert!(!self.0.swap(true, Ordering::Relaxed), "stopped twice");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_shows_another_its_screen() {
+    let folder = std::env::temp_dir().join(format!("beamspeak-shares-{}", std::process::id()));
+    let config = with_voice();
+    let server = Server::bind("127.0.0.1:0".parse().unwrap(), config).await;
+    let server = server.unwrap();
+    let url = format!("ws://{}", server.local_addr().unwrap());
+    tokio::spawn(server.run());
+    let ann = User::new(&folder.join("ann"), [1; 32], 0.0);
+    let bob = User::new(&folder.join("bob"), [2; 32], 0.0);
+    for (user, name) in [(&ann, "Ann"), (&bob, "Bob")] {
+        user.phone.connect(url.clone(), name.into());
+        user.until("first page", |it| it.online).await;
+        user.phone.show(url.clone(), "lobby".into());
+        user.until("lobby", |it| it.place.channel == "lobby").await;
+        assert!(!user.phone.screen().can_share);
+        user.phone.join_voice();
+        user.until("voice", |it| it.can_share).await;
+    }
+
+    let camera = Arc::new(Camera(AtomicBool::new(false)));
+    let film = ann.phone.share(false, true, Arc::clone(&camera) as _);
+    let filming = Arc::clone(&film);
+    std::thread::spawn(move || {
+        let (width, height) = (640_u32, 360_u32);
+        // Green is in the same place in every order.
+        let mut pixels = [30, 200, 30, 255].repeat((width * height) as usize);
+        for frame in 0.. {
+            let length = pixels.len() as u64;
+            pixels[..4].fill(frame as u8);
+            let address = pixels.as_ptr() as u64;
+            if !filming.show(address, length, width * 4, width, height, 0) {
+                break;
+            }
+            filming.play(tone::frame(frame, 900.0, 0.3).to_vec());
+            std::thread::sleep(FRAME);
+        }
+    });
+    bob.until("an offer", |it| !it.shares.is_empty()).await;
+    let share = bob.phone.screen().shares.remove(0);
+    assert_eq!(share.title, "Ann shares a screen");
+    assert_eq!((share.is_camera, share.watching), (false, Watching::Not));
+    let ShareId::Other { number } = share.id else {
+        panic!("{share:?}");
+    };
+    sleep(Duration::from_millis(500)).await;
+    assert!(bob.phone.picture(share.id).is_none(), "nobody asked for it");
+
+    bob.phone.watch(number);
+    let is_green = |user: &User, id, (width, height): (u32, u32)| {
+        let Some(still) = user.phone.picture(id) else {
+            return false;
+        };
+        assert_eq!((still.width(), still.height()), (width, height));
+        assert_eq!(still.length(), u64::from(width * height * 4));
+        let pixels = still.address() as *const [u8; 4];
+        // SAFETY: That is in the middle of a picture that still exists.
+        let [first, green, last, _] =
+            unsafe { *pixels.add((width * height / 2 + width / 2) as usize) };
+        green > 170 && first < 70 && last < 70
+    };
+    bob.until("a green picture", |_| is_green(&bob, share.id, (640, 360)))
+        .await;
+    let own = ShareId::Own { place: 0 };
+    ann.until("a preview", |_| is_green(&ann, own, (160, 90)))
+        .await;
+    ann.until("who watches", |it| it.shares[0].audience == "Bob watches")
+        .await;
+    bob.hears(900.0).await;
+
+    bob.phone.stop_watching(number);
+    ann.until("nobody", |it| it.shares[0].audience == "Nobody watches yet")
+        .await;
+    assert!(!camera.0.load(Ordering::Relaxed));
+    ann.phone.stop_share(0);
+    bob.until("the end", |it| it.shares.is_empty()).await;
+    ann.until("the end", |it| {
+        it.shares.is_empty() && camera.0.load(Ordering::Relaxed)
+    })
+    .await;
+    assert!(ann.phone.picture(own).is_none());
+
+    // The system can end one, too.
+    let camera = Arc::new(Camera(AtomicBool::new(false)));
+    let film = ann.phone.share(true, false, Arc::clone(&camera) as _);
+    bob.until("a camera", |it| it.shares.iter().any(|it| it.is_camera))
+        .await;
+    film.end();
+    bob.until("its end", |it| it.shares.is_empty()).await;
+    ann.until("its end", |_| camera.0.load(Ordering::Relaxed))
+        .await;
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 #[test]
 fn rejects_malformed_device_keys() {
     for length in [0, 31, 32, 33, 63, 65] {
@@ -303,7 +491,7 @@ fn rejects_malformed_device_keys() {
             vec![1; length],
             Arc::new(Devices::default()),
             None,
-            Arc::new(Bell(AtomicBool::new(false))),
+            Arc::new(Bell::default()),
         );
         assert!(result.is_err());
     }

@@ -1,22 +1,28 @@
 //! Who is in which scope, and passing messages among them.
 
+mod shares;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use beamspeak_protocol as pb;
 use beamspeak_protocol::{Body, Envelope, Message};
-use beamspeak_relay::{Place, PlayerId};
+use beamspeak_relay::{Place, PlayerId, Video};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, mpsc};
+use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message as Frame;
 
 use crate::access::Standing;
 use crate::connection::{Refusal, refuse};
 use crate::people::{DIRECT, Principal};
+use shares::Share;
 
 const OUTBOX_CAPACITY: usize = 1024;
 const TUNNEL_CAPACITY: usize = 64;
+/// How long a client may take nothing while something waits for it.
+const PATIENCE: Duration = Duration::from_secs(30);
 
 /// Messages that are sent together.
 pub type Batch = Vec<Frame>;
@@ -59,11 +65,14 @@ impl Outbox {
         self.push(encode(request_id, body));
     }
 
-    /// For what comes from another server. Waits for room instead of giving up
-    /// on the client.
+    /// For files and what comes from another server. Waits for room for a while
+    /// before giving up on the client.
     pub async fn send_patiently(&self, body: Body) {
         // Fails only if the client is gone.
-        let _ = self.tunnels.send(vec![encode(0, body)]).await;
+        let sent = self.tunnels.send(vec![encode(0, body)]);
+        if timeout(PATIENCE, sent).await.is_err() {
+            self.overflow.notify_one();
+        }
     }
 
     fn push(&self, frame: Frame) {
@@ -105,6 +114,7 @@ pub struct Member {
     pose: Option<pb::SpatialEvent>,
     /// Whether they are near in the tower, and so in earshot.
     shown: bool,
+    shares: Vec<Share>,
 }
 
 impl Member {
@@ -123,6 +133,16 @@ impl Member {
             muted: false,
             pose: None,
             shown: false,
+            shares: Vec::new(),
+        }
+    }
+
+    /// The same person without a way to reach them, or their connection would
+    /// stay open.
+    pub fn detached(&self) -> Self {
+        Self {
+            outbox: Outbox::new().0,
+            ..self.clone()
         }
     }
 
@@ -170,6 +190,8 @@ impl Member {
 struct Scope {
     /// Tells scopes apart in the relay.
     number: u32,
+    /// Passes on what its members share.
+    video: Option<Arc<Video>>,
     members: HashMap<String, Member>,
 }
 
@@ -210,6 +232,9 @@ pub struct Hub {
     last_number: u32,
     /// What each scope shares, by scope and name. Outlives the scope.
     objects: HashMap<String, BTreeMap<String, Object>>,
+    /// How far voices carry.
+    range: f32,
+    video: Option<Arc<Video>>,
 }
 
 struct Client {
@@ -231,6 +256,14 @@ pub struct Object {
 }
 
 impl Hub {
+    pub fn new(range: f32, video: Option<Arc<Video>>) -> Self {
+        Self {
+            range,
+            video,
+            ..Default::default()
+        }
+    }
+
     pub fn add_object(&mut self, scope: String, name: String, object: Object) {
         self.objects.entry(scope).or_default().insert(name, object);
     }
@@ -458,7 +491,12 @@ impl Hub {
         {
             return refuse("invalid_voice_share", "invalid voice share or sender");
         }
-        let recipient = self.scopes[&share.scope].members.get(&share.to);
+        let members = &self.scopes[&share.scope].members;
+        if share.video_id != 0 && !members[id].has_watcher(share.video_id, &share.to) {
+            // They may just have stopped.
+            return Ok(());
+        }
+        let recipient = members.get(&share.to);
         // The sender does not learn of anyone who left, or only reads.
         if let Some(recipient) = recipient.filter(|it| is_visible && it.is_visible()) {
             recipient.outbox.send(0, Body::VoiceShare(share));
@@ -468,12 +506,8 @@ impl Hub {
 
     /// Passes on an utterance to those who would hear it: everyone in voice if
     /// nobody here has a position, or else whoever is within `range`.
-    pub fn utter(
-        &mut self,
-        update: pb::UtterancePublish,
-        id: &str,
-        range: f32,
-    ) -> Result<(), Refusal> {
+    pub fn utter(&mut self, update: pb::UtterancePublish, id: &str) -> Result<(), Refusal> {
+        let range = self.range;
         let sender = self.member(&update.scope, id)?;
         if !sender.is_visible() {
             return refuse("not_in_voice", "nobody there can see you");
@@ -512,6 +546,7 @@ impl Hub {
             self.last_number = self.last_number.wrapping_add(1);
             Scope {
                 number: self.last_number,
+                video: self.video.clone(),
                 members: HashMap::new(),
             }
         });
@@ -526,6 +561,7 @@ impl Hub {
             if let Some(pose) = &member.pose {
                 news.push(Body::SpatialEvent(pose.clone()));
             }
+            news.extend(member.shares(name));
         }
         // All at once, as a crowd would not fit into the queue.
         let news = news.into_iter().map(|event| encode(0, event));
@@ -537,6 +573,7 @@ impl Hub {
         let Some(scope) = self.scopes.get_mut(name) else {
             return;
         };
+        scope.end_shares(name, id, |_| false);
         if let Some(member) = scope.members.remove(id) {
             if let Some(stream_id) = &member.stream_id {
                 scope.tell_all(member.voice(name, stream_id, false));
@@ -544,6 +581,7 @@ impl Hub {
             if member.is_visible() {
                 scope.tell_all(member.presence(name, false));
             }
+            scope.settle_shares(name, self.range);
         }
         if scope.members.is_empty() {
             self.scopes.remove(name);
@@ -573,6 +611,14 @@ impl Hub {
         for client in self.clients.values().filter(|it| it.user == *user) {
             client.outbox.push(frame.clone());
         }
+    }
+
+    /// The people in voice in a scope, without agents.
+    pub fn talking(&self, scope: &str) -> BTreeSet<[u8; 32]> {
+        let members = self.scopes.get(scope).into_iter();
+        let members = members.flat_map(|scope| scope.members.values());
+        let talking = members.filter(|it| it.stream_id.is_some() && it.agent.is_none());
+        talking.map(|it| it.user).collect()
     }
 
     /// Who is in voice in a conversation.
@@ -633,6 +679,7 @@ impl Hub {
             let stopped = member.voice(name, stream_id, false);
             self.scopes[name].tell_others(id, stopped);
             self.change(name, id, |it| it.stream_id = None);
+            self.settle_shares(name);
         }
     }
 
@@ -653,6 +700,7 @@ impl Hub {
         };
         self.change(&update.scope, id, |it| it.pose = Some(event.clone()));
         self.scopes[&update.scope].tell_others(id, Body::SpatialEvent(event));
+        self.settle_shares(&update.scope);
         Ok(())
     }
 

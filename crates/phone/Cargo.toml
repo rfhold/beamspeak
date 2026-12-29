@@ -23,6 +23,7 @@ uniffi = "0.31.2"
 [dev-dependencies]
 beamspeak-relay.workspace = true
 beamspeak-server.workspace = true
+beamspeak-store.workspace = true
 
 [[bin]]
 name = "beamspeak-bindgen"

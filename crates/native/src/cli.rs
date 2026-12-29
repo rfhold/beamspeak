@@ -86,6 +86,20 @@ impl ClientArgs {
         self.profile()?.save_server(server)
     }
 
+    /// See [`Profile::keeps_running`].
+    pub fn load_keep_running(&self) -> bool {
+        self.profile().is_ok_and(|it| it.keeps_running())
+    }
+
+    pub fn save_keep_running(&self, on: bool) -> Result<()> {
+        self.profile()?.save_keep_running(on)
+    }
+
+    /// The file that says how to reach a client without a window.
+    pub fn door(&self) -> Result<PathBuf> {
+        Ok(self.profile()?.door())
+    }
+
     fn recognizer(&self) -> Box<dyn Recognizer> {
         #[cfg(feature = "speech-model")]
         if let Some(path) = &self.speech_model {
@@ -107,6 +121,7 @@ impl ClientArgs {
             recognizer,
             captions: self.captions,
             gate_db: self.gate,
+            rings: true,
             direct_voice: self.direct_voice,
             hearing,
         }

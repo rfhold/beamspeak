@@ -29,7 +29,7 @@ impl BeamSpeak {
     pub(crate) fn welcome(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let options = self.options.then(|| self.options(cx));
         let theme = cx.theme();
-        let (server, invite) = parse_server(&self.server.read(cx).value());
+        let (server, invite) = parse_server(&self.inputs.server.read(cx).value());
         let host = server.split("://").last().unwrap_or_default();
         let (destination, action) = match invite {
             Some(_) => (format!("You are invited to {host}."), "Accept invite"),
@@ -56,9 +56,9 @@ impl BeamSpeak {
                     .child(destination),
             )
             .child(div().text_sm().child("Your name (optional)"))
-            .child(Input::new(&self.alias).aria_label("Your name"))
+            .child(Input::new(&self.inputs.alias).aria_label("Your name"))
             .child(div().text_sm().child("Server address or invite link"))
-            .child(Input::new(&self.server).aria_label("Server address"))
+            .child(Input::new(&self.inputs.server).aria_label("Server address"))
             .child(
                 Button::new("options")
                     .ghost()

@@ -6,16 +6,19 @@ use std::sync::{Arc, Mutex};
 
 use beamspeak_core::{
     Channel, Client, ContactAction, Entry, Erase, Identity, Object, State, Status, Talk, hex,
-    parse_contact, parse_hex, parse_server, put_first,
+    is_direct, parse_contact, parse_hex, parse_server, put_first,
 };
-use beamspeak_native::{Config, Engine, Profile, Recognizer};
+use beamspeak_native::{Capture, Config, Engine, Pictures, Profile, Recognizer};
 use beamspeak_tower::{CHANNEL, LAYOUT, Layout};
 use beamspeak_voice::vad::VoiceGate;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
 
 use crate::Problem;
+use crate::files::{FileState, NewFile};
 use crate::log::{Line, Log};
 use crate::screen::{Book, Place, Room, Screen, Site};
+use crate::shares::{ShareFilm, ShareId, ShareSource, Still};
 use crate::sound::{PhoneAudio, Sound};
 use crate::speech::{PhoneRecognizer, Speech};
 
@@ -26,6 +29,28 @@ const SIGNED_IN: &str = "io.beamspeak:/signed-in?code=";
 pub trait Listener: Send + Sync {
     /// There is something new to draw. Called often, and on other threads.
     fn changed(&self);
+    /// There is something to notify the user of, as they look elsewhere.
+    fn alert(&self, notice: Notice);
+    /// The one with this tag is of no interest any more.
+    fn calm(&self, tag: String);
+    /// How it goes with something from [`Phone::load_file`].
+    fn file(&self, id: String, state: FileState);
+    /// There are new ones for [`Phone::picture`]. Called up to 30 times a
+    /// second for each share.
+    fn pictures(&self);
+}
+
+/// Never says what someone wrote.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct Notice {
+    /// Takes the place of an earlier one with the same.
+    pub tag: String,
+    /// Where it leads, for [`Phone::open`].
+    pub server: String,
+    pub scope: String,
+    pub title: String,
+    /// May be empty.
+    pub body: String,
 }
 
 /// The whole client. Every method returns at once.
@@ -47,6 +72,16 @@ struct Shared {
     key: String,
     /// Whether the user came with an invite.
     invited: bool,
+    pictures: Option<watch::Receiver<Pictures>>,
+}
+
+impl Shared {
+    /// Of the place in view.
+    fn log(&self) -> Option<&Log> {
+        let place = &self.screen.place;
+        let key = (place.server.clone(), place.channel.clone());
+        self.logs.get(&key)
+    }
 }
 
 enum Order {
@@ -60,7 +95,10 @@ enum Order {
     Captions(bool),
     /// Whether to look at the first page rather than at the channel.
     Home(bool),
+    /// Whether the user looks at the app, for later engines too.
+    Attentive(bool),
     DeclineInvite,
+    Share(Capture),
     Update(Box<dyn FnOnce(&mut Client) + Send>),
 }
 
@@ -139,6 +177,8 @@ impl Phone {
             captions: false,
             home: String::new(),
             at_home: false,
+            attentive: true,
+            alerts: BTreeSet::new(),
             problem: None,
             layout: Layout::default(),
             channels: BTreeMap::new(),
@@ -166,9 +206,7 @@ impl Phone {
     /// The messages in the place in view.
     pub fn log(&self) -> Vec<Line> {
         let shared = self.shared.lock().unwrap();
-        let place = &shared.screen.place;
-        let key = (place.server.clone(), place.channel.clone());
-        match (shared.logs.get(&key), &shared.view) {
+        match (shared.log(), &shared.view) {
             (Some(log), Some(view)) => log.lines(view),
             _ => Vec::new(),
         }
@@ -280,6 +318,43 @@ impl Phone {
         self.update(move |client| client.show_direct(&scope));
     }
 
+    /// Goes to where a [`Notice`] or a [`crate::Ringing`] leads.
+    pub fn open(&self, server: String, scope: String) {
+        if scope.is_empty() {
+            return self.show_home();
+        }
+        if !is_direct(&scope) {
+            return self.show(server, scope);
+        }
+        self.update(move |client| {
+            if client.state().server != server {
+                client.show(&server, "");
+            }
+            client.show_direct(&scope);
+        });
+    }
+
+    /// Joins a call that rings. See [`Screen::ringing`].
+    pub fn answer(&self, server: String, scope: String) {
+        self.update(move |client| client.answer(&server, &scope));
+    }
+
+    pub fn decline(&self, server: String, scope: String) {
+        self.update(move |client| client.decline(&server, &scope));
+    }
+
+    /// Whether to do without notifications of the place in view.
+    pub fn silence(&self, on: bool) {
+        let scope = self.shared.lock().unwrap().screen.place.channel.clone();
+        self.update(move |client| client.silence(&scope, on));
+    }
+
+    /// Whether the user looks at the app. While they do not, messages do not
+    /// count as read, and the listener gets notices.
+    pub fn set_attentive(&self, on: bool) {
+        self.order(Order::Attentive(on));
+    }
+
     /// Looks at the one with these people, such as `@ann, @bob`.
     pub fn write_to(&self, people: String) {
         let names = people.split([' ', ',']);
@@ -302,8 +377,7 @@ impl Phone {
 
     /// Says this in `place`, if that is still in view. Returns whether it is.
     pub fn say(&self, place: Place, text: String) -> bool {
-        let now = self.shared.lock().unwrap().screen.place.clone();
-        if (&now.server, &now.channel) != (&place.server, &place.channel) {
+        if !self.is_in_view(&place) {
             return false;
         }
         self.update(move |client| {
@@ -318,17 +392,59 @@ impl Phone {
         true
     }
 
+    /// As [`Self::say`], once these files are there.
+    pub fn send_files(&self, place: Place, text: String, files: Vec<NewFile>) -> bool {
+        if !self.is_in_view(&place) {
+            return false;
+        }
+        let files = files.into_iter().map(Into::into).collect();
+        self.update(move |client| client.send_files(&place.channel, &text, files));
+        true
+    }
+
+    /// Why the user cannot send this file in the place in view, if so.
+    pub fn check_file(&self, name: String, size: u64) -> Option<String> {
+        let shared = self.shared.lock().unwrap();
+        shared.view.as_ref()?.check_file(&name, size).err()
+    }
+
+    /// Gives up something in [`Screen::sending`].
+    pub fn cancel_sending(&self, place: Place, id: u64) {
+        self.update(move |client| client.cancel_sending(&place.channel, id));
+    }
+
+    /// Asks for a file or a glimpse of one in the place in view. The listener
+    /// gets it. Asking again does no harm.
+    pub fn load_file(&self, id: String) {
+        let found = {
+            let shared = self.shared.lock().unwrap();
+            let found = shared.log().and_then(|it| it.file(&id));
+            found.map(|(file, part)| (file.clone(), part.clone()))
+        };
+        if let Some((file, part)) = found {
+            self.update(move |client| client.load_file(&file, &part));
+        }
+    }
+
     /// Deletes a message in `place` for everyone. See [`Line::may_erase`].
     pub fn erase(&self, place: Place, number: u64) {
         self.update(move |client| client.erase(&place.channel, number));
     }
 
     /// Tells the server's owners about someone in `place`, and about a message
-    /// of theirs if there is a `number` or `text`. The answer is a notice.
+    /// of theirs if there is a `number` or `text`. Its files go along. The
+    /// answer is a notice.
     pub fn report(&self, place: Place, user: String, number: u64, text: String, reason: String) {
         if let Some(user) = parse_user(&user) {
+            let key = (place.server, place.channel);
+            let files = {
+                let shared = self.shared.lock().unwrap();
+                let log = shared.logs.get(&key).filter(|_| number != 0);
+                log.map(|it| it.files_of(number).to_vec())
+            };
+            let files = files.unwrap_or_default();
             self.update(move |client| {
-                client.report(&place.channel, user, number, &text, &reason);
+                client.report(&key.1, user, number, (&text, &files), &reason);
             });
         }
     }
@@ -343,9 +459,7 @@ impl Phone {
     pub fn load_earlier(&self) {
         let is_full = {
             let shared = self.shared.lock().unwrap();
-            let place = &shared.screen.place;
-            let key = (place.server.clone(), place.channel.clone());
-            shared.logs.get(&key).is_some_and(Log::is_full)
+            shared.log().is_some_and(Log::is_full)
         };
         if is_full {
             return;
@@ -384,6 +498,44 @@ impl Phone {
         self.order(Order::Captions(on));
     }
 
+    /// Shows people where the user is in voice what the film gets, until its end
+    /// or [`Self::stop_share`]. The source is told when that is over, which may
+    /// be at once.
+    pub fn share(
+        &self,
+        is_camera: bool,
+        has_sound: bool,
+        source: Arc<dyn ShareSource>,
+    ) -> Arc<ShareFilm> {
+        let (film, capture) = ShareFilm::new(is_camera, has_sound, source);
+        self.order(Order::Share(capture));
+        film
+    }
+
+    pub fn stop_share(&self, place: u32) {
+        self.update(move |client| client.stop_share(place as usize));
+    }
+
+    /// Watches something in full size, and whatever else in the small one.
+    pub fn watch(&self, number: u32) {
+        self.update(move |client| client.enlarge(number));
+    }
+
+    pub fn stop_watching(&self, number: u32) {
+        self.update(move |client| client.watch(number, None));
+    }
+
+    /// The newest picture of something in [`Screen::shares`].
+    pub fn picture(&self, id: ShareId) -> Option<Arc<Still>> {
+        let shared = self.shared.lock().unwrap();
+        let pictures = shared.pictures.as_ref()?.borrow();
+        let picture = match id {
+            ShareId::Other { number } => pictures.others.get(&number),
+            ShareId::Own { place } => pictures.own.get(&(place as usize)),
+        };
+        picture.map(|it| Arc::new(Still(Arc::clone(it))))
+    }
+
     /// Asks for a link that lets so many people into a channel, or without one
     /// into the server. Owners can show them what was said there before.
     pub fn create_invite(&self, people: u32, channel: String, history: bool) {
@@ -414,6 +566,12 @@ impl Phone {
 }
 
 impl Phone {
+    fn is_in_view(&self, place: &Place) -> bool {
+        let shared = self.shared.lock().unwrap();
+        let now = &shared.screen.place;
+        (&now.server, &now.channel) == (&place.server, &place.channel)
+    }
+
     fn order(&self, order: Order) {
         let _ = self.orders.send(order);
     }
@@ -436,6 +594,9 @@ struct Worker {
     home: String,
     /// Whether they look at the first page although they are in a channel.
     at_home: bool,
+    attentive: bool,
+    /// The tags of those that may still be shown.
+    alerts: BTreeSet<String>,
     /// The server to remember once the user gets in.
     arriving: Option<String>,
     /// Why there is no engine, if there should be one.
@@ -456,6 +617,7 @@ enum News {
     State,
     Talk(Talk),
     Object(Object),
+    Pictures,
 }
 
 impl Worker {
@@ -466,7 +628,13 @@ impl Worker {
                     Some(order) => self.obey(order),
                     None => return,
                 },
-                news = news(&mut self.engine) => self.learn(news),
+                news = news(&mut self.engine) => {
+                    let is_picture = matches!(news, News::Pictures);
+                    self.learn(news);
+                    if is_picture {
+                        continue;
+                    }
+                }
             }
             self.draw();
         }
@@ -486,7 +654,16 @@ impl Worker {
                 self.update(move |client| client.set_captions(on));
             }
             Order::Home(on) => self.at_home = on,
+            Order::Attentive(on) => {
+                self.attentive = on;
+                self.update(move |client| client.set_attentive(on));
+            }
             Order::DeclineInvite => self.decline(),
+            Order::Share(capture) => {
+                if let Some(engine) = &self.engine {
+                    engine.remote().share(capture);
+                }
+            }
             Order::Update(change) => self.update(change),
         }
     }
@@ -526,10 +703,14 @@ impl Worker {
         self.at_home = false;
         self.channels.clear();
         self.unread.clear();
+        for tag in std::mem::take(&mut self.alerts) {
+            self.listener.calm(tag);
+        }
         let mut shared = self.shared.lock().unwrap();
         shared.logs.clear();
         shared.state = None;
         shared.view = None;
+        shared.pictures = None;
     }
 
     fn connect(&mut self, server: &str, alias: &str) {
@@ -551,12 +732,18 @@ impl Worker {
             recognizer: recognizer.map(|it| Box::new(it) as Box<dyn Recognizer>),
             captions: self.captions,
             gate_db: VoiceGate::DEFAULT_DB,
+            rings: false,
             // Others could see the phone's IP address.
             direct_voice: false,
             hearing: None,
         });
         match engine {
-            Ok(engine) => self.engine = Some(engine),
+            Ok(engine) => {
+                let attentive = self.attentive;
+                engine.update(move |client| client.set_attentive(attentive));
+                self.shared.lock().unwrap().pictures = Some(engine.pictures.clone());
+                self.engine = Some(engine);
+            }
             Err(err) => self.problem = Some(format!("{err:#}")),
         }
     }
@@ -564,6 +751,7 @@ impl Worker {
     fn learn(&mut self, news: News) {
         match news {
             News::State => self.look(),
+            News::Pictures => self.listener.pictures(),
             News::Object(object) => {
                 if (&*object.scope, &*object.name) == (CHANNEL, LAYOUT)
                     && let Ok(layout) = Layout::parse(&object.value)
@@ -585,6 +773,21 @@ impl Worker {
                 {
                     channels.retain(|it| it.name != *channel);
                 }
+            }
+            News::Talk(Talk::Alert(it)) => {
+                self.alerts.insert(it.tag.clone());
+                self.listener.alert(Notice {
+                    tag: it.tag,
+                    server: it.server,
+                    scope: it.scope,
+                    title: it.title,
+                    body: it.body,
+                });
+            }
+            News::Talk(Talk::File(it)) => self.listener.file(hex(&it.id), it.state.into()),
+            News::Talk(Talk::Calm(tag)) => {
+                self.alerts.remove(&tag);
+                self.listener.calm(tag);
             }
             News::Talk(Talk::Chat(chat)) => {
                 let mut shared = self.shared.lock().unwrap();
@@ -713,6 +916,7 @@ async fn news(engine: &mut Option<Engine>) -> News {
         Ok(()) = engine.state.changed() => News::State,
         Ok(()) = engine.voice.changed() => News::State,
         Ok(()) = engine.phone.changed() => News::State,
+        Ok(()) = engine.pictures.changed() => News::Pictures,
         else => std::future::pending().await,
     }
 }

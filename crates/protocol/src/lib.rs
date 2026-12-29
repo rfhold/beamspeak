@@ -11,11 +11,12 @@ mod generated {
 
 pub use generated::beamspeak::v1::*;
 pub use prost::Message;
+pub use prost::bytes::Bytes;
 
 pub use envelope::Body;
 pub use rtc_signal::Signal;
 
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 pub const MAX_PREKEYS: usize = 100;
 pub const SHARE_BATCH: usize = 16;
 /// Private history and unused public prekeys each last thirty days.
@@ -55,6 +56,21 @@ pub const CHANNEL_CODE: &str = "ch-";
 /// The longest message a server accepts.
 pub const MAX_TEXT_BYTES: usize = 4096;
 pub const MAX_ALIAS_CHARS: usize = 32;
+/// How many files a message can have, each with a preview.
+pub const MAX_FILES: usize = 10;
+/// The most bytes that a [`File`] can have before it is encrypted.
+pub const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
+/// Files are encrypted and sent in pieces of this size, other than the last.
+pub const FILE_PIECE_BYTES: usize = 64 * 1024;
+/// What encryption adds to each piece.
+pub const FILE_TAG_BYTES: usize = 16;
+
+/// The size of an encrypted [`File`].
+pub fn sealed_file_bytes(size: u64) -> u64 {
+    let room = (FILE_PIECE_BYTES - FILE_TAG_BYTES) as u64;
+    size + size.div_ceil(room).max(1) * FILE_TAG_BYTES as u64
+}
+
 /// The most people whom one invite can let in.
 pub const MAX_INVITED: u32 = 100;
 

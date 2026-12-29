@@ -44,9 +44,14 @@ final class AppTests: XCTestCase {
         XCTAssert(last.waitForExistence(timeout: 6))
         XCTAssert(last.isHittable)
 
+        files()
         app.buttons["Join voice"].tap()
         let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Don’t Allow"].firstMatch
-        if allow.waitForExistence(timeout: 3) { allow.tap() }
+        // The microphone and then notifications.
+        for _ in 0..<2 where allow.waitForExistence(timeout: 4) {
+            allow.tap()
+            sleep(1)
+        }
         XCTAssert(app.buttons["Leave voice"].waitForExistence(timeout: 20))
         people()
         XCTAssert(text(containing: "Ada").waitForExistence(timeout: 5))
@@ -64,6 +69,7 @@ final class AppTests: XCTestCase {
         sleep(1)
         keep("typing")
         XCTAssert(text(containing: "hello from a phone").isHittable)
+        shares()
         app.buttons["Leave voice"].tap()
         XCTAssert(app.buttons["Join voice"].waitForExistence(timeout: 10))
 
@@ -88,6 +94,61 @@ final class AppTests: XCTestCase {
         keep("blocked")
         unblock.tap()
         XCTAssert(unblock.waitForNonExistence(timeout: 10))
+    }
+
+    /// Sends one of the pictures that every simulator has.
+    @MainActor private func files() {
+        app.buttons["Add files"].tap()
+        XCTAssert(app.buttons["Photos and videos"].waitForExistence(timeout: 5))
+        keep("attach")
+        app.buttons["Photos and videos"].tap()
+        let photo = app.images.matching(NSPredicate(format: "label BEGINSWITH 'Photo, '")).firstMatch
+        XCTAssert(photo.waitForExistence(timeout: 30))
+        photo.tap()
+        app.buttons["Add"].firstMatch.tap()
+        let remove = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Remove '")).firstMatch
+        XCTAssert(remove.waitForExistence(timeout: 10))
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: app.buttons["Send"])
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 20), .completed)
+        keep("attached")
+        app.buttons["Send"].tap()
+        let picture = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Open '")).firstMatch
+        XCTAssert(picture.waitForExistence(timeout: 20))
+        sleep(2)
+        keep("picture")
+        picture.tap()
+        XCTAssert(app.buttons["Close"].waitForExistence(timeout: 10))
+        sleep(2)
+        keep("viewer")
+        app.buttons["Save"].firstMatch.tap()
+        sleep(3)
+        keep("save")
+        app.swipeDown(velocity: .fast)
+        app.swipeDown(velocity: .fast)
+        app.buttons["Close"].firstMatch.tap()
+        XCTAssert(app.buttons["Join voice"].waitForExistence(timeout: 5))
+    }
+
+    /// Watches what the one in voice shares.
+    @MainActor private func shares() {
+        XCTAssert(text(containing: "shares a window").waitForExistence(timeout: 20))
+        app.buttons["Share your screen or camera"].tap()
+        XCTAssert(app.buttons["Share your camera"].waitForExistence(timeout: 5))
+        keep("share")
+        // Anywhere else closes the menu.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35)).tap()
+        app.buttons["Watch"].tap()
+        XCTAssert(app.buttons["Fill the screen"].waitForExistence(timeout: 10))
+        XCTAssert(app.staticTexts["Waiting for the picture"].waitForNonExistence(timeout: 20))
+        sleep(2)
+        keep("watching")
+        app.buttons["Fill the screen"].firstMatch.tap()
+        XCTAssert(app.buttons["Back"].waitForExistence(timeout: 5))
+        sleep(2)
+        keep("filled")
+        app.buttons["Back"].tap()
+        app.buttons["Stop watching"].tap()
+        XCTAssert(app.buttons["Watch"].waitForExistence(timeout: 10))
     }
 
     @MainActor private func people() {

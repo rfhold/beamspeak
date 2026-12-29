@@ -9,6 +9,7 @@ const MAX_SAMPLES: usize = 5760;
 /// Fits one network packet.
 const MAX_BYTES: usize = 1000;
 const BITS_PER_SECOND: i32 = 32_000;
+const MUSIC_BITS_PER_SECOND: i32 = 64_000;
 const EXPECTED_LOSS_PERCENT: i32 = 5;
 
 pub struct Encoder(opus::Encoder);
@@ -19,6 +20,13 @@ impl Encoder {
         encoder.set_bitrate(Bitrate::Bits(BITS_PER_SECOND))?;
         encoder.set_inband_fec(true)?;
         encoder.set_packet_loss_perc(EXPECTED_LOSS_PERCENT)?;
+        Ok(Self(encoder))
+    }
+
+    /// For whatever a shared window plays.
+    pub fn for_music() -> Result<Self> {
+        let mut encoder = opus::Encoder::new(SAMPLE_RATE, Channels::Mono, Application::Audio)?;
+        encoder.set_bitrate(Bitrate::Bits(MUSIC_BITS_PER_SECOND))?;
         Ok(Self(encoder))
     }
 
