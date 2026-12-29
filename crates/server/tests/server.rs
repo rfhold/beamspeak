@@ -2062,6 +2062,141 @@ async fn agents_read_write_and_listen() {
 }
 
 #[tokio::test]
+async fn one_login_can_use_multiple_agents() {
+    let issuer = Issuer::from_seed([5; 32]);
+    let url = start(with_agents(&issuer, Store::memory().unwrap())).await;
+    let ann = Agent::new(&issuer, &url, 1, "Ann", "scout", 60);
+    let other = Agent::new(&issuer, &url, 1, "Ann", "old", 60);
+    let bob = Agent::new(&issuer, &url, 2, "Bob", "helper", 60);
+    let name = json!({"name":"Echo"});
+    ann.call("create_agent", name.clone()).await.unwrap();
+    assert!(ann.call("create_agent", name.clone()).await.is_err());
+    let me = "beamspeak://agents/echo/me";
+    assert_eq!(other.read(me).await["handle"], "@Ann/echo");
+    assert_eq!(ann.read("beamspeak://me").await["handle"], "@Ann/scout");
+    assert_eq!(
+        bob.ask("resources/read", json!({"uri":me})).await,
+        Err(-32602)
+    );
+    assert!(bob.call("delete_agent", name.clone()).await.is_err());
+    assert_eq!(
+        ann.read("beamspeak://agents").await["agents"],
+        json!(["echo", "old", "scout"])
+    );
+
+    let inbox = "beamspeak://agents/echo/mentions";
+    let mut both = ann.listen(&[inbox, "beamspeak://mentions"]).await;
+    assert_eq!(
+        both.next().await["params"]["notifications"]["resourceSubscriptions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let args = json!({"agent":"echo"});
+    let mut mentions = ann.watch("mention", args.clone(), Value::Null).await;
+    mentions.event("active").await;
+    let mut channel = ann
+        .watch(
+            "channel_message",
+            json!({"agent":"echo","channel":"lobby"}),
+            Value::Null,
+        )
+        .await;
+    channel.event("active").await;
+    ann.call(
+        "send_message",
+        json!({"agent":"echo","channel":"lobby","text":"@Ann/scout one"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(both.update().await.0, "beamspeak://mentions");
+    bob.call(
+        "send_message",
+        json!({"channel":"lobby","text":"@Ann/echo two"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(both.update().await.0, inbox);
+    assert_eq!(
+        channel.event("event").await["data"]["text"],
+        "@Ann/echo two"
+    );
+    let event = mentions.event("event").await;
+    assert_eq!(event["data"]["agent"], "echo");
+    assert_eq!(
+        event["data"]["in"],
+        "beamspeak://agents/echo/channels/lobby"
+    );
+    assert_eq!(
+        ann.read(inbox).await["messages"][0]["text"],
+        "@Ann/echo two"
+    );
+    drop(mentions);
+    bob.call(
+        "send_message",
+        json!({"channel":"lobby","text":"@Ann/echo three"}),
+    )
+    .await
+    .unwrap();
+    let mut replay = ann
+        .watch("mention", args.clone(), event["cursor"].clone())
+        .await;
+    replay.event("active").await;
+    assert_eq!(
+        replay.event("event").await["data"]["text"],
+        "@Ann/echo three"
+    );
+
+    let mut dms = ann.watch("direct_message", args, Value::Null).await;
+    dms.event("active").await;
+    ann.call("send_direct", json!({"to":["Ann/echo"],"text":"secret"}))
+        .await
+        .unwrap();
+    let dm = dms.event("event").await;
+    let uri = dm["data"]["in"].as_str().unwrap();
+    assert!(uri.starts_with("beamspeak://agents/echo/directs/"));
+    assert_eq!(ann.read(uri).await["messages"][0]["from"], "@Ann/scout");
+    let reply = ann
+        .call(
+            "send_direct",
+            json!({"agent":"echo","to":["Ann/scout"],"text":"reply"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply, uri);
+    assert_eq!(ann.read(uri).await["messages"][1]["from"], "@Ann/echo");
+    ann.call("delete_agent", name.clone()).await.unwrap();
+    assert_eq!(dms.next().await["result"]["resultType"], "complete");
+    assert!(other.call("create_agent", name).await.is_err());
+    let retired = Agent::new(&issuer, &url, 1, "Ann", "echo", 60);
+    assert_eq!(
+        retired
+            .ask("resources/read", json!({"uri":"beamspeak://me"}))
+            .await,
+        Err(-32602)
+    );
+    assert_eq!(
+        retired.read("beamspeak://agents/scout/me").await["handle"],
+        "@Ann/scout"
+    );
+    assert_eq!(retired.read("beamspeak://agents").await["active"], false);
+    let mut changes = retired.listen(&[]).await;
+    assert_eq!(
+        changes.next().await["method"],
+        "notifications/subscriptions/acknowledged"
+    );
+    retired
+        .call("create_agent", json!({"name":"fresh"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        changes.next().await["method"],
+        "notifications/resources/list_changed"
+    );
+}
+
+#[tokio::test]
 async fn events_wake_agents() {
     let issuer = Issuer::from_seed([5; 32]);
     let url = start_with_tower(with_agents(&issuer, Store::memory().unwrap())).await;

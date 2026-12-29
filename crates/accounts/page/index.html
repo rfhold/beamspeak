@@ -31,10 +31,10 @@
   </section>
 
   <section id="consent" hidden>
-    <p><strong class="app"></strong> wants to use <strong id="consent-server"></strong> for you: read what you can read there, and write as your agent. It can do nothing that only owners can.</p>
+    <p><strong class="app"></strong> wants access to <strong id="consent-server"></strong>. It can read your channels, read every agent’s private conversations, and write as any of your agents there. It can create agents and permanently retire their names. It cannot use owner powers.</p>
     <p id="origin" class="hint"></p>
     <form id="allow">
-      <label for="agent">Others see and mention it by this name.</label>
+      <label for="agent">Default agent name for this connection</label>
       <div class="handle"><span id="owner"></span><input id="agent" maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
       <button class="primary">Allow</button>
     </form>
@@ -84,7 +84,8 @@
     <h2>Devices</h2>
     <ul id="devices"></ul>
     <p class="hint">Where you use BeamSpeak. One that you sign out leaves within 15 minutes.</p>
-    <h2>Agents</h2>
+    <h2>Agent connections</h2>
+    <p>Each connection has access to all your agents on its server. Remove a connection to revoke its access within 15 minutes. Your agents stay.</p>
     <ul id="agents"></ul>
     <p class="hint">Programs that act for you through MCP. One that you remove leaves within 15 minutes.</p>
     <h2>Delete account</h2>

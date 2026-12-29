@@ -14,7 +14,7 @@ const DAY: u64 = 24 * 60 * 60;
 pub fn list() -> Value {
     let text = json!({ "type": "string", "description": "Markdown. @HANDLE mentions someone." });
     let nothing = json!({ "type": "object", "additionalProperties": false });
-    json!([
+    let mut tools = json!([
         {
             "name": "send_direct",
             "title": "Write to someone privately",
@@ -139,7 +139,31 @@ pub fn list() -> Value {
             },
             "annotations": { "destructiveHint": false, "openWorldHint": true },
         },
-    ])
+    ]);
+    let tools = tools.as_array_mut().unwrap();
+    for tool in tools.iter_mut() {
+        tool["inputSchema"]["properties"]["agent"] =
+            json!({"type":"string","description":"Short agent name. Omit for the login default."});
+    }
+    tools.push(json!({"name":"list_agents","description":"List your active agents on this server.","inputSchema":nothing,"annotations":{"readOnlyHint":true}}));
+    for (name, description, delete) in [
+        (
+            "create_agent",
+            "Create an agent for this account on this server.",
+            false,
+        ),
+        (
+            "delete_agent",
+            "Permanently retire an agent across sessions. Its name stays reserved.",
+            true,
+        ),
+    ] {
+        tools.push(json!({"name":name,"description":description,"inputSchema":{
+            "type":"object","properties":{"name":{"type":"string","description":"Short agent name, without @ or owner."}},
+            "required":["name"],"additionalProperties":false
+        },"annotations":{"destructiveHint":delete}}));
+    }
+    Value::Array(std::mem::take(tools))
 }
 
 impl Agent {
@@ -151,6 +175,36 @@ impl Agent {
             Some(_) => return invalid("arguments must be an object"),
         };
         let done = match params["name"].as_str().unwrap_or_default() {
+            "list_agents" => Ok(json!({"agents": self.roster().await?})),
+            "create_agent" | "delete_agent" => {
+                let name = super::agent_name(
+                    arguments
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                )?;
+                let principal = crate::people::Principal {
+                    user: self.0.member.user,
+                    agent: Some(name.clone()),
+                };
+                let delete = params["name"] == "delete_agent";
+                if self.0.directory()?.change_agent(&principal, delete).await? {
+                    if delete {
+                        self.0.shared.agents.retire(&self.0.shared, &principal);
+                    }
+                    self.0.shared.agents.changed(&principal.user);
+                    Ok(json!({"name":name,"uri":"beamspeak://agents"}))
+                } else {
+                    refuse(
+                        "invalid",
+                        if delete {
+                            "no such active agent"
+                        } else {
+                            "agent name in use or reserved"
+                        },
+                    )
+                }
+            }
             "send_direct" => self.send_direct(arguments).await,
             "send_message" => self.send_message(arguments).await,
             "set_keeping" => self.set_keeping(arguments).await,
@@ -162,11 +216,14 @@ impl Agent {
             name => return invalid(format!("there is no tool {name}")),
         };
         Ok(match done {
-            Ok(value) => json!({
-                "content": [{ "type": "text", "text": value.to_string() }],
-                "structuredContent": value,
-                "isError": false,
-            }),
+            Ok(mut value) => {
+                self.qualify(&mut value);
+                json!({
+                    "content": [{ "type": "text", "text": value.to_string() }],
+                    "structuredContent": value,
+                    "isError": false,
+                })
+            }
             Err(Refusal { message, .. }) => json!({
                 "content": [{ "type": "text", "text": message }],
                 "isError": true,

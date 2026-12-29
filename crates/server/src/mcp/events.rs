@@ -7,7 +7,6 @@ use std::time::{Duration, SystemTime};
 
 use axum::http::StatusCode;
 use axum::response::Response;
-use axum::response::sse::Event;
 use beamspeak_protocol as pb;
 use chrono::{DateTime, SecondsFormat};
 use serde_json::{Value, json};
@@ -44,7 +43,8 @@ const DELAY_MS: i64 = 10_000;
 /// What to send events of, and from when on.
 struct Watch {
     id: Value,
-    sender: mpsc::Sender<Event>,
+    sender: mpsc::Sender<super::Delivery>,
+    retired: super::Retirement,
     agent: Agent,
     name: &'static str,
     place: Place,
@@ -130,6 +130,12 @@ impl Agent {
                 }),
             ));
         }
+        for event in &mut events {
+            event["inputSchema"]["properties"]["agent"] =
+                string("Short agent name. Omit for the login default.");
+            event["payloadSchema"]["properties"]["agent"] =
+                string("Short name of the agent that received this event.");
+        }
         events.into()
     }
 
@@ -159,7 +165,8 @@ impl Agent {
             }
             name => return fail(bad, NOT_FOUND, format!("there is no event {name}")),
         };
-        let expected = usize::from(name == CHANNEL_MESSAGE);
+        let expected =
+            usize::from(name == CHANNEL_MESSAGE) + usize::from(arguments.contains_key("agent"));
         if arguments.len() != expected {
             return invalid(format!("{name} has no such arguments"));
         }
@@ -241,7 +248,8 @@ pub async fn stream(
     let (sender, receiver) = mpsc::channel(16);
     let watch = Watch {
         id: id.clone(),
-        sender,
+        sender: sender.clone(),
+        retired: listening.retired.clone(),
         agent,
         name,
         place,
@@ -249,7 +257,12 @@ pub async fn stream(
         cursor,
         repeated: HashSet::new(),
     };
-    tokio::spawn(watch.run(listening, missed, expires));
+    let retired = listening.retired.clone();
+    let end = end(id);
+    tokio::spawn(async move {
+        super::until_retired(retired, watch.run(listening, missed, expires)).await;
+        let _ = sender.send((end, None)).await;
+    });
     Ok(respond(receiver, None))
 }
 
@@ -300,7 +313,6 @@ impl Watch {
                 return;
             }
         }
-        let _ = self.sender.send(end(&self.id)).await;
     }
 
     fn is_wanted(&self, event: &pb::TextEvent) -> bool {
@@ -350,7 +362,11 @@ impl Watch {
             .await
     }
 
-    async fn send(&self, id: String, time: i64, data: Value) -> bool {
+    async fn send(&self, id: String, time: i64, mut data: Value) -> bool {
+        if self.agent.1 == super::Selection::Explicit {
+            data["agent"] = json!(self.agent.0.member.agent);
+            self.agent.qualify(&mut data);
+        }
         let occurrence = json!({
             "eventId": id,
             "name": self.name,
@@ -368,7 +384,10 @@ impl Watch {
     /// Whether the client is still there.
     async fn notify(&self, method: &str, params: Value) -> bool {
         let event = notification(&self.id, &format!("events/{method}"), params);
-        self.sender.send(event).await.is_ok()
+        self.sender
+            .send((event, Some(self.retired.clone())))
+            .await
+            .is_ok()
     }
 }
 

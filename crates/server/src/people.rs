@@ -129,12 +129,53 @@ impl Directory {
     }
 
     /// Remembers an agent, so that others can mention it.
-    pub async fn meet_agent(&self, principal: &Principal) -> Result<()> {
+    pub async fn meet_agent(&self, principal: &Principal) -> Result<bool> {
         let key = format!("agent.{}", principal.key());
-        if self.store.get(&key).await?.is_none() {
-            self.store.set(&key, b"").await?;
+        if let Some(entry) = self.store.get(&key).await? {
+            return Ok(entry.value.is_empty());
         }
-        Ok(())
+        self.store.put(&key, b"", ABSENT, None).await?;
+        self.active_agent(principal).await
+    }
+
+    pub async fn active_agent(&self, principal: &Principal) -> Result<bool> {
+        let key = format!("agent.{}", principal.key());
+        Ok(self
+            .store
+            .get(&key)
+            .await?
+            .is_some_and(|e| e.value.is_empty()))
+    }
+
+    pub async fn agent_names(&self, user: &[u8; 32]) -> Result<Vec<String>> {
+        let prefix = format!("agent.{}-", hex(user));
+        let mut names = Vec::new();
+        for key in self.store.keys("agent").await? {
+            if let Some(name) = key.strip_prefix(&prefix)
+                && self
+                    .store
+                    .get(&key)
+                    .await?
+                    .is_some_and(|e| e.value.is_empty())
+            {
+                names.push(name.to_owned());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    pub async fn change_agent(&self, principal: &Principal, delete: bool) -> Result<bool> {
+        let key = format!("agent.{}", principal.key());
+        if delete {
+            if !self.active_agent(principal).await? {
+                return Ok(false);
+            }
+            self.store.set(&key, b"retired").await?;
+            Ok(true)
+        } else {
+            Ok(self.store.put(&key, b"", ABSENT, None).await?.is_some())
+        }
     }
 
     async fn text(&self, key: &str) -> Result<Option<String>> {
@@ -164,11 +205,8 @@ impl Directory {
             return Ok(None);
         }
         let principal = Principal { user, agent };
-        if principal.agent.is_some() {
-            let key = format!("agent.{}", principal.key());
-            if self.store.get(&key).await?.is_none() {
-                return Ok(None);
-            }
+        if principal.agent.is_some() && !self.active_agent(&principal).await? {
+            return Ok(None);
         }
         Ok(Some(principal))
     }

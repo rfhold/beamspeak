@@ -31,11 +31,14 @@ const MAX_IDLE: usize = 1000;
 
 #[derive(Default)]
 pub struct Agents {
+    // Keep retirement atomic with request dispatch, without one global writer.
+    pub lifecycle: [tokio::sync::RwLock<()>; 32],
     present: Mutex<HashMap<Principal, Agent>>,
     limits: Mutex<HashMap<Principal, RateLimiter>>,
 }
 
 struct Agent {
+    retired: tokio::sync::watch::Sender<bool>,
     member: Member,
     /// How many streams listen to each scope.
     scopes: HashMap<String, usize>,
@@ -60,6 +63,7 @@ pub enum News {
 
 /// Has an agent be in these scopes until dropped, and a bit longer.
 pub struct Listening {
+    pub retired: tokio::sync::watch::Receiver<bool>,
     shared: Arc<Shared>,
     member: Member,
     scopes: Vec<String>,
@@ -71,6 +75,23 @@ pub struct Listening {
 }
 
 impl Agents {
+    pub fn changed(&self, user: &[u8; 32]) {
+        for (principal, agent) in self.present.lock().unwrap().iter() {
+            if principal.user == *user {
+                let _ = agent.news.send(News::Listed);
+            }
+        }
+    }
+
+    pub fn retire(&self, shared: &Shared, principal: &Principal) {
+        shared.bodies.leave(principal);
+        let mut present = self.present.lock().unwrap();
+        if let Some(agent) = present.remove(principal) {
+            agent.retired.send_replace(true);
+            shared.hub.lock().unwrap().disconnect(&agent.member.id);
+        }
+    }
+
     /// Whether an agent may make another request now.
     pub fn allow(&self, principal: &Principal) -> bool {
         let mut limits = self.limits.lock().unwrap();
@@ -78,7 +99,12 @@ impl Agents {
             limits.retain(|_, limit| !limit.is_idle());
         }
         let limit = limits.entry(principal.clone());
-        let new = || RateLimiter::new(REQUESTS_PER_SECOND, REQUEST_BURST);
+        let factor = if principal.agent.is_none() {
+            MAX_STREAMS as f64
+        } else {
+            1.0
+        };
+        let new = || RateLimiter::new(REQUESTS_PER_SECOND * factor, REQUEST_BURST * factor);
         limit.or_insert_with(new).allow()
     }
 
@@ -130,6 +156,7 @@ pub fn listen(shared: &Arc<Shared>, member: &Member, scopes: Vec<String>) -> Opt
         let id = member.id.clone();
         tokio::spawn(hear(Arc::clone(shared), principal.clone(), id, queues));
         Agent {
+            retired: tokio::sync::watch::Sender::new(false),
             member,
             scopes: HashMap::new(),
             streams: 0,
@@ -154,6 +181,7 @@ pub fn listen(shared: &Arc<Shared>, member: &Member, scopes: Vec<String>) -> Opt
         *count += 1;
     }
     Some(Listening {
+        retired: agent.retired.subscribe(),
         shared: Arc::clone(shared),
         member: agent.member.clone(),
         scopes,

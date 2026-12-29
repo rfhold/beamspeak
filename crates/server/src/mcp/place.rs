@@ -24,7 +24,13 @@ const PLAIN: AsciiSet = NON_ALPHANUMERIC
     .remove(b'~');
 
 /// URI, name, title and description.
-pub const TEMPLATES: [(&str, &str, &str, &str); 3] = [
+pub const TEMPLATES: [(&str, &str, &str, &str); 4] = [
+    (
+        "beamspeak://agents/{agent}/{+path}",
+        "agent-resource",
+        "Agent resource",
+        "Use any resource path as this agent, for example mentions or directs.",
+    ),
     (
         "beamspeak://channels/{channel}{?before}",
         "channel",
