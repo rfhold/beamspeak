@@ -631,9 +631,10 @@ there and in `Cargo.toml`.
   Mac that made them.
 - The programs for Windows are not signed, so Windows warns about them. They
   need no installation.
-- The Android app is signed with the key in `~/.config/beamspeak/android.p12`, whose
-  password is in `android.password` beside it. `BEAMSPEAK_ANDROID_KEY` names another
-  one, without the ending. Keep a copy of both files: Android installs an update
+- The Android app is signed with the release key that all rfhold apps share, and
+  packaging refuses any other. Set `BEAMSPEAK_ANDROID_KEYSTORE` to its file and
+  `BEAMSPEAK_ANDROID_KEYSTORE_PASSWORD`, and `BEAMSPEAK_ANDROID_KEY_ALIAS` and
+  `BEAMSPEAK_ANDROID_KEY_PASSWORD` if they are needed. Android installs an update
   only if it has the same signature.
 - The app for iPhones and iPads needs Xcode and XcodeGen, and is not signed: open the
   archive in Xcode, which signs and uploads it. It is not in the App Store yet.

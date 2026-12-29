@@ -43,9 +43,13 @@ windows() { in_container windows packaging/windows/build.sh "$1" "${2#"$root"/}/
 
 # Phones only take an update that has the same signature as what it replaces.
 android() {
-    local key=${BEAMSPEAK_ANDROID_KEY:-$HOME/.config/beamspeak/android}
-    [[ -s $key.p12 && -s $key.password ]] || die "missing $key.p12 and $key.password, which sign the app"
-    mounts=(-v "$key.p12:/key.p12:ro" -v "$key.password:/key.password:ro")
+    local keystore=${BEAMSPEAK_ANDROID_KEYSTORE:-} name
+    [[ -n $keystore ]] || die 'set BEAMSPEAK_ANDROID_KEYSTORE'
+    [[ -s $keystore ]] || die 'BEAMSPEAK_ANDROID_KEYSTORE is not a file'
+    [[ -n ${BEAMSPEAK_ANDROID_KEYSTORE_PASSWORD:-} ]] || die 'set BEAMSPEAK_ANDROID_KEYSTORE_PASSWORD'
+    mounts=(-v "$(realpath -- "$keystore"):/keystore:ro")
+    # Without values, so that no password is in the arguments of Docker.
+    for name in KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do mounts+=(-e "BEAMSPEAK_ANDROID_$name"); done
     in_container android packaging/android/build.sh "$release_version" "$release_build" "${1#"$root"/}/$2"
 }
 
