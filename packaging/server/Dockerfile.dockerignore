@@ -1,0 +1,8 @@
+**
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates/**
+!scripts/build-web.sh
+!packaging/assets/beamspeak-backup
+!packaging/tests/encryption.sh
