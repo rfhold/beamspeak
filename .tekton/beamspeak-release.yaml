@@ -1,0 +1,75 @@
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  name: beamspeak-release
+  annotations:
+    pipelinesascode.tekton.dev/on-cel-expression: 'event == "push" && target_branch.matches("^refs/tags/v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$")'
+    pipelinesascode.tekton.dev/max-keep-runs: "10"
+    pipelinesascode.tekton.dev/task: "[https://git.holdenitdown.net/rfhold/homelab/raw/branch/main/src/components/tekton-tasks/service-promote-v1.yaml]"
+spec:
+  timeouts: { pipeline: 2h0m0s }
+  pipelineSpec:
+    results:
+      - name: published-images
+        type: string
+        value: '$(tasks.promote-release.results.images)'
+    tasks:
+      - name: validate-release
+        taskSpec:
+          results:
+            - { name: tag, type: string }
+          volumes:
+            - name: auth
+              secret: { secretName: "{{ git_auth_secret }}" }
+            - name: trusted-signers
+              secret: { secretName: release-trusted-signers }
+          steps:
+            - name: clone
+              image: docker.io/alpine/git:2.49.1@sha256:c0280cf9572316299b08544065d3bf35db65043d5e3963982ec50647d2746e26
+              workingDir: /workspace
+              volumeMounts:
+                - { name: auth, mountPath: /etc/git-auth, readOnly: true }
+              env:
+                - { name: REVISION, value: "{{ revision }}" }
+              script: |
+                #!/bin/sh
+                set -eu
+                printf '%s\n' "$REVISION" | grep -Eq '^[0-9a-f]{40}$'
+                cp /etc/git-auth/.gitconfig /root/.gitconfig
+                cp /etc/git-auth/.git-credentials /root/.git-credentials
+                git clone --no-checkout https://git.holdenitdown.net/rfhold/beamspeak source
+                cd source
+                git checkout --detach "$REVISION"
+                test "$(git rev-parse HEAD)" = "$REVISION"
+            - name: policy
+              image: docker.io/alpine/git:2.49.1@sha256:c0280cf9572316299b08544065d3bf35db65043d5e3963982ec50647d2746e26
+              workingDir: /workspace
+              volumeMounts:
+                - { name: trusted-signers, mountPath: /etc/release-signers, readOnly: true }
+              env:
+                - { name: SOURCE_BRANCH, value: "{{ source_branch }}" }
+              script: |
+                #!/bin/sh
+                set -eu
+                cd source
+                case "$SOURCE_BRANCH" in refs/tags/v*) tag="${SOURCE_BRANCH#refs/tags/}" ;; *) exit 1 ;; esac
+                printf '%s\n' "$tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+                object=$(git show-ref --verify --hash "$SOURCE_BRANCH")
+                test "$(git cat-file -t "$object")" = tag
+                test "$(git for-each-ref --format='%(tag)' "$SOURCE_BRANCH")" = "$tag"
+                test "$(git rev-parse "$object^{commit}")" = "$(git rev-parse HEAD)"
+                git merge-base --is-ancestor HEAD refs/remotes/origin/main
+                export GNUPGHOME=/tmp/release-gnupg
+                install -d -m 700 "$GNUPGHOME"
+                gpg --batch --no-autostart --import /etc/release-signers/signing-key.asc
+                git verify-tag "$object"
+                printf '%s' "$tag" > "$(results.tag.path)"
+      - name: promote-release
+        runAfter: [validate-release]
+        retries: 1
+        taskRef: { name: service-promote-v1 }
+        params:
+          - { name: revision, value: "{{ revision }}" }
+          - { name: version, value: $(tasks.validate-release.results.tag) }
+          - name: images
+            value: '[{"key":"image","repository":"cr.holdenitdown.net/rfhold/beamspeak-server","platforms":["amd64","arm64"],"user":"10001:10001"}]'

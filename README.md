@@ -722,7 +722,15 @@ just package server    # with the browser client and the account service; needs 
 The [server pipeline](.tekton/beamspeak-server.yaml) publishes one Linux image
 for amd64 and arm64 with the browser client, servers and account service.
 Homelab manages private deployments from `main` in `programs/beamspeak-server`.
-Public deployments use a separately approved GHCR digest in `programs/beamspeak`.
+
+The [release pipeline](.tekton/beamspeak-release.yaml) accepts only annotated
+`vX.Y.Z` tags with a trusted signature on a commit in `main` history.
+It verifies both architectures against the commit SHA and user `10001:10001`,
+then adds the version tag to the internal image and reports its digest.
+Homelab verifies the release and copies the image to GHCR under the commit SHA only.
+After backup checks, Homelab deploys the public server by digest through `programs/beamspeak`.
+The BeamSpeak pipeline needs no GHCR or deployment credentials.
+
 The two installations have independent accounts, stores and backups.
 For older stores, follow [Upgrading from protocol 4](#upgrading-from-protocol-4) first.
 
