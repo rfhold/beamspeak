@@ -99,7 +99,11 @@ fn parse_listener(input: &str) -> Result<SocketAddr, &'static str> {
     input
         .parse::<SocketAddr>()
         .ok()
-        .filter(|addr| addr.ip().is_loopback())
+        .filter(|addr| {
+            addr.ip().is_loopback()
+                || matches!(addr.ip(), std::net::IpAddr::V4(ip) if ip.is_private()
+                    && std::env::var("BEAMSPEAK_TLS_GATEWAY_POD_IP").ok() == Some(ip.to_string()))
+        })
         .ok_or("bind to loopback and use a local TLS reverse proxy for remote clients")
 }
 
@@ -123,6 +127,12 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::PublicKey => println!("{}", hex(issuer()?.public_key().as_bytes())),
         Command::Serve(args) => {
+            if !args.addr.ip().is_loopback()
+                && (!args.url.starts_with("https://")
+                    || args.servers.iter().any(|url| !url.starts_with("wss://")))
+            {
+                anyhow::bail!("gateway listeners require HTTPS and WSS");
+            }
             if args.url.starts_with("https://")
                 || args.servers.iter().any(|url| url.starts_with("wss://"))
             {

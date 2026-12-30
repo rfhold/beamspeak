@@ -171,7 +171,11 @@ fn parse_listener(input: &str) -> Result<SocketAddr, &'static str> {
     input
         .parse::<SocketAddr>()
         .ok()
-        .filter(|addr| addr.ip().is_loopback())
+        .filter(|addr| {
+            addr.ip().is_loopback()
+                || matches!(addr.ip(), std::net::IpAddr::V4(ip) if ip.is_private()
+                    && std::env::var("BEAMSPEAK_TLS_GATEWAY_POD_IP").ok() == Some(ip.to_string()))
+        })
         .ok_or("bind to loopback and use a local TLS reverse proxy for remote clients")
 }
 
@@ -201,6 +205,13 @@ fn parse_ice_server(text: &str) -> Result<IceServer, &'static str> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if !args.addr.ip().is_loopback() || !args.web_addr.ip().is_loopback() {
+        ensure!(
+            !args.public_urls.is_empty()
+                && args.public_urls.iter().all(|url| url.starts_with("wss://")),
+            "gateway listeners require WSS"
+        );
+    }
     if let Some(place) = &args.store
         && (args.public_urls.iter().any(|url| url.starts_with("wss://"))
             || args.accounts.starts_with("https://"))

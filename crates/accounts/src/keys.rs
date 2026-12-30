@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail, ensure};
 use axum::{Json, body::Bytes, extract::State, response::Response};
 use beamspeak_protocol::{self as pb, KeyAnswer, KeyOwner, KeyRequest, Message, Prekey};
-use beamspeak_store::{ABSENT, ATTEMPTS};
+use beamspeak_store::{ABSENT, ATTEMPTS, Entry};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -96,16 +96,19 @@ async fn exchange(store: &Store, issuer: Id, body: &[u8]) -> Result<KeyAnswer> {
     }
     // Keep only an unlinked digest after use, even when the device is removed.
     // Reserve before publication: a failed write can waste a key, never reuse it.
-    for key in &keys {
-        let marker = format!("prekey.{}", hex(&Sha256::digest(key)));
-        ensure!(
-            store
-                .values()
-                .put(&marker, b"", ABSENT, None)
-                .await?
-                .is_some()
-        );
-    }
+    let reservations: Vec<_> = keys
+        .iter()
+        .map(|key| {
+            let marker = format!("prekey.{}", hex(&Sha256::digest(key)));
+            let entry = Entry {
+                value: Vec::new(),
+                revision: ABSENT,
+                lifetime: None,
+            };
+            (marker, entry)
+        })
+        .collect();
+    store.values().add(&reservations).await?;
     let (published, unused) = store
         .change(&account, |record| {
             let linked = active(record, &device)?;
@@ -344,6 +347,16 @@ pub(crate) mod tests {
 
     async fn send(store: &Store, seed: u8, request: KeyRequest) -> Result<KeyAnswer> {
         exchange(store, device(9), &signed(seed, request)).await
+    }
+
+    #[tokio::test]
+    async fn sqlite_rolls_back_the_whole_reservation_on_a_duplicate() {
+        let store = fixture().await;
+        send(&store, 2, publish(2, BOB, &[11])).await.unwrap();
+        assert!(send(&store, 2, publish(2, BOB, &[12, 11])).await.is_err());
+        let answer = send(&store, 2, publish(2, BOB, &[12])).await.unwrap();
+        assert_eq!(answer.published, 1);
+        assert!(send(&store, 2, publish(2, BOB, &[11])).await.is_err());
     }
 
     #[tokio::test]
