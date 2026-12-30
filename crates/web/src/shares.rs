@@ -1,7 +1,7 @@
 //! What people in voice show each other, above whatever else is in view.
 
 use beamspeak_browser::Pictures;
-use beamspeak_core::{Share, ShareKind, ShareSize, State};
+use beamspeak_core::{LinkPhase, Share, ShareKind, ShareSize, State};
 use wasm_bindgen::JsCast;
 use web_sys::{Element, HtmlElement, HtmlVideoElement, MediaStream};
 
@@ -74,7 +74,12 @@ pub fn show(voice: &State, pictures: &Pictures) {
             };
             let title = voice.share_title(share);
             let note = match (share.watching, stream) {
-                (Some(_), None) => "Waiting for the picture",
+                (Some(_), None) => match voice.video.map(|link| link.phase) {
+                    Some(LinkPhase::Connecting) => "Connecting to the video relay",
+                    Some(LinkPhase::Failed) => "Video connection failed. Trying again",
+                    Some(LinkPhase::Connected) => "Video connected. Waiting for the picture",
+                    None => "Waiting for the video connection",
+                },
                 _ => "",
             };
             fill_in(&element, class, share, &title, note, stream);

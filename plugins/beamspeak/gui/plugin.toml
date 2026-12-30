@@ -1,7 +1,0 @@
-id = "beamspeak"
-name = "BeamSpeak"
-version = "0.1.0"
-contract = "1.21"
-entry = "init.js"
-description = "Manage BeamSpeak agents and route chat events to this session."
-capabilities = ["server-write"]

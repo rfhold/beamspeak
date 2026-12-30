@@ -4,6 +4,7 @@
 
 mod bodies;
 mod events;
+mod panel;
 mod place;
 mod tools;
 
@@ -327,12 +328,16 @@ async fn endpoint(
             agent = agent.select(&name).await?;
         }
         agent.check_rate()?;
-        let management = change || method == "tools/call" && params["name"] == "list_agents";
+        let management = change
+            || method == "tools/call"
+                && (params["name"] == "list_agents" || params["name"] == "manage_agents");
         if agent.1 == Selection::Retired
             && !management
             && (method == "events/stream"
                 || method == "tools/call"
-                || method == "resources/read" && params["uri"] != "beamspeak://agents")
+                || method == "resources/read"
+                    && params["uri"] != "beamspeak://agents"
+                    && params["uri"] != panel::URI)
         {
             return invalid("the default agent was deleted; choose another agent");
         }
@@ -589,7 +594,11 @@ impl Agent {
         }
         let lists = matches!(
             method,
-            "tools/list" | "resources/list" | "resources/templates/list" | "events/list"
+            "tools/list"
+                | "prompts/list"
+                | "resources/list"
+                | "resources/templates/list"
+                | "events/list"
         );
         if lists && params.get("cursor").is_some_and(|it| !it.is_null()) {
             return invalid("there are no more pages");
@@ -601,6 +610,7 @@ impl Agent {
                     // Only with a new version of the server, but clients that
                     // listen for it look again after it has restarted.
                     "tools": { "listChanged": true },
+                    "prompts": { "listChanged": true },
                     "resources": { "subscribe": true, "listChanged": true },
                     "extensions": { events::EXTENSION: {} },
                 },
@@ -608,6 +618,8 @@ impl Agent {
                 "ttlMs": MINUTE_MS,
                 "cacheScope": "private",
             }),
+            "prompts/list" => panel::prompts(),
+            "prompts/get" => self.prompt(params).await?,
             "tools/list" => json!({
                 "tools": tools::list(),
                 "ttlMs": MINUTE_MS,
@@ -635,6 +647,8 @@ impl Agent {
                     vec![]
                 };
                 resources.push(json!({"name":"agents","uri":"beamspeak://agents","mimeType":"application/json"}));
+                resources
+                    .push(json!({"name":"Agent manager","uri":panel::URI,"mimeType":panel::MIME}));
                 for name in names {
                     resources.push(json!({"name":format!("agent-{name}"),"uri":format!("beamspeak://agents/{name}/me"),"mimeType":"application/json"}));
                 }
@@ -660,6 +674,7 @@ impl Agent {
                     "cacheScope": "public",
                 })
             }
+            "resources/read" if params["uri"] == panel::URI => panel::document(),
             "resources/read" => {
                 let uri = params["uri"].as_str().unwrap_or_default();
                 let mut content = if uri == "beamspeak://agents" {

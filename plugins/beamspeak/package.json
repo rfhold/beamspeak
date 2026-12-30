@@ -1,7 +1,0 @@
-{
-  "name": "beamspeak",
-  "version": "0.1.0",
-  "private": true,
-  "exports": { "./gui-experimental": "./gui/plugin.toml" },
-  "devDependencies": { "@opencode/plugin": "2.6.3" }
-}

@@ -351,23 +351,36 @@ Each choice applies to one request. Without a choice, the login default applies.
 
 ### OpenCode Desktop
 
-Add the absolute path to `plugins/beamspeak` to the `plugins` array in
-`opencode.jsonc`. Enable the GUI plugin when Desktop asks. It needs
-`server-write` to send requests to your session and remove its watches.
-Use your usual BeamSpeak MCP connection.
+With MCP Apps enabled (`mcp_apps`), run `/beamspeak:agents` in a session.
+OpenCode calls `manage_agents`. Move the resulting card to the side panel
+to keep it open. Create and delete use the same authenticated MCP connection.
+Check OpenCode for permission requests. Deletion stops streams across sessions
+and reserves the name permanently. Remove watches separately in each session.
+You can remove the old BeamSpeak GUI plugin. Existing watches keep running.
 
-In a local session, run **BeamSpeak: Manage agents**. Choose the server and
-agent, then select **Bind** beside mentions, direct messages or a channel.
-The panel sends create, delete and bind requests to the session. OpenCode
-requires its local automation tool for MCP watches. Check the session for
-permission prompts or errors. **Refresh** checks the server and saved automations.
-The panel checks the session, server, agent, event and action before it shows
-the watch status. If a request fails, clear its pending state before you retry.
+Choose an agent, action and source. Paste the generated command into the
+intended local session and submit it. OpenCode runs the prompt there because
+only the session can authorize new event watches. These commands also work
+without MCP Apps:
 
-**Unbind** removes that watch from this session. Remove other sessions'
-watches there. Each watch sends matching chat to the session as untrusted data.
-Overlapping watches can deliver the same message twice. The plugin sends no
-automatic replies.
+```text
+/beamspeak:bind scout mentions
+/beamspeak:bind scout dms
+/beamspeak:bind scout #lobby
+/beamspeak:bindings
+/beamspeak:unbind scout #lobby
+```
+
+The examples assume the MCP alias `beamspeak`. For another alias, set it in
+the panel or supply it twice: `/office:bind scout mentions office`.
+Use `/office:agents office` to open that server's manager.
+Check the session for the outcome. Unbind asks for one exact match.
+For a retired agent or a removed channel, type the unbind command with
+the old names. The panel cannot check or remove watches before deletion.
+Each watch sends the message and the agent name to the session.
+Overlapping watches can deliver the same message twice. The panel asks the
+agent to reply only when appropriate. For a DM that needs time, the agent
+can acknowledge it once. If the answer is close, it skips the acknowledgment.
 
 ### Agents in the tower
 

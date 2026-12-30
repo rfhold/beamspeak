@@ -163,6 +163,10 @@ pub fn list() -> Value {
             "required":["name"],"additionalProperties":false
         },"annotations":{"destructiveHint":delete}}));
     }
+    tools.push(json!({"name":"manage_agents","title":"BeamSpeak agents",
+        "description":"Open the interactive agent manager and session command builder.",
+        "inputSchema":{"type":"object","properties":{"server":{"type":"string","description":"OpenCode MCP alias for generated commands."}},"additionalProperties":false},"annotations":{"readOnlyHint":true},
+        "_meta":{"ui":{"resourceUri":super::panel::URI}}}));
     Value::Array(std::mem::take(tools))
 }
 
@@ -175,6 +179,9 @@ impl Agent {
             Some(_) => return invalid("arguments must be an object"),
         };
         let done = match params["name"].as_str().unwrap_or_default() {
+            "manage_agents" => {
+                Ok(json!({"agents":self.roster().await?, "channels":self.channels()}))
+            }
             "list_agents" => Ok(json!({"agents": self.roster().await?})),
             "create_agent" | "delete_agent" => {
                 let name = super::agent_name(

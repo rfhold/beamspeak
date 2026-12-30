@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BeamSpeak agents</title>
+<style>
+  :root { color-scheme:light dark; font:14px/1.45 system-ui,sans-serif; --accent:light-dark(#006658,#75e4c8); --edge:color-mix(in srgb,CanvasText 17%,transparent); --soft:color-mix(in srgb,var(--accent) 9%,Canvas) }
+  * { box-sizing:border-box }
+  body { margin:0; color:CanvasText; background:Canvas }
+  main { max-width:680px; margin:auto; padding:16px; display:grid; gap:14px }
+  header,.line,form { display:flex; gap:8px; align-items:center; flex-wrap:wrap }
+  h1,h2,p { margin:0 }
+  h1 { font-size:19px; flex:1 }
+  h2 { font-size:14px }
+  small,p { font-size:13px; color:color-mix(in srgb,CanvasText 75%,Canvas) }
+  header::before { content:""; width:26px; height:26px; background:var(--accent); clip-path:polygon(0 35%,14% 35%,14% 65%,0 65%,0 35%,28% 35%,28% 8%,42% 8%,42% 92%,28% 92%,28% 35%,56% 35%,56% 20%,70% 20%,70% 80%,56% 80%,56% 35%,86% 35%,86% 42%,100% 42%,100% 58%,86% 58%,86% 35%) }
+  section { display:grid; gap:10px; min-width:0; border-top:1px solid var(--edge); padding-top:14px }
+  button,input,select { font:inherit; padding:8px 10px; border:1px solid var(--edge); border-radius:8px; min-width:0; max-width:100%; color:inherit; background:Canvas }
+  input,select { flex:1; width:100% }
+  button { cursor:pointer; font-weight:550; overflow-wrap:anywhere }
+  button:hover { border-color:var(--accent) }
+  button:disabled { opacity:.55; cursor:default }
+  button[aria-pressed=true],button[type=submit] { color:Canvas; background:var(--accent) }
+  .danger { color:light-dark(#b02235,#ffa4ad) }
+  #command { font:13px/1.6 monospace; background:var(--soft); border-color:transparent; flex:auto }
+  #status:empty,[hidden] { display:none }
+  #status { overflow-wrap:anywhere }
+  label { display:grid; gap:4px; font-size:13px }
+</style>
+<main>
+  <header><h1>BeamSpeak</h1><button id="refresh">Refresh</button></header>
+  <p role="status" id="status">Connecting…</p>
+  <section>
+    <h2>Agents</h2>
+    <div class="line" id="agents"></div>
+    <form id="create">
+      <input id="name" aria-label="New agent name" placeholder="New agent name" required minlength="2" maxlength="32" pattern="[a-zA-Z0-9][a-zA-Z0-9_\-]*[a-zA-Z0-9]" autocomplete="off">
+      <button type="submit">Create</button>
+    </form>
+    <div id="retire" hidden>
+      <button id="delete" class="danger"></button>
+      <div id="confirm" hidden>
+        <p id="warning"></p>
+        <div class="line"><button id="cancel">Cancel</button><button id="permanent" class="danger">Delete permanently</button></div>
+      </div>
+    </div>
+  </section>
+  <section>
+    <h2>Session watches</h2>
+    <label>OpenCode MCP alias<input id="alias" placeholder="beamspeak" maxlength="128" autocapitalize="off" spellcheck="false"></label>
+    <div class="line">
+      <select id="operation" aria-label="Action"><option value="bind">Bind</option><option value="unbind">Unbind</option><option value="bindings">List watches</option></select>
+      <select id="source" aria-label="Source"></select>
+    </div>
+    <input readonly id="command" aria-label="Session command">
+    <p>Select the command and paste it into the OpenCode session that should receive messages. Submit it there to apply it.</p>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let selected = "", sequence = 0, busy = false;
+const pending = new Map();
+function notify(method, params = {}) {
+  parent.postMessage({jsonrpc:"2.0", method, params}, "*");
+}
+function rpc(method, params) {
+  return new Promise((resolve, reject) => {
+    const id = ++sequence;
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(Error("No response. Refresh to check the result before trying again."));
+    }, 90000);
+    pending.set(id, message => {
+      clearTimeout(timer);
+      pending.delete(id);
+      if (message.error) reject(Error(message.error.message));
+      else resolve(message.result);
+    });
+    parent.postMessage({jsonrpc:"2.0", id, method, params}, "*");
+  });
+}
+function command() {
+  const op = $("operation").value, alias = $("alias").value.trim(), source = $("source").value;
+  const listing = op === "bindings";
+  $("source").hidden = listing;
+  const valid = /^[a-zA-Z0-9_-]+$/.test(alias) && (listing || selected);
+  const arg = /\s|["\\]/.test(source) ? JSON.stringify(source) : source;
+  $("command").value = valid ? `/${alias}:${op}${listing ? "" : ` ${selected} ${arg}`}${alias === "beamspeak" ? "" : ` ${alias}`}` : "";
+}
+function choose(name) {
+  selected = name;
+  for (const b of $("agents").children) b.setAttribute("aria-pressed", String(b.textContent === name));
+  $("retire").hidden = !name;
+  $("delete").hidden = false;
+  $("delete").textContent = `Delete ${name}…`;
+  $("confirm").hidden = true;
+  command();
+}
+function show(result, preferred) {
+  const {agents, channels} = result.structuredContent ?? JSON.parse(result.content[0].text);
+  $("agents").replaceChildren(...agents.map(name => {
+    const b = document.createElement("button");
+    b.textContent = name;
+    b.onclick = () => choose(name);
+    return b;
+  }));
+  const source = $("source"), previous = source.value;
+  source.replaceChildren(new Option("Mentions", "mentions"), new Option("Direct messages", "dms"),
+    ...channels.map(c => new Option("#" + c, "#" + c)));
+  if ([...source.options].some(o => o.value === previous)) source.value = previous;
+  choose(agents.includes(preferred) ? preferred : agents[0] ?? "");
+}
+async function call(name, args = {}) {
+  const result = await rpc("tools/call", {name, arguments:args});
+  if (result.isError) throw Error(result.content[0]?.text ?? "Request failed");
+  return result;
+}
+async function refresh(action, name) {
+  if (busy) return;
+  busy = true;
+  $("status").textContent = action ? "Waiting for BeamSpeak…" : "Refreshing…";
+  document.querySelector("main").inert = true;
+  choose(selected);
+  let changed = false;
+  try {
+    if (action) {
+      await call(action, {name});
+      changed = true;
+      $("name").value = "";
+    }
+    show(await call("manage_agents"), action === "create_agent" ? name : selected);
+    $("status").textContent = changed ? `${name} ${action === "create_agent" ? "created" : "deleted"}.` : "";
+  } catch (error) {
+    $("status").textContent = (changed ? "Change saved. Refresh failed: " : "") + error.message;
+  } finally {
+    busy = false;
+    document.querySelector("main").inert = false;
+  }
+}
+$("alias").oninput = $("source").onchange = $("operation").onchange = command;
+$("command").onclick = () => $("command").select();
+$("refresh").onclick = () => refresh();
+$("create").onsubmit = e => { e.preventDefault(); refresh("create_agent", $("name").value.toLowerCase()); };
+$("delete").onclick = () => {
+  $("delete").hidden = true;
+  $("warning").textContent = `Delete ${selected} across all sessions? This stops its streams and reserves its name permanently. Remove its session watches separately.`;
+  $("confirm").hidden = false;
+};
+$("cancel").onclick = () => choose(selected);
+$("permanent").onclick = () => refresh("delete_agent", selected);
+addEventListener("message", ({source, data}) => {
+  if (source !== parent || data?.jsonrpc !== "2.0") return;
+  if (data.method === "ui/notifications/tool-input") {
+    $("alias").value = data.params.arguments?.server ?? "";
+    command();
+  } else if (data.method === "ui/notifications/tool-result" && !busy) {
+    try {
+      if (data.params.isError) throw Error(data.params.content[0]?.text ?? "Unable to load agents");
+      show(data.params, selected);
+      $("status").textContent = "";
+    } catch (error) {
+      $("status").textContent = error.message;
+    }
+  } else if (data.method === "ui/notifications/host-context-changed" && data.params.theme) {
+    document.documentElement.style.colorScheme = data.params.theme;
+  } else pending.get(data.id)?.(data);
+});
+rpc("ui/initialize", {appInfo:{name:"BeamSpeak", version:"1.0.0"}, appCapabilities:{}, protocolVersion:"2026-01-26"})
+  .then(({hostContext}) => {
+    document.documentElement.style.colorScheme = hostContext?.theme ?? "light dark";
+    notify("ui/notifications/initialized");
+    new ResizeObserver(() => notify("ui/notifications/size-changed", {height:document.body.offsetHeight})).observe(document.body);
+  }).catch(e => { $("status").textContent = e.message; });
+</script>
+</html>

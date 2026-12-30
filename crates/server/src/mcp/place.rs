@@ -250,7 +250,7 @@ impl Agent {
     }
 
     /// Those that its person may enter.
-    fn channels(&self) -> Vec<String> {
+    pub(super) fn channels(&self) -> Vec<String> {
         let Talker { member, shared } = &self.0;
         let hub = shared.hub.lock().unwrap();
         let list = shared.channel_list(&hub, &member.user);
