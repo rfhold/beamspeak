@@ -10,7 +10,7 @@ RUN mkdir /tmp/vkd3d && cd /tmp/vkd3d && tar -xJf ../vkd3d.tar.xz --strip-compon
     && make -j"$(nproc)" && install vkd3d-compiler /usr/local/bin/
 
 FROM rust:1-trixie
-RUN apt-get update && apt-get install -y --no-install-recommends clang cmake icoutils librsvg2-bin nasm ninja-build zip \
+RUN apt-get update && apt-get install -y --no-install-recommends clang cmake icoutils just librsvg2-bin nasm ninja-build zip \
     && chmod -R a+w /usr/local/rustup
 ARG mingw=llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64
 ADD --checksum=sha256:7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be \

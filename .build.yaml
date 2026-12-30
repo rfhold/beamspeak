@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "application": "beamspeak",
+  "platforms": {
+    "windows": {
+      "environment": "windows-cross",
+      "dockerfile": "packaging/windows/Dockerfile",
+      "artifacts": ["beamspeak-windows-amd64-*.zip", "beamspeak-windows-arm64-*.zip"],
+      "cache": ["cargo", "rust-target"]
+    },
+    "android": {
+      "environment": "android",
+      "dockerfile": "packaging/android/Dockerfile",
+      "artifacts": ["beamspeak-android-*.apk"],
+      "cache": ["cargo", "rust-target", "gradle"]
+    },
+    "debian": {
+      "environment": "debian",
+      "dockerfile": "packaging/debian/Dockerfile",
+      "artifacts": ["beamspeak_*_amd64.deb", "beamspeak_*_arm64.deb"],
+      "cache": ["cargo", "rust-target"]
+    },
+    "arch": {
+      "environment": "arch",
+      "dockerfile": "packaging/arch/Dockerfile",
+      "artifacts": ["beamspeak-*-x86_64.pkg.tar.zst"],
+      "cache": ["cargo", "rust-target"]
+    },
+    "ios": {
+      "environment": "xcode",
+      "artifacts": ["beamspeak-ios-*.xcarchive.zip"],
+      "cache": ["cargo", "rust-target", "xcode"]
+    },
+    "macos": {
+      "environment": "xcode",
+      "artifacts": ["beamspeak-macos-*.zip"],
+      "cache": ["cargo", "rust-target"]
+    }
+  }
+}

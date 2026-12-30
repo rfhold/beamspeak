@@ -7,7 +7,12 @@ cd -- "$root"
 archive="$1/BeamSpeak.xcarchive" output="$1/$2"
 [[ $(uname -s) == Darwin ]] || die 'the app must be built on macOS'
 need cargo xcodegen xcodebuild ditto lipo
-release_identity
+if [[ ${3:-} == ci ]]; then
+    ci_identity
+    release_version=${release_version%%-*}
+else
+    release_identity
+fi
 
 scripts/build-phone.sh apple >&2
 cd apps/apple

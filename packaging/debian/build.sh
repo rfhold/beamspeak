@@ -5,7 +5,7 @@ umask 022
 source "$(dirname -- "${BASH_SOURCE[0]}")/../common.sh"
 cd -- "$root"
 arch=$1 what=$2 file=$3
-release_identity
+if [[ ${4:-} == ci ]]; then ci_identity; else release_identity; fi
 case $arch in
     amd64) machine=x86_64 ;;
     arm64) machine=aarch64 ;;

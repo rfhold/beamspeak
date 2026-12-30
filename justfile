@@ -6,6 +6,7 @@ check:
     cargo clippy --workspace --all-targets --locked -- -D warnings
     cargo clippy -p beamspeak-web -p beamspeak-spatial -p beamspeak-media --target wasm32-unknown-unknown --locked -- -D warnings
     cargo test --workspace --locked
+    bash packaging/tests/ci.sh
     packaging/tests/publish.sh
 
 web:
@@ -14,6 +15,9 @@ web:
 # Build packages into target/packages: arch, debian, windows, macos, ios, android or server.
 package platform:
     packaging/package.sh {{ quote(platform) }}
+
+ci platform:
+    bash packaging/ci.sh {{ quote(platform) }}
 
 # Upload packages to Forgejo: linux, windows, macos or android. `github` puts all that are built there.
 publish platform *mode:

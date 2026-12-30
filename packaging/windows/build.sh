@@ -5,7 +5,8 @@ umask 022
 source "$(dirname -- "${BASH_SOURCE[0]}")/../common.sh"
 cd -- "$root"
 arch=$1 file=$root/$2
-release_identity
+if [[ ${3:-} == ci ]]; then ci_identity; else release_identity; fi
+numeric_version=${release_version%%-*}
 case $arch in
     amd64) machine=x86_64 ;;
     arm64) machine=aarch64 ;;
@@ -37,8 +38,8 @@ icotool -c -o "$work/beamspeak.ico" "$work"/{16,32,48}.png --raw="$work/256.png"
 cat >"$work/beamspeak.rc" <<RC
 1 ICON "beamspeak.ico"
 1 VERSIONINFO
-FILEVERSION ${release_version//./,},$release_build
-PRODUCTVERSION ${release_version//./,},$release_build
+FILEVERSION ${numeric_version//./,},$release_build
+PRODUCTVERSION ${numeric_version//./,},$release_build
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
@@ -58,15 +59,23 @@ END
 RC
 # In a place that stays, or else everything would be built again.
 resources="$CARGO_TARGET_DIR/$machine-resources.o"
+if [[ ${3:-} == ci ]]; then resources="$CARGO_TARGET_DIR/$machine-$release_version-$release_build.o"; fi
 (cd "$work" && "$machine-w64-mingw32-windres" beamspeak.rc -O coff -o resources.o)
 cmp -s "$work/resources.o" "$resources" || cp "$work/resources.o" "$resources"
 
 name=${triple//-/_}
 export "CARGO_TARGET_${name^^}_LINKER=$machine-w64-mingw32-clang" "AR_$name=llvm-ar" \
     "CC_$name=$machine-w64-mingw32-clang" "CXX_$name=$machine-w64-mingw32-clang++"
-export RUSTFLAGS="-C target-feature=+crt-static -C link-arg=$resources"
+export RUSTFLAGS="-C target-feature=+crt-static"
 export CARGO_PROFILE_RELEASE_STRIP=symbols
-cargo build --locked --release --target "$triple" -p beamspeak-desktop -p beamspeak-spatial
+if [[ ${3:-} == ci ]]; then
+    for binary in beamspeak-desktop beamspeak-spatial; do
+        cargo rustc --locked --release --target "$triple" -p "$binary" --bin "$binary" -- -C "link-arg=$resources"
+    done
+else
+    export RUSTFLAGS="$RUSTFLAGS -C link-arg=$resources"
+    cargo build --locked --release --target "$triple" -p beamspeak-desktop -p beamspeak-spatial
+fi
 
 mkdir "$work/BeamSpeak"
 cp "$CARGO_TARGET_DIR/$triple/release/beamspeak-desktop.exe" "$work/BeamSpeak/beamspeak.exe"

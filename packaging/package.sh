@@ -24,19 +24,6 @@ in_container() {
         "beamspeak-$name" "$@" >&2
 }
 
-arch() {
-    local work=$1
-    need makepkg cargo
-    cargo build --locked --release -p beamspeak-desktop -p beamspeak-spatial
-    install_client target/release "$work/stage"
-    cp packaging/arch/PKGBUILD "$work/"
-    cd "$work"
-    BEAMSPEAK_VERSION=$release_version BEAMSPEAK_BUILD=$release_build BEAMSPEAK_STAGE="$work/stage" \
-        BUILDDIR="$work" PKGDEST="$work" SRCDEST="$work" LOGDEST="$work" PKGEXT=.pkg.tar.zst \
-        makepkg --force --nocolor --nosign >&2
-    cd "$root"
-}
-
 # In a container, so that it links to the libraries of Debian 13.
 debian() { in_container debian packaging/debian/build.sh "$1" client "${2#"$root"/}/$3"; }
 windows() { in_container windows packaging/windows/build.sh "$1" "${2#"$root"/}/$3"; }
@@ -54,7 +41,7 @@ android() {
 }
 
 case "$#:${1:-}" in
-    1:arch) package_release linux-arch-amd64 arch ;;
+    1:arch) package_release linux-arch-amd64 bash packaging/arch/build.sh local ;;
     1:debian) for it in amd64 arm64; do package_release "linux-deb-$it" debian "$it"; done ;;
     1:windows) for it in amd64 arm64; do package_release "windows-$it" windows "$it"; done ;;
     1:macos) package_release macos packaging/macos/build.sh ;;

@@ -655,6 +655,31 @@ cargo run -p beamspeak-desktop -- wss://voice.example.com
 
 ## Packages and deployment
 
+### Unsigned CI builds
+
+The worker runs `just ci PLATFORM` inside the toolchain from `.build.yaml`.
+The checkout needs the `crates/video/libvpx` submodule.
+The worker sets `CI=true`, `BUILD_PLATFORM`, `BUILD_VERSION`, `BUILD_NUMBER`,
+`BUILD_REVISION` and an absolute `BUILD_OUTPUT_DIR`. Use a separate `target/`
+cache per platform. The Arch toolchain needs a non-root user for `makepkg`.
+
+For `BUILD_VERSION=0.1.0-rc.8` and `BUILD_NUMBER=8`, the output directory contains these files:
+
+| Platform | Files | Package metadata |
+| --- | --- | --- |
+| `windows` | `beamspeak-windows-amd64-0.1.0-rc.8-8.zip`, `beamspeak-windows-arm64-0.1.0-rc.8-8.zip` | Numeric version `0.1.0.8` |
+| `android` | `beamspeak-android-0.1.0-rc.8-8.apk` | Version name `0.1.0-rc.8`, code `1000008` |
+| `debian` | `beamspeak_0.1.0~rc.8-8_amd64.deb`, `beamspeak_0.1.0~rc.8-8_arm64.deb` | Version `0.1.0~rc.8-8` |
+| `arch` | `beamspeak-0.1.0rc.8-8-x86_64.pkg.tar.zst` | `pkgver=0.1.0rc.8`, `pkgrel=8` |
+| `ios` | `beamspeak-ios-0.1.0-rc.8-8.xcarchive.zip` | Bundle version `8`, short version `0.1.0` |
+| `macos` | `beamspeak-macos-0.1.0-rc.8-8.zip` | Bundle version `8`, short version `0.1.0` |
+
+Use build numbers from 1 through 9999. Increase the number for each build of the same numeric version.
+CI requires no credentials. A separate downstream step signs the Android APK with a BeamSpeak-specific key and handles Apple signatures.
+Android rejects updates across different keys.
+
+### Local packages and publication
+
 These need [just](https://just.systems):
 
 ```sh

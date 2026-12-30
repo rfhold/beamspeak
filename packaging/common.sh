@@ -26,6 +26,18 @@ release_identity() {
     release_dir="$root/target/packages/v$version-$build"
 }
 
+ci_identity() {
+    [[ ${BUILD_VERSION:?} =~ ^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)(-rc\.[1-9][0-9]*)?$ ]] ||
+        die 'expected MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-rc.N'
+    [[ ${BUILD_NUMBER:?} =~ ^[1-9][0-9]{0,3}$ ]] || die 'use a build number from 1 through 9999'
+    release_build=$BUILD_NUMBER
+    release_version=$BUILD_VERSION
+    case "$BUILD_PLATFORM" in
+        debian) release_version=${BUILD_VERSION/-rc./~rc.} ;;
+        arch) release_version=${BUILD_VERSION/-rc./rc.} ;;
+    esac
+}
+
 artifact_metadata() {
     local release="$release_version-$release_build"
     signature=unsigned

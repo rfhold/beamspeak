@@ -9,10 +9,15 @@ work=$1 output="$1/$2"
 [[ $(uname -s) == Darwin ]] || die 'the app must be built on macOS'
 need cargo rustup cmake jq lipo iconutil sips ditto plutil
 xcrun --find metal >/dev/null || die 'Xcode with its Metal toolchain is needed'
-release_identity
+if [[ ${3:-} == ci ]]; then
+    ci_identity
+    release_version=${release_version%%-*}
+else
+    release_identity
+fi
 
 signer=-
-if [[ ${BEAMSPEAK_PACKAGE_LOCAL:-0} != 1 ]]; then
+if [[ ${3:-} != ci && ${BEAMSPEAK_PACKAGE_LOCAL:-0} != 1 ]]; then
     identity=${BEAMSPEAK_MACOS_SIGN_IDENTITY:-}
     profile=${BEAMSPEAK_MACOS_NOTARY_PROFILE:-}
     [[ -n $identity && -n $profile ]] ||
@@ -82,6 +87,10 @@ cat >"$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 plutil -lint "$app/Contents/Info.plist" >&2
+
+if [[ ${3:-} == ci ]]; then
+    exec ditto -c -k --sequesterRsrc --keepParent "$app" "$output"
+fi
 
 sign=(/usr/bin/codesign --force --sign "$signer" --entitlements packaging/macos/BeamSpeak.entitlements)
 if [[ $signer != - ]]; then sign+=(--options runtime --timestamp); fi
