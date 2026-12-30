@@ -11,7 +11,7 @@ check:
 web:
     scripts/build-web.sh
 
-# Build packages into target/packages: arch, debian, windows, macos, ios or android. `server` is for `just deploy`.
+# Build packages into target/packages: arch, debian, windows, macos, ios, android or server.
 package platform:
     packaging/package.sh {{ quote(platform) }}
 
@@ -22,14 +22,6 @@ publish platform *mode:
 # Upload the packages for all platforms, with a list of them.
 publish-archive *mode:
     packaging/publish-archive.sh all {{ mode }}
-
-# Install the server package from `just package server` on the machine.
-deploy *args:
-    cd infra/pulumi && bun install --frozen-lockfile && pulumi up --stack prod {{ args }}
-
-# `down FOLDER` keeps a last backup there and deletes the machine. `up BACKUP` brings it back.
-spin direction place:
-    scripts/spin.sh {{ quote(direction) }} {{ quote(place) }}
 
 # Put the page in website/ at beamspeak.io.
 site *args:

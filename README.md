@@ -717,35 +717,14 @@ Debian and `CCB4720047B4EC562427C25900CE9E4919AD3CB3` for Arch.
 ```sh
 just web               # the browser client
 just package server    # with the browser client and the account service; needs Docker
-just deploy            # installs that on the machine behind beamspeak.io
 ```
 
-`infra/pulumi` describes a Hetzner machine, the DNS records and what
-runs there: all servers and the account service, each as a user of its own, and
-Caddy for TLS. `just deploy` needs the tokens for Hetzner, Cloudflare and the Pulumi
-backend, and must run from an address in `adminCidrs`. The private server's tower
-has the others in it, never the other way around. Set the Pulumi secrets
-`storeKey` and `backupKey` to distinct 64-digit lowercase hex values. Deploy
-refuses a plaintext database, a change of key in place, or `machines: 3`.
+The [server pipeline](.tekton/beamspeak-server.yaml) publishes one Linux image
+for amd64 and arm64 with the browser client, servers and account service.
+Homelab manages private deployments from `main` in `programs/beamspeak-server`.
+Public deployments use a separately approved GHCR digest in `programs/beamspeak`.
+The two installations have independent accounts, stores and backups.
 For older stores, follow [Upgrading from protocol 4](#upgrading-from-protocol-4) first.
-
-A machine costs the same while it is switched off, so spinning down deletes it:
-
-```sh
-just spin down ~/backups                            # a last backup, then away with it
-just spin up ~/backups/beamspeak-20261225T120000Z.tar
-```
-
-The servers stop for the last backup, which is restored on this computer to see
-that it works. For this check set `BEAMSPEAK_BACKUP_KEY` to the local path of
-the matching backup key. Pulumi then asks before it deletes anything, and if you decline,
-the servers start again. The address, DNS records and keys stay. The same way
-back also replaces a machine that was lost. New machines get new certificates,
-and Let's Encrypt gives only five a week for the same name.
-
-`backupKeys` in the stack's configuration lists the public SSH keys that may
-fetch backups from the machine, and can do nothing else there. A new machine
-refuses to start without a backup, unless told to begin with `none`.
 
 ## Security
 

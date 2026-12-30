@@ -385,10 +385,10 @@ clash, and servers refuse invisible characters that would hide a clash.
 
 ## Deployment
 
-`infra/pulumi` runs four servers on beamspeak.io: `private`, `public`,
+Homelab manages four servers on beamspeak.io: `private`, `public`,
 `thinktank` and `bool`. All need an account and an invite, and an invite to one is good for
-that one only. They share a small machine with the account service. Each runs as
-a user of its own, but whoever breaks out of one could reach all. Caddy
+that one only. They share a small machine with the account service. Each runs in
+a separate container with its own data directory. Caddy
 serves the browser client and passes on WebSockets on one domain, so an invite
 link is all that a guest needs. DNS does not go through Cloudflare's proxy,
 which would not carry voice. `private` and `bool` are gateways to `public` and

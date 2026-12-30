@@ -61,7 +61,6 @@ case "$#:${1:-}" in
     1:ios) package_release ios packaging/ios/build.sh ;;
     1:android) package_release android android ;;
     1:server)
-        # Only for `just deploy`, so it is not published.
         [[ -f target/web/index.html ]] || die "run just web first, as the server package has the browser client"
         release_identity
         file="target/packages/beamspeak-server_$release_version-${release_build}_amd64.deb"
