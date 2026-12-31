@@ -108,7 +108,7 @@ try {
   const friend = serve(
     FRIEND, FRIEND_WEB, "--store", join(folder, "friend.sqlite"), "--members", "--trust-gateway", url(PRIVATE),
   );
-  const open = serve(PUBLIC, PUBLIC_WEB);
+  const open = serve(PUBLIC, PUBLIC_WEB, "--video-port", "18829");
   await until("servers", () =>
     service.log && [hidden, open, friend].every((it) => it.log.includes("web client")));
   const claim = hidden.log.match(/become the owner: (\S+)/)[1];
@@ -131,12 +131,39 @@ try {
   await shows(page, "members");
   step("a new account becomes the owner, with the link that the server printed");
 
+  await lobby(page);
+  await press(page, "voice");
+  await shows(page, "mute");
   await page.reload();
-  await connect(page, url(PRIVATE));
   await status(page, "Connected");
+  await label(page, "title", "lobby");
+  await label(page, "voice", "Join voice");
+  assert.equal(await page.eval(`document.getElementById("mute").hidden`), true);
+  assert.equal(await page.eval(`localStorage.getItem("beamspeak.room")`), `${url(PRIVATE)}\nlobby`);
+  step("a reload returns to the channel quietly, without voice or another passkey");
+  const marker = await page.eval(`localStorage.getItem("beamspeak.identity")`);
+  assert.match(marker, /^protected-v1:/);
+  await page.eval(`localStorage.setItem("beamspeak.identity", "protected-v1:damaged")`);
   await page.reload();
+  await shows(page, "recovery");
+  assert.equal(await page.eval(`localStorage.getItem("beamspeak.identity")`), "protected-v1:damaged");
+  await page.eval(`localStorage.setItem("beamspeak.identity", ${JSON.stringify(marker)})`);
+  await press(page, "retry");
+  await status(page, "Connected");
+  await label(page, "title", "lobby");
+  step("a conflicting device marker blocks return and retry keeps the original key");
+  await press(page, "leave");
+  await page.reload();
+  await ready(page);
+  assert.equal(await page.eval(`localStorage.getItem("beamspeak.room")`), null);
+  assert.equal(await page.eval(`document.querySelector("#recent option").value`), url(PRIVATE));
+  step("Leave cancels automatic return and keeps only the server address in recents");
   await connect(page, url(PUBLIC));
   await status(page, "Connected");
+  await page.navigate(`${web(PRIVATE_WEB)}?server=${encodeURIComponent(url(PRIVATE))}`);
+  await status(page, "Connected");
+  await holds("the explicit server", page, `localStorage.getItem("beamspeak.room") === "${url(PRIVATE)}\\n"`);
+  step("an explicit destination overrides the previous server");
   step("the account works on both servers, without signing in again");
 
   await newDevice(page);
@@ -147,6 +174,7 @@ try {
   await shows(page, "members");
 
   const type = async (address) => {
+    await press(page, "leave");
     await page.reload();
     await ready(page);
     await page.selectAll();
@@ -232,7 +260,10 @@ try {
   await browser.eval(`void [...document.querySelectorAll("#devices li button")].forEach((it, i) => i === 2 && it.click())`);
   await until("one less", async () => (await browser.count("#devices li")) === 3);
   await page.reload();
-  await connect(page, url(PRIVATE));
+  await shows(page, "notice");
+  await shows(page, "sign-in");
+  assert.equal(await page.eval(`localStorage.getItem("beamspeak.room")`), null);
+  await press(page, "sign-in");
   await shows(page, "start");
   step("a device can be signed out");
 
@@ -277,7 +308,6 @@ try {
   await holds("code to be used", page, `sessionStorage.getItem("beamspeak.sign-in") === null`);
   await sleep(3000);
   await page.navigate(web(PRIVATE_WEB));
-  await connect(page, url(PRIVATE));
   await status(page, "Connected");
   step("the 3D client leads to signing in, and back");
 
@@ -336,16 +366,18 @@ try {
   step("a removed server is gone from the list");
 
   const logged = () => page.text("logs");
-  const choose = (label) => page.eval(`(() => {
+  const choose = async (label) => {
+    await holds("available retention options", page, `!document.querySelector("#keep button").disabled`);
+    await page.eval(`(() => {
     document.querySelector("#keep button").click();
     [...document.querySelectorAll("#keep li")].find((it) => it.textContent === ${JSON.stringify(label)}).click();
-  })()`);
+    })()`);
+  };
   const kept = () => page.eval(`document.querySelector("#keep button").textContent`);
   const again = async () => {
     await page.reload();
-    await connect(page, url(PRIVATE));
     await status(page, "Connected");
-    await lobby(page);
+    await label(page, "title", "lobby");
     await shows(page, "keep");
   };
   await shows(page, "keep");
@@ -394,6 +426,15 @@ try {
   assert.equal(await page.eval(`document.querySelector("#keep ul").hidden`), true);
   assert.equal(await kept(), "Kept for good");
   step("controls stay while channels load, and the dropdown works with keys");
+
+  await holds("personal shortcut", page, `!!document.querySelector('#channels [data-channel="side"][data-remembered]')`);
+  await page.eval(`document.querySelector("#creation summary").click()`);
+  await fill("created-name", "side");
+  await page.eval(`document.querySelector("#created-private").checked = false`);
+  await submit("create-channel");
+  await holds("listed channel", page, `!!document.querySelector('#channels [data-channel="side"]:not([data-remembered])') && !document.querySelector("#creation").open`);
+  assert.equal(await kept(), "Kept for good");
+  step("an owner lists a shortcut without changing the channel in view");
 
   await page.eval(`void (window.confirm = () => false)`);
   await choose("Not kept");
@@ -451,7 +492,8 @@ try {
   await browser.navigate(authorize());
   await signIn(browser);
   await shows(browser, "consent");
-  assert.match(await browser.text("consent"), /Test Agent \(x\) wants to use 127\.0\.0\.1/);
+  assert.match(await browser.text("consent"), /Test Agent \(x\) wants access to 127\.0\.0\.1/);
+  assert.match(await browser.text("consent"), /write as any of your agents/);
   assert.equal(await browser.text("owner"), "@Ann/");
   assert.equal(await browser.eval(`document.getElementById("agent").value`), "test-agent");
   await browser.eval(`void (document.getElementById("agent").value = "Scout")`);
@@ -545,7 +587,12 @@ try {
   const renewed = await refresh(tokens.refresh_token);
   assert.equal(renewed.status, 200, JSON.stringify(renewed.body));
   assert.notEqual(renewed.body.refresh_token, tokens.refresh_token);
-  assert.equal((await ask(renewed.body.access_token, "tools/list")).body.result.tools.length, 8);
+  const tools = (await ask(renewed.body.access_token, "tools/list")).body.result.tools;
+  for (const name of ["send_message", "list_agents", "manage_agents", "enter_tower"]) {
+    assert.ok(tools.some((tool) => tool.name === name), name);
+  }
+  const agentChannels = await ask(renewed.body.access_token, "resources/read", { uri: "beamspeak://channels" });
+  assert.ok(JSON.parse(agentChannels.body.result.contents[0].text).channels.some((it) => it.channel === "side"));
   await browser.activate();
   await browser.navigate("about:blank");
   await browser.navigate(accounts);
@@ -667,7 +714,7 @@ try {
   await guest.navigate("about:blank");
   // Reopen the conversation on a new sender session with Bob offline.
   await page.reload();
-  await connect(page, url(PRIVATE));
+  await label(page, "title", "lobby");
   await holds("nothing new after coming back", page, `${direct("Bob")}?.className === ""`);
   await page.eval(`void ${direct("Bob")}.click()`);
   await says(page, "got it");
@@ -687,7 +734,6 @@ try {
   await lobby(page);
   await page.eval(`void window.releaseKeys()`);
   await guest.navigate(web(PUBLIC_WEB));
-  await connect(guest, url(PRIVATE));
   await holds("new offline message", guest, `${direct("Ann")}?.className === "unread"`);
   await guest.eval(`void ${direct("Ann")}.click()`);
   await says(guest, "see you soon @Bob");
@@ -986,7 +1032,6 @@ try {
   await pressCall(page);
   step("the phone in 3D shows private messages, and calls");
   await guest.navigate(web(PUBLIC_WEB));
-  await connect(guest, url(PRIVATE));
   await status(guest, "Connected");
 
   const seen = (page, text) => page.eval(
@@ -1013,6 +1058,7 @@ try {
   for (const each of [guest, page]) await says(each, "in the tower");
   await write(guest, "oh no");
   await says(page, "oh no");
+  await says(guest, "oh no");
   await pick(guest, wrote("oh no"), "Delete");
   for (const each of [guest, page]) {
     await until("the message to go", async () => !(await seen(each, "oh no")));
@@ -1039,7 +1085,6 @@ try {
   await says(page, "calm");
   assert.equal(await seen(page, "still here"), false);
   await page.reload();
-  await connect(page, url(PRIVATE));
   await holds("the block after coming back", page, `!!${listed("Bob")}?.querySelector('[data-action="unblock"]')`);
   await shot(page, "web-blocked-list");
   await page.eval(`void ${listed("Bob")}.querySelector('[data-action="unblock"]').click()`);
@@ -1066,7 +1111,6 @@ try {
   await guest.eval(`void Object.keys(localStorage).filter(name => name.startsWith("beamspeak.keys."))
     .forEach(name => localStorage.removeItem(name))`);
   await guest.reload();
-  await connect(guest, url(PRIVATE));
   for (const [each, name] of [[guest, "Ann"], [page, "Bob"]]) {
     await holds(`conversation with ${name}`, each, `!!${direct(name)}`);
     await each.eval(`void ${direct(name)}.click()`);
@@ -1126,6 +1170,7 @@ try {
   };
   const invited = async (link) => {
     await guest.activate();
+    await press(guest, "leave");
     await guest.reload();
     await connect(guest, link);
     await shows(guest, "preview");
@@ -1181,6 +1226,7 @@ try {
   await page.eval(`void document.querySelector("#roster-lists [data-code]").click()`);
   await until("no invites", async () => (await page.count("#roster-lists [data-code]")) === 0);
   await guest.activate();
+  await press(guest, "leave");
   await guest.reload();
   await connect(guest, unused);
   await trouble(guest, "already used");
@@ -1199,6 +1245,7 @@ try {
   await openChannel(guest, "den");
   await status(guest, "Connected");
   assert.deepEqual(await guest.eval(`[...document.querySelectorAll("#channels [data-channel]")].map((it) => it.dataset.channel)`), ["den"]);
+  assert.equal(await guest.eval(`localStorage.getItem("beamspeak.room")`), null);
   assert.equal(await guest.eval(`document.getElementById("members").hidden`), true);
   await shot(guest, "web-guest");
   await page.activate();

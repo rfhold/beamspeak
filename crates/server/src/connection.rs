@@ -727,6 +727,11 @@ impl Client {
             }
             self.talker.member.outbox.send(0, Body::KeepEvent(event));
         }
+        if history.is_some()
+            && let Err(err) = shared.remember(&self.talker.member.user, &scope).await
+        {
+            eprintln!("cannot remember an opened channel: {err:#}");
+        }
         self.scopes.insert(scope);
         Ok(())
     }

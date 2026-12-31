@@ -1,5 +1,6 @@
 import AVFAudio
 import AudioToolbox
+import UIKit
 import UserNotifications
 
 private let callCategory = "call"
@@ -37,6 +38,17 @@ final class Notices: NSObject, UNUserNotificationCenterDelegate {
     /// The system asks the user only once.
     func ask() {
         center.requestAuthorization(options: [.alert, .sound]) { @Sendable _, _ in }
+    }
+
+    func manage() {
+        Task {
+            let settings = await center.notificationSettings()
+            if settings.authorizationStatus == .notDetermined {
+                ask()
+            } else if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
+                await UIApplication.shared.open(url)
+            }
+        }
     }
 
     func alert(_ it: Notice) {

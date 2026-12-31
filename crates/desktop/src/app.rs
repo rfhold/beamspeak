@@ -3,8 +3,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use beamspeak_core::{
-    ContactAction, Earlier, Entry, Erase, Inviting, Limit, LinkPhase, MAX_INVITED, MAX_TEXT_BYTES,
-    Member, State, Talk, parse_server, put_first,
+    ContactAction, Earlier, Entry, Inviting, Limit, LinkPhase, MAX_INVITED, MAX_TEXT_BYTES, Member,
+    State, Talk, parse_server, put_first,
 };
 use beamspeak_tower::{Layout, Site};
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -56,8 +56,6 @@ pub struct BeamSpeak {
     pub(crate) connected: bool,
     /// Why connecting did not work.
     pub(crate) problem: Option<String>,
-    /// What else the user entered, by server.
-    added: HashMap<String, Vec<String>>,
     /// The URL of the server that the user connected to.
     pub(crate) home: String,
     /// Where the user was before, the last one first.
@@ -106,6 +104,10 @@ pub struct BeamSpeak {
     window: Option<AnyWindowHandle>,
     /// Whether to do that once the user closes the window.
     pub(crate) keeps_running: bool,
+    pub(crate) notifications: bool,
+    pub(crate) microphone: Option<(String, String)>,
+    pub(crate) microphones: Option<Vec<(String, String)>>,
+    pub(crate) finding_microphones: bool,
 }
 
 /// What the user types into. All of it belongs to one window.
@@ -257,6 +259,9 @@ impl Inputs {
                 connect_as(this, event, window, cx)
             }),
             cx.subscribe_in(&new_channel, window, move |this, _, event, window, cx| {
+                if let InputEvent::Change = event {
+                    cx.notify();
+                }
                 enter(this, event, window, cx)
             }),
             cx.subscribe_in(&new_person, window, move |this, _, event, window, cx| {
@@ -332,7 +337,6 @@ impl BeamSpeak {
             people: Rc::default(),
             connected: false,
             problem: None,
-            added: HashMap::new(),
             home: String::new(),
             recent: start.recent,
             moving: None,
@@ -362,6 +366,10 @@ impl BeamSpeak {
             ticking: None,
             window: Some(window.window_handle()),
             keeps_running: start.keep_running,
+            notifications: true,
+            microphone: None,
+            microphones: None,
+            finding_microphones: false,
         };
         if start.connect {
             this.connect(window, cx);
@@ -430,6 +438,16 @@ impl BeamSpeak {
     fn apply(&mut self, update: Update, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let mut window = window;
         match update {
+            Update::Microphones(devices) => {
+                self.finding_microphones = false;
+                self.microphones = Some(devices);
+            }
+            Update::Notifications(on) => {
+                self.notifications = on;
+                if !on {
+                    self.calm_all(cx);
+                }
+            }
             // Whatever was still on its way when the user left is ignored.
             _ if !self.connected => return,
             Update::State(state, voice) => {
@@ -443,11 +461,6 @@ impl BeamSpeak {
                 self.unread.remove(&state.server);
                 if state.is_online() && state.server == self.home {
                     put_first(&mut self.recent, &self.home);
-                }
-                for channel in state.mentioned.iter().chain([&state.channel]) {
-                    if !channel.is_empty() && !self.channels_of(&state).contains(channel) {
-                        self.list_channel(&state.server, channel);
-                    }
                 }
                 let before = self.place();
                 let was_online = self.state.as_ref().is_some_and(State::is_online);
@@ -466,11 +479,6 @@ impl BeamSpeak {
                 self.arrive(before, window, cx);
             }
             Update::Talk(Talk::Erase(erase)) => {
-                if let Erase::Channel { server, channel } = &erase
-                    && let Some(added) = self.added.get_mut(server)
-                {
-                    added.retain(|it| it != channel);
-                }
                 for ((server, channel), log) in &mut self.logs {
                     log.erase(|entry| erase.covers(server, channel, entry), cx);
                 }
@@ -502,6 +510,10 @@ impl BeamSpeak {
             Update::ShareProblem(why) => self.share_failed(why),
             Update::Problem(problem) => {
                 self.disconnect(window, cx);
+                self.problem = Some(problem);
+            }
+            Update::IdentityProblem(problem) => {
+                self.connected = false;
                 self.problem = Some(problem);
             }
         }
@@ -618,17 +630,12 @@ impl BeamSpeak {
     /// What to list for this server.
     pub(crate) fn channels_of(&self, state: &State) -> Vec<String> {
         let mut channels: Vec<_> = state.channels.iter().map(|it| it.name.clone()).collect();
-        for channel in self.added.get(&state.server).into_iter().flatten() {
-            if !channels.contains(channel) {
+        for channel in state.mentioned.iter().chain([&state.channel]) {
+            if !channel.is_empty() && !channels.contains(channel) {
                 channels.push(channel.clone());
             }
         }
         channels
-    }
-
-    fn list_channel(&mut self, server: &str, name: &str) {
-        let added = self.added.entry(server.into()).or_default();
-        added.push(name.into());
     }
 
     pub(crate) fn send(&self, command: Command) {
@@ -646,7 +653,6 @@ impl BeamSpeak {
         self.connected = true;
         self.problem = None;
         self.logs.clear();
-        self.added.clear();
         self.unread.clear();
         self.home = parse_server(&server).0;
         self.layout = Layout::default();
@@ -769,18 +775,47 @@ impl BeamSpeak {
         });
     }
 
-    /// Joins the channel typed below the list, adding it to the list.
-    fn enter_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn typed_channel(&self, cx: &App) -> String {
         let name = self.inputs.new_channel.read(cx).value();
-        let name = name.trim().trim_start_matches('#').to_string();
-        if name.is_empty() {
+        name.trim().trim_start_matches('#').trim().to_string()
+    }
+
+    pub(crate) fn create_channel(
+        &mut self,
+        server: &str,
+        name: &str,
+        private: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = &self.state else { return };
+        if state.server != server
+            || !state.is_online()
+            || !state.is_owner
+            || !state.can_create_channel
+            || name != self.typed_channel(cx)
+            || name.is_empty()
+            || state
+                .channels
+                .iter()
+                .any(|it| it.name == name && !it.remembered)
+        {
             return;
         }
-        if let Some(state) = &self.state
-            && !self.channels_of(state).contains(&name)
-        {
-            let server = state.server.clone();
-            self.list_channel(&server, &name);
+        self.send(Command::CreateChannel {
+            server: server.into(),
+            name: name.into(),
+            private,
+        });
+        self.inputs
+            .new_channel
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    fn enter_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.typed_channel(cx);
+        if name.is_empty() {
+            return;
         }
         self.join(&name, cx);
         self.inputs
@@ -1028,7 +1063,14 @@ impl BeamSpeak {
         if self.managed.is_empty() {
             return Some((false, state.roster.as_ref()?.inviting.clone()));
         }
-        let access = state.access.as_ref()?;
+        let access = state.access.as_ref().filter(|it| it.name == self.managed)?;
+        if !state
+            .channels
+            .iter()
+            .any(|it| it.name == self.managed && !it.remembered)
+        {
+            return None;
+        }
         Some((access.private, access.inviting.clone()))
     }
 

@@ -60,7 +60,9 @@ fn constraints(device_id: &str) -> Result<MediaStreamConstraints, JsValue> {
     Reflect::set(&audio, &"echoCancellation".into(), &true.into())?;
     Reflect::set(&audio, &"noiseSuppression".into(), &true.into())?;
     if !device_id.is_empty() {
-        Reflect::set(&audio, &"deviceId".into(), &device_id.into())?;
+        let device = Object::new();
+        Reflect::set(&device, &"exact".into(), &device_id.into())?;
+        Reflect::set(&audio, &"deviceId".into(), &device)?;
     }
     let constraints = MediaStreamConstraints::new();
     constraints.set_audio(&audio);

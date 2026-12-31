@@ -1,6 +1,8 @@
 //! Everything that an app draws, apart from the messages.
 
-use beamspeak_core::{Contact, Earlier, Member, State, Status, hex, name_dots, name_hue};
+use beamspeak_core::{
+    Client, Contact, Earlier, Limit, Member, State, Status, hex, name_dots, name_hue,
+};
 
 use crate::files::Sending;
 use crate::log::known;
@@ -8,6 +10,8 @@ use crate::shares::{Share, shares};
 
 #[derive(Debug, Clone, PartialEq, Default, uniffi::Record)]
 pub struct Screen {
+    pub in_tower: bool,
+    pub can_enter_tower: bool,
     /// Whether the user has chosen a server.
     pub connected: bool,
     /// Its URL.
@@ -39,6 +43,14 @@ pub struct Screen {
     /// Whether the user was only let into some channels of the server in view.
     pub is_guest: bool,
     pub is_owner: bool,
+    pub can_manage: bool,
+    pub can_create_channel: bool,
+    pub members: Option<crate::Members>,
+    pub can_manage_servers: bool,
+    pub layout_version: u64,
+    pub tower_slots: Vec<TowerSlot>,
+    pub servers_problem: Option<String>,
+    pub account_link: Option<String>,
     /// The servers to choose from, the home first.
     pub sites: Vec<Site>,
     pub has_directs: bool,
@@ -62,6 +74,8 @@ pub struct Screen {
     pub silenced: bool,
     /// How long messages stay there. Empty if that is not known.
     pub keep: String,
+    /// Available to writers of retention policy once the server confirms it.
+    pub retention: Vec<Retention>,
     pub voice: Voice,
     /// Whether the user can show others something where they are in voice, for
     /// [`crate::Phone::share`].
@@ -172,11 +186,19 @@ impl Relation {
 }
 
 #[derive(Debug, Clone, PartialEq, Default, uniffi::Record)]
+pub struct TowerSlot {
+    pub label: String,
+    pub rooms: Vec<String>,
+    pub occupied: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, uniffi::Record)]
 pub struct Site {
     pub name: String,
     pub url: String,
     pub shown: bool,
     pub unread: bool,
+    pub can_rename: bool,
     pub rooms: Vec<Room>,
 }
 
@@ -190,6 +212,8 @@ pub struct Room {
     pub talking: bool,
     /// Whether only those who were let in may enter.
     pub private: bool,
+    /// Only the user's own list includes this name.
+    pub remembered: bool,
     /// Whether the user may let others in.
     pub can_invite: bool,
     /// Whether the user was let in themselves, for [`crate::Phone::give_up`].
@@ -248,6 +272,8 @@ pub struct Face {
 
 #[derive(Debug, Clone, PartialEq, Default, uniffi::Record)]
 pub struct Voice {
+    pub server: String,
+    pub channel: String,
     /// Whether the user is in voice, no matter where.
     pub on: bool,
     /// Whether that is in the place in view.
@@ -287,6 +313,18 @@ fn face(name: &str) -> Face {
 }
 
 impl Place {
+    fn private(view: &State) -> bool {
+        beamspeak_core::is_direct(&view.channel) || view.channel.starts_with("inbox/")
+    }
+
+    pub fn matches(&self, client: &Client) -> bool {
+        let phone = client.phone();
+        let view = phone.unwrap_or_else(|| client.state());
+        phone.is_some_and(Self::private) == self.is_private
+            && view.server == self.server
+            && view.channel == self.channel
+    }
+
     pub fn of(state: &State, is_private: bool) -> Self {
         Self {
             server: state.server.clone(),
@@ -300,9 +338,53 @@ impl Place {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct Retention {
+    pub label: String,
+    pub confirmation: Option<String>,
+}
+
+impl Retention {
+    pub fn choices(view: &State) -> Vec<(Limit, Self)> {
+        let Some(keep) = view
+            .keep
+            .filter(|it| view.is_online() && it.writable && it.settled)
+        else {
+            return Vec::new();
+        };
+        let mut limits = Limit::CHOICES.to_vec();
+        if !limits.contains(&keep.limit) {
+            limits.push(keep.limit);
+            limits.sort();
+        }
+        limits
+            .into_iter()
+            .map(|limit| {
+                let confirmation = (limit < keep.limit).then(|| match limit {
+                    Limit::Nothing => "Delete all messages kept here, for everyone?".into(),
+                    _ => "Delete older messages beyond this limit, for everyone?".into(),
+                });
+                (
+                    limit,
+                    Self {
+                        label: limit.label(),
+                        confirmation,
+                    },
+                )
+            })
+            .collect()
+    }
+}
+
 impl Screen {
     /// Draws what one server and the place in view there have to say.
-    pub fn show(&mut self, state: &State, phone: Option<&State>, voice: &State) {
+    pub fn show(
+        &mut self,
+        state: &State,
+        phone: Option<&State>,
+        voice: &State,
+        at: Option<beamspeak_tower::Position>,
+    ) {
         let view = phone.unwrap_or(state);
         self.connected = true;
         self.alias.clone_from(&state.alias);
@@ -311,17 +393,19 @@ impl Screen {
         self.status = view.status.label().into();
         // The page about the invite says it.
         self.trouble = view.status.trouble().filter(|_| state.preview.is_none());
-        self.tip.clone_from(&state.tip);
+        self.tip = view.tip.clone().or_else(|| state.tip.clone());
         self.preview = state.preview.as_ref().map(|it| Invitation {
             title: it.title(),
             text: it.explain(),
         });
         self.is_guest = state.is_guest;
         self.is_owner = state.is_owner;
+        self.can_manage = state.is_online() && state.can_manage;
+        self.can_create_channel = state.is_online() && state.is_owner && state.can_create_channel;
         self.needs_sign_in = matches!(state.status, Status::SignIn(_));
         self.needs_invite = state.needs_invite;
         self.has_directs = state.has_directs;
-        self.place = Place::of(view, phone.is_some());
+        self.place = Place::of(view, phone.is_some_and(Place::private));
         self.can_attach = view.file_limit > 0 && view.closed.is_none();
         let sending = view.sending.iter().map(|it| Sending {
             id: it.id,
@@ -348,9 +432,18 @@ impl Screen {
         self.has_earlier = view.earlier != Earlier::Nothing;
         self.loading_earlier = view.earlier == Earlier::Loading;
         self.keep = view.keep.map(|it| it.limit.label()).unwrap_or_default();
+        self.retention = Retention::choices(view)
+            .into_iter()
+            .map(|it| it.1)
+            .collect();
         let on = voice.in_voice;
-        let here = (&voice.server, &voice.channel) == (&view.server, &view.channel);
+        let here = (&voice.server, &voice.channel) == (&view.server, &view.channel)
+            || (self.in_tower
+                && !self.place.is_private
+                && voice.channel == beamspeak_tower::CHANNEL);
         self.voice = Voice {
+            server: voice.server.clone(),
+            channel: voice.channel.clone(),
             on,
             here: on && here,
             title: voice.title(),
@@ -363,7 +456,18 @@ impl Screen {
         };
         self.can_share = on && voice.can_share;
         self.shares = shares(voice);
-        let captions = if on { voice } else { view }.captions().into_iter();
+        let source = if on { voice } else { view };
+        let mut nearby;
+        let source = if source.channel == beamspeak_tower::CHANNEL {
+            nearby = source.clone();
+            nearby
+                .members
+                .retain(|_, member| at.is_some_and(|at| audible(member, at)));
+            &nearby
+        } else {
+            source
+        };
+        let captions = source.captions().into_iter();
         let captions = captions.map(|(name, remark)| Caption {
             name: name.into(),
             hue: name_hue(name),
@@ -372,6 +476,7 @@ impl Screen {
         self.captions = captions.collect();
         self.delete_account_link =
             has_account(state).then(|| format!("{}/#delete", state.accounts));
+        self.account_link = has_account(state).then(|| format!("{}/", state.accounts));
         self.home_title = match has_account(state) {
             true => "Contacts".into(),
             false => "Home".into(),
@@ -405,6 +510,8 @@ impl Screen {
         };
         self.voice.here = false;
         self.can_silence = false;
+        self.retention.clear();
+        self.keep.clear();
         self.groups.clear();
         self.sending.clear();
         self.can_attach = false;
@@ -413,6 +520,33 @@ impl Screen {
             self.captions.clear();
         }
     }
+}
+
+fn audible(member: &Member, at: beamspeak_tower::Position) -> bool {
+    !member.blocked
+        && member
+            .pose
+            .is_some_and(|pose| beamspeak_tower::in_earshot(at, pose.position))
+}
+
+#[test]
+fn tower_captions_need_an_audible_unblocked_speaker() {
+    use beamspeak_voice::proximity::Pose;
+    let mut speaker = Member::default();
+    let at = [0.0; 3];
+    assert!(!audible(&speaker, at));
+    speaker.pose = Some(Pose::at(at));
+    assert!(audible(&speaker, at));
+    speaker.blocked = true;
+    assert!(!audible(&speaker, at));
+    speaker.blocked = false;
+    let slot = beamspeak_tower::Slot {
+        floor: 0,
+        side: beamspeak_tower::Side::Right,
+    };
+    let room = |n| beamspeak_tower::spot(slot, Some(n));
+    speaker.pose = Some(Pose::at(room(0)));
+    assert!(!audible(&speaker, room(1)));
 }
 
 fn has_account(state: &State) -> bool {

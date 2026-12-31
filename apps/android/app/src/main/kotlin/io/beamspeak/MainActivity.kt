@@ -17,8 +17,14 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions
 import androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 
 class MainActivity : ComponentActivity() {
+    var openTowerPanel by mutableStateOf(false)
+    var foreground by mutableStateOf(false)
+        private set
     private val permission = registerForActivityResult(RequestMultiplePermissions()) {
         val act = wanted
         wanted = null
@@ -43,8 +49,14 @@ class MainActivity : ComponentActivity() {
                 val screen = app.screen
                 val isPrivate = screen?.connected == true && screen.place.isPrivate
                 LaunchedEffect(isPrivate) { if (isPrivate) askForNotices() }
-                if (screen == null) LockedProfile { app.openProfile() }
-                else if (screen.connected) Conversation(screen, app.log, app.phone, this)
+                if (screen == null) LockedProfile {
+                    app.openProfile()
+                    if (app.screen != null) {
+                        take(intent)
+                        app.phone.setAttentive(foreground)
+                    }
+                }
+                else if (screen.connected) TowerHost(screen, app.phone, this)
                 else Welcome(screen, app.phone)
             }
         }
@@ -67,10 +79,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        foreground = true
         if (app.screen != null) app.phone.setAttentive(true)
     }
 
     override fun onPause() {
+        foreground = false
         if (app.screen != null) app.phone.setAttentive(false)
         super.onPause()
     }
@@ -79,7 +93,12 @@ class MainActivity : ComponentActivity() {
         if (intent?.action == OPEN || intent?.action == ANSWER) {
             val (server, scope) = app.notices.placeOf(intent) ?: return
             if (app.screen == null) return
-            if (intent.action == ANSWER) answer(server, scope) else app.phone.open(server, scope)
+            if (intent.action == ANSWER) {
+                answer(server, scope)
+            } else {
+                openTowerPanel = app.screen?.let { it.inTower && it.home == server } == true
+                app.phone.open(server, scope)
+            }
             return
         }
         val address = intent?.data?.toString() ?: return
@@ -93,9 +112,18 @@ class MainActivity : ComponentActivity() {
             .onFailure { tell("There is no browser to sign in with.") }
     }
 
-    fun joinVoice() = talk { app.phone.joinVoice() }
+    fun joinVoice() {
+        val from = app.screen ?: return
+        talk {
+            val now = app.screen ?: return@talk
+            if (from.place == now.place && from.inTower == now.inTower) app.phone.joinVoice()
+        }
+    }
 
-    fun answer(server: String, scope: String) = talk { app.phone.answer(server, scope) }
+    fun answer(server: String, scope: String) = talk {
+        openTowerPanel = app.screen?.let { it.inTower && it.home == server } == true
+        app.phone.answer(server, scope)
+    }
 
     /** Asks for the microphone first. Without it, the user can still listen. */
     private fun talk(join: () -> Unit) = ask(listOf(RECORD_AUDIO) + notices) { join() }

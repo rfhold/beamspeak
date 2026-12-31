@@ -4,9 +4,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use beamspeak_browser::{
-    Capture, Config, Engine, Notices, Ringer, SignIn, Standing, accept_files, is_attentive, leave,
-    load_alias, load_identity, look_up, on_attention, on_seen, pick_files, read_file, returned,
-    save_alias, window,
+    Capture, Config, Engine, Notices, Ringer, SignIn, Standing, accept_files, gave_up,
+    is_attentive, last_room, leave, load_alias, load_identity, look_up, on_attention, on_seen,
+    pick_files, read_file, returned, save_alias, save_last_room, window,
 };
 use beamspeak_core::{
     Allowed, Attachment, Client, ContactAction, Identity, Sound, Status, TICK, Talk, hex,
@@ -26,6 +26,7 @@ use crate::files::{self, Use};
 use crate::notices;
 use crate::page::{self, Page, View};
 use crate::{mention, menu, shares};
+use beamspeak_browser::captions;
 
 /// How long to wait in milliseconds for a server to say what it wants, before
 /// showing the first page without that.
@@ -38,6 +39,8 @@ struct App {
     engine: Option<Engine>,
     /// Whether connecting includes signing in, because the user just asked for it.
     sign_in: bool,
+    /// Avoid rewriting storage on every tick or undoing Leave in another tab.
+    remembered: Option<String>,
     /// How the user stands with the server at this URL.
     standing: Option<(String, Standing)>,
     ringer: Ringer,
@@ -48,11 +51,16 @@ struct App {
 struct Handle(Rc<RefCell<App>>);
 
 pub fn start() -> Result<(), String> {
+    let explicit = window()
+        .location()
+        .hash()
+        .is_ok_and(|hash| !hash.is_empty());
     let app = Handle(Rc::new(RefCell::new(App {
         identity: load_identity()?,
         page: Page::new(&load_alias()),
         engine: None,
         sign_in: false,
+        remembered: None,
         standing: None,
         ringer: Ringer::default(),
         notices: Notices::default(),
@@ -64,11 +72,19 @@ pub fn start() -> Result<(), String> {
     app.0.borrow_mut().notices.on_open(open);
     if let Some(sign_in) = returned() {
         page::restore_form();
-        app.connect(Some(sign_in));
+        app.connect(Some(sign_in), None);
     } else if page::asked_for().is_some() {
-        app.connect(None);
+        app.connect(None, None);
         page::forget_asked_for();
+    } else if !gave_up()
+        && !explicit
+        && let Some((server, channel)) = last_room()
+    {
+        get::<HtmlInputElement>("server").set_value(&server);
+        get::<HtmlInputElement>("direct").set_checked(false);
+        app.connect(None, Some(channel));
     } else {
+        page::show_recent();
         page::show_destination(None);
         app.look_up();
         Timeout::new(PATIENCE, page::begin).forget();
@@ -91,8 +107,16 @@ impl Handle {
             let app = self.clone();
             page::on_submit(id, move || action(&app));
         };
-        on_submit("connect", |app| app.connect(None));
+        on_submit("connect", |app| app.connect(None, None));
         on_submit("new-channel", Self::enter_channel);
+        on_submit("create-channel", |app| {
+            let name = page::value("created-name");
+            let Some(name) = channel_name(&name) else {
+                return;
+            };
+            let private = get::<HtmlInputElement>("created-private").checked();
+            app.update(|client| client.create_channel(name, private));
+        });
         on_submit("new-direct", |app| {
             let people = page::take("person");
             let people = people
@@ -236,11 +260,17 @@ impl Handle {
             }
         });
         on("mute", "click", Self::toggle_mute);
+        on("caption-mic", "click", |app| {
+            if let Some(engine) = &app.0.borrow().engine {
+                captions::toggle(engine);
+            }
+        });
         on("call", "click", Self::toggle_call);
         let app = self.clone();
         menu::on_choose("microphone", move |id| {
             menu::choose("microphone", &id);
             if let Some(engine) = &app.0.borrow().engine {
+                captions::stop(engine);
                 engine.choose_microphone(id);
             }
         });
@@ -408,7 +438,7 @@ impl Handle {
         });
     }
 
-    fn connect(&self, sign_in: Option<SignIn>) {
+    fn connect(&self, sign_in: Option<SignIn>, resume: Option<String>) {
         let url = page::value("server");
         let mut app = self.0.borrow_mut();
         // The name of an account takes the place of whatever was chosen before.
@@ -416,13 +446,16 @@ impl Handle {
             || matches!(app.standing(), Some(Standing::SignedIn(name)) if !name.is_empty());
         let alias = if named { String::new() } else { page::alias() };
         save_alias(&alias);
-        if let (None, Some(Standing::SignedOut(accounts))) = (&sign_in, app.standing()) {
+        if let (None, None, Some(Standing::SignedOut(accounts))) =
+            (&resume, &sign_in, app.standing())
+        {
             page::save_form();
             let key = hex(&app.identity.public_key());
             return leave(accounts, &key, &alias, parse_server(&url).1.is_some());
         }
         // Whoever comes back without success should not be sent there again.
-        app.sign_in = sign_in.is_none();
+        app.sign_in = sign_in.is_none() && resume.is_none();
+        app.remembered = None;
         let started = Engine::start(Config {
             url: url.clone(),
             identity: app.identity.clone(),
@@ -434,7 +467,13 @@ impl Handle {
         match started {
             Ok(engine) => {
                 app.page.open(&parse_server(&url).0);
-                engine.update(|client| client.set_attentive(is_attentive()));
+                engine.choose_microphone(menu::value("microphone"));
+                engine.update(|client| {
+                    client.set_attentive(is_attentive());
+                    if let Some(channel) = resume.filter(|name| !name.is_empty()) {
+                        client.join(&channel);
+                    }
+                });
                 let (mut changes, handle) = (engine.state.clone(), self.clone());
                 app.engine = Some(engine);
                 app.refresh();
@@ -451,10 +490,17 @@ impl Handle {
 
     fn leave(&self) {
         let mut app = self.0.borrow_mut();
+        save_last_room(None);
+        if let Some(engine) = &app.engine {
+            captions::stop(engine);
+        }
         app.engine = None;
         app.ringer.play(None);
         app.notices.close_all();
         app.page.close("");
+        page::show_recent();
+        page::show_options();
+        page::focus("server");
         shares::clear();
         files::clear();
         drop(app);
@@ -491,8 +537,7 @@ impl Handle {
 
     fn enter_channel(&self) {
         let name = page::take("channel");
-        let name = name.trim_start_matches('#');
-        if !name.is_empty() {
+        if let Some(name) = channel_name(&name) {
             self.0.borrow_mut().page.list_channel(name);
             self.join(name);
         }
@@ -872,6 +917,19 @@ impl Handle {
     }
 }
 
+fn channel_name(input: &str) -> Option<&str> {
+    let name = input.trim().trim_start_matches('#').trim();
+    let code = name.strip_prefix("ch-").unwrap_or(name);
+    if input.contains("#invite=")
+        || name.starts_with("invite=")
+        || (code.len() == 32 && code.bytes().all(|c| c.is_ascii_hexdigit()))
+    {
+        let _ = window().alert_with_message("Use the invite field for an invite link or code.");
+        return None;
+    }
+    (!name.is_empty()).then_some(name)
+}
+
 /// The page with the user's contacts.
 fn app_contacts(handle: &Handle) {
     let on = |id, action: fn(&Handle)| {
@@ -1014,12 +1072,56 @@ impl App {
         if changed || self.page.is_blank() {
             let state = engine.state.borrow_and_update().clone();
             let phone = engine.phone.borrow_and_update().clone();
+            let captions_available = captions::available(engine);
             let voice = engine.voice.borrow_and_update();
             self.page.show(&state, &voice, phone.as_ref());
             self.ringer.play(Sound::of(&voice));
             let is_attentive = is_attentive();
             self.notices.follow_calls(&voice.ringing, is_attentive);
+            let button = get::<web_sys::HtmlButtonElement>("caption-mic");
+            button.set_hidden(!captions_available);
+            button.set_text_content(Some(if voice.caption_problem.is_some() {
+                "Local captions unavailable · Turn off"
+            } else if voice.captioning {
+                "Stop captioning"
+            } else {
+                "Caption my default mic"
+            }));
+            let _ = button.set_attribute(
+                "aria-pressed",
+                if voice.captioning { "true" } else { "false" },
+            );
             drop(voice);
+            if state.home_denied {
+                if last_room().is_some_and(|(url, _)| url == self.page.home()) {
+                    save_last_room(None);
+                }
+                self.remembered = None;
+            } else if state.server == self.page.home() {
+                match &state.status {
+                    Status::Online
+                        if !state.is_guest && state.preview.is_none() && state.channels_ready =>
+                    {
+                        if self.remembered.is_none() {
+                            page::remember_server(&state.server);
+                            get::<HtmlInputElement>("server").set_value(&state.server);
+                        }
+                        if self.remembered.as_ref() != Some(&state.channel) {
+                            save_last_room(Some((&state.server, &state.channel)));
+                            self.remembered = Some(state.channel.clone());
+                        }
+                    }
+                    Status::SignIn(_) | Status::Refused(_) | Status::Online
+                        if state.is_guest || !state.is_online() =>
+                    {
+                        if last_room().is_some_and(|(url, _)| url == state.server) {
+                            save_last_room(None);
+                        }
+                        self.remembered = None;
+                    }
+                    _ => {}
+                }
+            }
             match state.status {
                 Status::Online => self.sign_in = false,
                 Status::SignIn(_) if std::mem::take(&mut self.sign_in) => sign_in(engine),

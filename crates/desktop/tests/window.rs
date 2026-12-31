@@ -136,6 +136,86 @@ fn chat(text: &str) -> Chat {
 }
 
 #[test]
+fn creating_a_remembered_channel_is_distinct_from_opening_it() {
+    for private in [true, false] {
+        let mut tester = Tester::online();
+        let mut owner = state();
+        owner.is_owner = true;
+        owner.can_create_channel = true;
+        owner.channels[1].remembered = true;
+        tester.update(at(&owner));
+        tester.act(|window, cx| window.click("new-channel", cx));
+        tester.act(|window, cx| window.input("#music", cx));
+        let button = if private {
+            "create-private-channel"
+        } else {
+            "create-channel"
+        };
+        tester.act(|window, cx| window.click(button, cx));
+        assert_eq!(
+            tester.command(),
+            Some(Command::CreateChannel {
+                server: HERE.into(),
+                name: "music".into(),
+                private
+            })
+        );
+        assert_eq!(tester.command(), None);
+    }
+}
+
+#[test]
+fn unlocking_the_identity_retries_without_leaving_or_sending_voice() {
+    let mut tester = Tester::new(true);
+    let request = tester.command();
+    assert!(matches!(
+        request,
+        Some(Command::Connect {
+            direct_voice: false,
+            ..
+        })
+    ));
+    tester.update(Update::IdentityProblem("Unlock the keyring.".into()));
+    assert_eq!(tester.command(), None);
+    tester.act(|window, cx| window.click("connect", cx));
+    assert_eq!(tester.command(), request);
+    tester.update(at(&state()));
+    assert_eq!(tester.command(), None);
+}
+
+#[test]
+fn choosing_a_microphone_alone_never_joins_voice() {
+    let mut tester = Tester::online();
+    tester.act(|window, cx| window.click("contacts", cx));
+    tester.act(|window, cx| window.click("microphones", cx));
+    assert_eq!(tester.command(), Some(Command::ListMicrophones));
+    tester.update(Update::Microphones(vec![("input:7".into(), "Desk".into())]));
+    tester.act(|window, cx| window.click(("microphone", 1usize), cx));
+    assert_eq!(
+        tester.command(),
+        Some(Command::Microphone(Some("input:7".into())))
+    );
+    tester.act(|window, cx| window.click("microphones", cx));
+    assert_eq!(tester.command(), Some(Command::ListMicrophones));
+    tester.update(Update::Microphones(vec![]));
+    tester.act(|window, cx| window.click(("microphone", 0usize), cx));
+    assert_eq!(tester.command(), Some(Command::Microphone(None)));
+    assert_eq!(tester.command(), None);
+}
+
+#[test]
+fn notification_preference_applies_before_connecting() {
+    let mut tester = Tester::new(false);
+    tester.update(Update::Notifications(false));
+    tester.act(|window, cx| window.click("connect", cx));
+    assert!(matches!(tester.command(), Some(Command::Connect { .. })));
+    tester.update(at(&state()));
+    tester.act(|window, cx| window.click("contacts", cx));
+    tester.act(|window, cx| window.click("notifications", cx));
+    assert_eq!(tester.command(), Some(Command::Notifications(true)));
+}
+
+#[test]
 fn connecting_and_leaving() {
     let mut tester = Tester::new(false);
     assert_eq!(tester.command(), None);

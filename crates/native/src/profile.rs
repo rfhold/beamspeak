@@ -57,6 +57,27 @@ impl Profile {
         )?)
     }
 
+    pub fn last_room(&self) -> Option<(String, String)> {
+        let record = fs::read_to_string(self.0.with_added_extension("room")).ok()?;
+        beamspeak_core::saved_room(&record)
+    }
+
+    pub fn save_last_room(&self, room: Option<(&str, &str)>) -> Result<()> {
+        let path = self.0.with_added_extension("room");
+        let Some(record) = room.and_then(beamspeak_core::room_record) else {
+            return match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err.into()),
+            };
+        };
+        let mut file =
+            tempfile::NamedTempFile::new_in(path.parent().context("missing profile directory")?)?;
+        file.write_all(record.as_bytes())?;
+        file.persist(path)?;
+        Ok(())
+    }
+
     /// Whether the desktop client goes on when its window is closed.
     pub fn keeps_running(&self) -> bool {
         self.read("running").trim() == "yes"
@@ -146,6 +167,23 @@ fn load_or_create(path: &Path) -> Result<Identity> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaving_clears_return_without_forgetting_recent_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("identity.key");
+        let profile = Profile::new(key.clone());
+        let server = "wss://example.test";
+        profile.save_server(server).unwrap();
+        assert_eq!(profile.last_room(), None);
+        profile.save_last_room(Some((server, "side"))).unwrap();
+        let opened = Profile::new(key);
+        assert_eq!(opened.last_room(), Some((server.into(), "side".into())));
+        opened.save_last_room(None).unwrap();
+        opened.save_last_room(None).unwrap();
+        assert_eq!(profile.last_room(), None);
+        assert_eq!(profile.servers(), [server]);
+    }
 
     #[test]
     fn identity_is_kept_private_and_never_overwritten() {

@@ -25,6 +25,7 @@ struct Drawn {
 #[derive(Resource)]
 pub struct Pictures {
     scope: String,
+    full: Option<FileId>,
     /// Without a picture if it is on its way, or will never come.
     known: HashMap<FileId, Option<Handle<Image>>>,
     sender: UnboundedSender<Drawn>,
@@ -36,6 +37,7 @@ impl Default for Pictures {
         let (sender, receiver) = unbounded_channel();
         Self {
             scope: String::new(),
+            full: None,
             known: HashMap::new(),
             sender,
             receiver,
@@ -49,7 +51,19 @@ impl Pictures {
         if self.scope != scope {
             self.scope = scope.into();
             self.known.clear();
+            self.full = None;
         }
+    }
+
+    pub fn full(&mut self, file: &Attachment, client: &Client) -> Option<Handle<Image>> {
+        let id = file.content.id;
+        if self.full != Some(id) {
+            self.full = Some(id);
+            self.known.insert(id, None);
+            let file = file.clone();
+            client.0.update(move |c| c.load_file(&file, &file.content));
+        }
+        self.known.get(&id).cloned().flatten()
     }
 
     /// The picture for this file. Asks for it if nobody has.

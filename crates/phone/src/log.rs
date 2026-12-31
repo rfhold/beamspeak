@@ -7,6 +7,38 @@ use beamspeak_core::{Entry, Erase, State, StoredFile, hex, name_hue};
 use crate::files::Attachment;
 use crate::screen::Relation;
 
+/// For a native Markdown renderer. Only dispatch mention: links to the app.
+#[uniffi::export]
+pub fn link_mentions(text: String) -> String {
+    beamspeak_core::link_mentions(&text)
+}
+
+#[uniffi::export]
+pub fn is_web(url: String) -> bool {
+    beamspeak_core::is_web(&url)
+}
+
+#[uniffi::export]
+pub fn open_mention(text: String) -> Option<String> {
+    beamspeak_core::open_mention(&text).map(String::from)
+}
+
+#[uniffi::export]
+pub fn excess_bytes(text: String) -> u64 {
+    text.trim()
+        .len()
+        .saturating_sub(beamspeak_core::MAX_TEXT_BYTES) as u64
+}
+
+#[test]
+fn text_helpers_use_protocol_rules() {
+    assert_eq!(open_mention("Hello @eve".into()).as_deref(), Some("eve"));
+    assert_eq!(open_mention("me@example.org".into()), None);
+    assert!(is_web("https://example.org".into()));
+    assert!(!is_web("file:///etc".into()));
+    assert_eq!(excess_bytes("é".repeat(2049)), 2);
+}
+
 /// Older ones can be loaded again.
 const MAX_ROWS: usize = 1000;
 
@@ -48,17 +80,38 @@ pub struct Log {
 }
 
 impl Log {
-    pub fn add(&mut self, entry: Entry, earlier: bool) {
-        if earlier {
-            self.first -= 1;
-            self.rows.push_front((self.first, entry));
-            return;
+    pub fn add(&mut self, entry: Entry, earlier: bool) -> bool {
+        let mut index = if earlier { 0 } else { self.rows.len() };
+        if let Entry::Message { number, .. } = &entry
+            && *number != 0
+        {
+            for (i, (_, row)) in self.rows.iter().enumerate().rev() {
+                if let Entry::Message { number: other, .. } = row
+                    && *other != 0
+                {
+                    match other.cmp(number) {
+                        std::cmp::Ordering::Equal => return false,
+                        std::cmp::Ordering::Greater => index = i,
+                        std::cmp::Ordering::Less => {
+                            index = index.max(i + 1);
+                            break;
+                        }
+                    }
+                }
+            }
         }
-        self.rows.push_back((self.next, entry));
-        self.next += 1;
+        let id = if earlier {
+            self.first -= 1;
+            self.first
+        } else {
+            self.next += 1;
+            self.next - 1
+        };
+        self.rows.insert(index, (id, entry));
         if self.rows.len() > MAX_ROWS {
             self.rows.pop_front();
         }
+        true
     }
 
     /// Returns whether anything was there to remove.
@@ -190,10 +243,20 @@ mod tests {
         };
         let two = id(&log, "two");
         log.add(said("one", 1_000), true);
+        assert!(!log.add(said("two", 2_000), true));
+        assert!(!log.add(said("three", 3_000), false));
         assert_eq!(id(&log, "two"), two);
         let lines = log.lines(state);
         let texts: Vec<_> = lines.iter().map(|it| (&*it.text, it.heading)).collect();
         assert_eq!(texts, [("one", true), ("two", false), ("three", false)]);
+        let mut overlap = Log::default();
+        for (n, earlier) in [(2, false), (5, false), (3, true), (4, false), (1, true)] {
+            overlap.add(said("line", n * 1000), earlier);
+        }
+        let numbers: Vec<_> = overlap.lines(state).iter().map(|it| it.number).collect();
+        assert_eq!(numbers, [1, 2, 3, 4, 5]);
+        assert!(overlap.add(said("repeat", 0), false));
+        assert!(overlap.add(said("repeat", 0), false));
         assert_eq!(
             (&*lines[0].author, lines[0].may_erase),
             (&*hex(&[1; 32]), false)

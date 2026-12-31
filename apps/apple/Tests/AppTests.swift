@@ -20,15 +20,30 @@ final class AppTests: XCTestCase {
         // Nobody enters a channel without choosing one.
         XCTAssert(text(containing: "Choose a channel").waitForExistence(timeout: 20))
         keep("home")
+        tower()
         openPlaces()
         let lobby = app.buttons["lobby"].firstMatch
         XCTAssert(lobby.waitForExistence(timeout: 10))
+        XCTAssert(app.textFields["Open a channel"].firstMatch.waitForExistence(timeout: 5))
+        let create = app.buttons["Create channel"].firstMatch
+        if create.exists && create.isHittable {
+            create.tap()
+            let restricted = app.switches["Invite only"].firstMatch
+            XCTAssert(restricted.waitForExistence(timeout: 5))
+            XCTAssertEqual(restricted.value as? String, "1")
+            app.buttons["Close"].firstMatch.tap()
+        }
         keep("places")
         lobby.tap()
 
         let message = app.descendants(matching: .any)
             .matching(NSPredicate(format: "label == 'Message #lobby' OR placeholderValue == 'Message #lobby'")).firstMatch
         XCTAssert(message.waitForExistence(timeout: 20))
+        app.terminate()
+        app.launch()
+        XCTAssert(message.waitForExistence(timeout: 20))
+        XCTAssert(app.buttons["Join voice"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["Leave voice"].exists)
         keep("lobby")
         message.tap()
         message.typeText("hello from a phone")
@@ -94,6 +109,39 @@ final class AppTests: XCTestCase {
         keep("blocked")
         unblock.tap()
         XCTAssert(unblock.waitForNonExistence(timeout: 10))
+        openPlaces()
+        app.buttons["Leave this server"].firstMatch.tap()
+        XCTAssert(app.buttons["Connect"].firstMatch.waitForExistence(timeout: 10))
+        app.terminate()
+        app.launch()
+        XCTAssert(app.buttons["Connect"].firstMatch.waitForExistence(timeout: 10))
+    }
+
+    @MainActor private func tower() {
+        let visit = app.buttons["Visit in 3D"].firstMatch
+        XCTAssert(visit.waitForExistence(timeout: 15))
+        visit.tap()
+        XCTAssert(app.alerts.buttons["Enter tower"].waitForExistence(timeout: 5))
+        app.alerts.buttons["Enter tower"].tap()
+        XCTAssert(app.buttons["Zoom in"].waitForExistence(timeout: 15))
+        XCTAssert(text(containing: "You").waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["Leave voice"].exists)
+        app.buttons["Zoom in"].tap()
+        app.buttons["Zoom out"].tap()
+        keep("tower")
+        app.buttons["Panels"].tap()
+        let lobby = app.buttons["lobby"].firstMatch
+        XCTAssert(lobby.waitForExistence(timeout: 10))
+        lobby.tap()
+        let message = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label == 'Message #lobby' OR placeholderValue == 'Message #lobby'")).firstMatch
+        XCTAssert(message.waitForExistence(timeout: 10))
+        XCTAssert(app.buttons["Back to tower"].exists)
+        keep("tower-panel")
+        app.buttons["Back to tower"].tap()
+        XCTAssert(app.buttons["Exit 3D"].waitForExistence(timeout: 10))
+        app.buttons["Exit 3D"].tap()
+        XCTAssert(text(containing: "Choose a channel").waitForExistence(timeout: 10))
     }
 
     /// Sends one of the pictures that every simulator has.

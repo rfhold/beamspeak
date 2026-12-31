@@ -7,19 +7,24 @@
 mod app;
 mod files;
 mod log;
+mod management;
 mod screen;
 mod shares;
 mod sound;
 mod speech;
 
+pub use app::tower::{TowerFrame, TowerLabel, TowerPart, TowerPoint, TowerShape};
 pub use app::{ContactAct, Listener, Notice, Phone};
 pub use files::{
     Attachment, FileKind, FileLimits, FileState, NewFile, Sending, file_limits, media_type_of,
 };
 pub use log::Line;
+pub use management::{
+    AccessPerson, ActiveInvite, MemberAct, Members, Permissions, ServerAct, SpaceChoice,
+};
 pub use screen::{
-    Book, Caption, Conversation, Face, Group, Invitation, Invite, Place, Relation, Ringing, Room,
-    Screen, Site, Voice,
+    Book, Caption, Conversation, Face, Group, Invitation, Invite, Place, Relation, Retention,
+    Ringing, Room, Screen, Site, TowerSlot, Voice,
 };
 pub use shares::{
     Plane, Share, ShareFilm, ShareId, ShareSource, Size, Still, Watching, share_size,

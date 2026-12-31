@@ -108,8 +108,15 @@ pub fn get_pass(accounts: &str, key: &str, code: Option<&str>) -> Result<Grant, 
         .content_type("text/plain")
         .send(request.to_string());
     let mut response = response.map_err(|err| failed(&err))?;
-    if response.status() == 404 {
+    if response.status().as_u16() == 403 {
+        return Err(PassProblem::Blocked);
+    }
+    if response.status().is_client_error() && !matches!(response.status().as_u16(), 408 | 425 | 429)
+    {
         return Err(PassProblem::SignedOut);
+    }
+    if !response.status().is_success() {
+        return Err(failed(&response.status()));
     }
     let answer: Answer = response
         .body_mut()
@@ -171,6 +178,26 @@ pub(crate) fn ask(accounts: &str, about: &str, request: &[u8]) -> Result<Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pass_denials_stop_but_temporary_outages_are_retryable() {
+        for status in [400, 401, 403, 404, 408, 429, 503] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let accounts = format!("http://{}", listener.local_addr().unwrap());
+            let client = tokio::task::spawn_blocking(move || get_pass(&accounts, "key", None));
+            let (mut stream, _) = timeout(TIMEOUT, listener.accept()).await.unwrap().unwrap();
+            let mut request = [0; 1024];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            let reply = format!("HTTP/1.1 {status} Error\r\nContent-Length: 0\r\n\r\n");
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            let problem = client.await.unwrap().unwrap_err();
+            match status {
+                403 => assert_eq!(problem, PassProblem::Blocked),
+                400 | 401 | 404 => assert_eq!(problem, PassProblem::SignedOut),
+                _ => assert!(matches!(problem, PassProblem::Failed(_))),
+            }
+        }
+    }
 
     #[tokio::test]
     async fn the_browser_brings_the_code() {

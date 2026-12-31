@@ -19,10 +19,11 @@ cleanup() {
 trap cleanup EXIT
 
 url() { echo "ws://127.0.0.1:$((port + $1))"; }
-sed "s/:8080/:$port/; s/:8090/:$((port + 10))/; s/:8091/:$((port + 11))/; s/:8092/:$((port + 12))/" \
+# Leave room for each server's gateway and video ports.
+sed "s/:8080/:$port/; s/:8090/:$((port + 10))/; s/:8091/:$((port + 20))/; s/:8092/:$((port + 30))/" \
     crates/tower/examples/tower.json >"$work/tower.json"
 target/debug/beamspeak-server "127.0.0.1:$port" --tower="$work/tower.json" 2>"$work/home.log" &
-for neighbor in 10 11 12; do
+for neighbor in 10 20 30; do
     target/debug/beamspeak-server "127.0.0.1:$((port + neighbor))" 2>/dev/null &
 done
 sleep 0.5
@@ -36,8 +37,8 @@ probe tower "$(url 0)" --channel tower --hz 0 --at 2,2 --utter "Welcome! The lif
 probe workshop "$(url 10)" --hz 440 --greet "Is the build green again?"
 probe workshop2 "$(url 10)" --hz 0
 probe design "$(url 10)" --channel design --hz 0
-probe arcade "$(url 11)" --hz 0
-probe library "$(url 12)" --hz 0
+probe arcade "$(url 20)" --hz 0
+probe library "$(url 30)" --hz 0
 sleep 1
 # People greet whoever arrives, so that the picture shows them talking.
 (

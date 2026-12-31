@@ -6,6 +6,10 @@ struct MainView: View {
     @Environment(Model.self) private var model
     @State private var column = NavigationSplitViewColumn.detail
 
+    init(showPlaces: Bool = false) {
+        _column = State(initialValue: showPlaces ? .sidebar : .detail)
+    }
+
     var body: some View {
         NavigationSplitView(preferredCompactColumn: $column) {
             PlacesView { column = .detail }
@@ -30,6 +34,7 @@ struct PlacesView: View {
     let opened: () -> Void
     @State private var channel = ""
     @State private var person = ""
+    @State private var panel: PlacePanel?
 
     var body: some View {
         let screen = model.screen
@@ -39,28 +44,61 @@ struct PlacesView: View {
                     model.phone.showHome()
                 }
                 .padding(.top, 8)
+                if screen.canEnterTower && !screen.inTower { TowerEntry() }
                 ForEach(screen.sites, id: \.url) { site in
                     Section(title: site.name, unread: site.unread)
+                    if !site.shown {
+                        Button(screen.inTower ? "Leave tower and open \(site.name)" : "Open \(site.name)") {
+                            model.phone.show(url: site.url, channel: "")
+                            opened()
+                        }.frame(minHeight: 44)
+                    }
                     ForEach(site.rooms, id: \.name) { room in
-                        entry(room.private ? .lock : .hash, room.name, room.shown, news: room.mentioned, room.talking ? "in voice" : "") {
+                        let notes = [room.remembered ? "Shortcut" : "", room.talking ? "in voice" : ""]
+                        entry(room.private ? .lock : .hash, room.name, room.shown, news: room.mentioned,
+                              notes.filter { !$0.isEmpty }.joined(separator: " · ")) {
                             model.phone.show(url: site.url, channel: room.name)
                         }
+                        .accessibilityLabel(room.name)
+                        .accessibilityValue((notes + [room.mentioned ? "Mentioned" : "", room.private ? "Private" : ""])
+                            .filter { !$0.isEmpty }.joined(separator: ", "))
+                        .accessibilityHint(room.remembered ? "This shortcut is for your account. Members can still open the channel by name." : "")
+                        .disabled(screen.inTower && site.url != screen.home)
                     }
                 }
-                if !screen.isGuest {
-                    Field("Join a channel", text: $channel) {
-                        let name = channel.trimmingCharacters(in: CharacterSet(charactersIn: "# "))
-                        guard !name.isEmpty else { return }
-                        model.phone.show(url: screen.sites.first(where: \.shown)?.url ?? screen.place.server, channel: name)
-                        channel = ""
-                        opened()
+                if let site = screen.sites.first(where: \.shown) {
+                    if !screen.isGuest {
+                        Field("Open a channel", text: $channel) {
+                            let name = channelName(channel)
+                            guard !name.isEmpty, model.screen.sites.contains(where: { $0.shown && $0.url == site.url }) else { return }
+                            model.phone.show(url: site.url, channel: name)
+                            channel = ""
+                            opened()
+                        }
+                        .padding(.top, 8)
+                        Text("Open by name to read quietly. Shortcuts are saved to your account.")
+                            .font(.small).foregroundStyle(Color.muted).padding(4)
                     }
-                    .padding(.top, 8)
+                    if screen.canCreateChannel {
+                        Button { panel = .create(site.url) } label: { Label("Create channel", systemImage: "plus") }
+                            .frame(minHeight: 44)
+                    }
+                    if screen.canManage || screen.canInvite {
+                        Button { panel = .members(site.url) } label: {
+                            Label(screen.canManage ? "Members" : "Invite people", systemImage: "person.2")
+                        }.frame(minHeight: 44)
+                    }
+                }
+                if screen.canManageServers {
+                    Button { panel = .servers(screen.home) } label: { Label("Servers", systemImage: "server.rack") }
+                        .frame(minHeight: 44)
                 }
                 if screen.hasDirects { directs }
-                if screen.canInvite { InviteView(channel: "") }
                 VStack(alignment: .leading, spacing: 0) {
-                    if let link = screen.deleteAccountLink.flatMap(URL.init) {
+                    if let value = screen.accountLink, isWeb(url: value), let link = URL(string: value) {
+                        Link("My account", destination: link).frame(minHeight: 44)
+                    }
+                    if let value = screen.deleteAccountLink, isWeb(url: value), let link = URL(string: value) {
                         Link("Delete my account", destination: link).tint(.failed).frame(minHeight: 44)
                     }
                     RulesView()
@@ -84,6 +122,8 @@ struct PlacesView: View {
             }
         }
         .toolbarBackground(Color.side, for: .navigationBar)
+        .onChange(of: screen.sites.first(where: \.shown)?.url) { channel = ""; person = ""; panel = nil }
+        .sheet(item: $panel) { $0.view }
     }
 
     @ViewBuilder private var directs: some View {
@@ -128,28 +168,28 @@ struct PlacesView: View {
 /// Makes a link into a channel, or without one into the server.
 struct InviteView: View {
     @Environment(Model.self) private var model
-    let channel: String
+    let members: Members
+    var channel: String { members.channel }
     @State private var people = 1.0
     @State private var history = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Section(title: channel.isEmpty ? "Invite to this server" : "Invite to #\(channel)")
+        SwiftUI.Section(channel.isEmpty ? "Invite to this server" : "Invite to #\(channel)") {
             if let invite = model.screen.invite, invite.channel == channel {
                 Text(invite.note).font(.small).foregroundStyle(Color.muted)
                 Text(invite.link).font(.small).foregroundStyle(Color.bright).textSelection(.enabled)
-                HStack {
-                    ShareLink("Send link", item: invite.link).buttonStyle(MainButton())
-                    Button("Done") { model.phone.dismissInvite() }.padding(.horizontal, 12)
-                    Button("Cancel invite") { model.phone.cancelInvite() }.tint(.failed)
-                }
+                ShareLink("Send link", item: invite.link)
+                Button("Copy link") { UIPasteboard.general.string = invite.link }
+                Button("Done") { model.phone.dismissInvite() }
             } else {
                 let count = Int(people)
                 Text(count == 1 ? "A link for one person" : "A link for \(count) people").foregroundStyle(Color.muted)
                 Slider(value: $people, in: 1...100, step: 1) { Text("How many people") }
                 if !channel.isEmpty && model.screen.isOwner { Toggle("Show what was kept before", isOn: $history) }
                 Button("Create invite") {
-                    model.phone.createInvite(people: UInt32(count), channel: channel, history: history)
+                    guard model.screen.members == members else { return }
+                    model.phone.manage(members: members, act: .invite(people: UInt32(count), history: history))
+                    history = false
                 }
                 .buttonStyle(MainButton()).disabled(!model.screen.online)
             }
@@ -162,6 +202,7 @@ struct PeopleView: View {
     @Environment(Model.self) private var model
     let close: () -> Void
     @State private var matter: Matter?
+    @State private var access = false
 
     var body: some View {
         ScrollView {
@@ -179,30 +220,32 @@ struct PeopleView: View {
                     }
                     .frame(minHeight: 44).padding(.top, 12)
                 }
-                if let room = model.screen.room, !model.screen.place.isPrivate { about(room) }
+                let place = model.screen.place
+                Button(place.isPrivate ? "Close conversation" : "Close channel") {
+                    guard model.screen.place == place else { return }
+                    close()
+                    model.phone.closeChannel()
+                }.frame(minHeight: 44)
+                if let room = model.screen.room, !place.isPrivate {
+                    if room.remembered {
+                        Text("This shortcut is for your account. Members can still open the channel by name.")
+                            .font(.small).foregroundStyle(Color.muted)
+                    } else if room.canInvite || room.granted || model.screen.isOwner {
+                        Button("Access and invites") { access = true }
+                            .frame(minHeight: 44).disabled(!model.screen.online)
+                    }
+                }
+                RetentionView()
             }
             .padding(20)
         }
         .background(Color.side)
         .asks(about: $matter)
-        .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
-    }
-
-    @ViewBuilder private func about(_ room: Room) -> some View {
-        if room.canInvite { InviteView(channel: room.name) }
-        HStack(spacing: 24) {
-            Button("Close channel") {
-                close()
-                model.phone.closeChannel()
-            }
-            if room.granted {
-                Button("Give up my access") {
-                    matter = Matter(act: .giveUp, place: model.screen.place, name: room.name, user: "")
-                }
-                .tint(.failed)
-            }
+        .sheet(isPresented: $access) {
+            MembersView(server: model.screen.place.server, channel: model.screen.place.channel)
+                .id(model.screen.place)
         }
-        .frame(minHeight: 44).padding(.top, 18)
+        .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
     }
 
     private func row(_ face: Face) -> some View {

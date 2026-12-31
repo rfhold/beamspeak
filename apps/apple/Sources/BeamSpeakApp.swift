@@ -41,7 +41,9 @@ private struct FirstView: View {
     var body: some View {
         VStack(spacing: 0) {
             CallsView()
-            if model.screen.connected { MainView() } else { WelcomeView() }
+            if model.screen.inTower { TowerView() }
+            else if model.screen.connected { MainView() }
+            else { WelcomeView() }
         }
         .background(Color.black.ignoresSafeArea())
         .onChange(of: phase, initial: true) { model.attend(phase == .active) }
@@ -60,6 +62,9 @@ private struct CallsView: View {
                     Text(call.title).foregroundStyle(Color.bright)
                     if model.screen.voice.on {
                         Text("If you answer, you leave the voice that you are in").font(.small).foregroundStyle(Color.muted)
+                    }
+                    if model.screen.inTower && call.server != model.screen.home {
+                        Text("Answering on another server leaves the tower.").font(.small)
                     }
                 }
                 Spacer(minLength: 4)
@@ -155,11 +160,26 @@ final class Model {
         session.start()
     }
 
-    func joinVoice() { enterVoice { $0.joinVoice() } }
+    func joinVoice() {
+        let target = screen.place, tower = screen.inTower
+        enterVoice { phone in
+            let now = phone.screen()
+            if now.inTower == tower && now.place == target { phone.joinVoice() }
+        }
+    }
 
     func answer(server: String, scope: String) {
         arrivals += 1
         enterVoice { $0.answer(server: server, scope: scope) }
+    }
+
+    func openVoice() {
+        let voice = screen.voice
+        follow(.open, server: voice.server, scope: voice.call ?? voice.channel)
+    }
+
+    func manageNotifications() {
+        notices.manage()
     }
 
     /// Asks for the microphone first. Without it, the user can still listen.

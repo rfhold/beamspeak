@@ -233,6 +233,14 @@ i.busy::after { content: none; }
 #places form { display: flex; align-items: center; padding-left: 10px; }
 /* Bare until it is used; the caret shows that it has focus. */
 #places form input { padding: 0 6px; background: none; border: 0; outline: 0; }
+#creation { flex: none; padding: 0.5rem; color: var(--muted); }
+#creation summary { cursor: pointer; }
+#places #create-channel { display: grid; gap: 0.6rem; padding: 0.75rem 0 0; max-width: 12rem; }
+#places #created-name { width: 100%; min-width: 0; border: 1px solid var(--faint); border-radius: 5px; }
+#places #created-name:focus { border-color: var(--you); }
+#places #create-channel .choice { display: flex; align-items: center; gap: 0.4rem; }
+#places #created-private { width: auto; }
+#places [data-remembered]::after { content: "Shortcut"; margin-left: auto; font-size: 0.75rem; white-space: nowrap; }
 
 #places ul .mark { flex: none; margin-left: auto; padding: 0 0.4rem; border-radius: 6px; background: var(--you); color: #000; font: 500 0.75rem/1.25rem Noto Sans, system-ui, sans-serif; }
 #places ul .mark::before { content: "@"; }

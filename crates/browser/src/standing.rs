@@ -54,6 +54,6 @@ pub async fn look_up(url: &str, key: &[u8; 32]) -> Option<Standing> {
     match get_pass(&accounts, &hex(key), None).await {
         Ok(grant) => Some(Standing::SignedIn(grant.name)),
         Err(PassProblem::SignedOut) => Some(Standing::SignedOut(accounts)),
-        Err(PassProblem::Failed(_)) => None,
+        Err(PassProblem::Blocked | PassProblem::Failed(_)) => None,
     }
 }

@@ -7,7 +7,7 @@ let privacy = URL(string: "https://beamspeak.io/privacy")!
 /// their contact link.
 struct Matter {
     enum Act: String {
-        case report = "Report", block = "Block", delete = "Delete", remove = "Remove", giveUp = "Give up"
+        case report = "Report", block = "Block", delete = "Delete", remove = "Remove"
         case newLink = "Replace", endLink = "Turn off"
     }
 
@@ -23,7 +23,6 @@ struct Matter {
         case .report, .block: "\(act.rawValue) \(name)?"
         case .delete: "Delete this message?"
         case .remove: "Remove \(name) from your contacts?"
-        case .giveUp: "Give up access to #\(name)?"
         case .newLink: "Replace your contact link?"
         case .endLink: "Turn off your contact link?"
         }
@@ -40,7 +39,6 @@ struct Matter {
         case .delete: "It goes away for everyone."
         case .remove:
             "You can no longer write to or call each other, on any server. Both of you keep what was written."
-        case .giveUp: "You need a new invite to come back."
         case .newLink: "The old one stops working."
         case .endLink: "It stops working."
         }
@@ -75,7 +73,6 @@ private struct Asking: ViewModifier {
         case .block: model.phone.block(user: it.user, handle: it.name, blocked: true)
         case .delete: model.phone.erase(place: it.place, number: it.number)
         case .remove: model.phone.contact(act: .remove(user: it.user))
-        case .giveUp: model.phone.giveUp(channel: it.name)
         case .newLink: model.phone.contact(act: .link(on: true))
         case .endLink: model.phone.contact(act: .link(on: false))
         }

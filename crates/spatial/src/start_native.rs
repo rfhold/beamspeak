@@ -59,21 +59,35 @@ fn parse_position(text: &str) -> Result<Vec3> {
 }
 
 pub fn run() -> Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
     let identity = args.client.load_identity()?;
     if args.client.alias.is_some() {
         args.client.save_alias(&args.client.load_alias())?;
     }
-    let mut engine = Engine::start(args.client.config(identity, Some(HEARING)))?;
+    let profile = args.client.profile()?;
+    let saved = profile.last_room();
+    let pending = args.client.url.is_none() && args.screenshot.is_none() && saved.is_some();
+    if pending {
+        args.client.url = saved.as_ref().map(|(url, _)| url.clone());
+    }
+    let mut settings = args.client.clone();
+    settings.url = None;
+    crate::notices::enable(settings.notifications());
+    let mut config = args.client.config(identity, Some(HEARING));
+    let panels = crate::panels::Panels::default();
+    config.audio = beamspeak_native::SystemAudio::with_microphone(panels.input_selection());
+    let mut engine = Engine::start(config)?;
     engine.update(move |client| {
         client.join(CHANNEL);
         client.set_voice(args.voice);
     });
 
     let mut app = App::new();
+    app.insert_resource(panels);
     match args.screenshot {
         Some(path) => draw_to(&mut app, path),
         None => {
+            app.insert_resource(crate::notices::Settings(settings));
             let window = Window {
                 title: "BeamSpeak".into(),
                 name: Some("beamspeak".into()),
@@ -85,6 +99,12 @@ pub fn run() -> Result<()> {
             }));
             app.world_mut().spawn(Camera3d::default());
             crate::notices::start(&mut app, &mut engine);
+            app.insert_resource(crate::Return {
+                profile,
+                saved,
+                pending,
+            })
+            .add_systems(PostUpdate, crate::return_quietly);
         }
     }
     if let Some(at) = args.at {
@@ -94,16 +114,14 @@ pub fn run() -> Result<()> {
         app.insert_resource(Zoom(distance));
     }
     app.insert_resource(Viewing::new(args.watch));
-    crate::add_client(&mut app, engine, true);
+    crate::add_client(&mut app, engine, !pending);
     match app.run() {
         AppExit::Success => Ok(()),
         AppExit::Error(code) => bail!("exited with {code}"),
     }
 }
 
-/// Only the browser has another client at hand.
-pub const HAS_TEXT_CLIENT: bool = false;
-pub fn open_text_client(_is_invited: bool) {}
+pub const HAS_TEXT_CLIENT: bool = true;
 
 /// Time to compile shaders, connect, and hear from everyone.
 const DELAY: Duration = Duration::from_secs(9);

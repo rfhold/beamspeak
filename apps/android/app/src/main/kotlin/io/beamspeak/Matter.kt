@@ -24,7 +24,7 @@ const val TERMS = "https://beamspeak.io/terms"
 const val PRIVACY = "https://beamspeak.io/privacy"
 
 enum class Act(val label: String) {
-    Report("Report"), Block("Block"), Delete("Delete"), Remove("Remove"), GiveUp("Give up"),
+    Report("Report"), Block("Block"), Delete("Delete"), Remove("Remove"),
     NewLink("Replace"), EndLink("Turn off")
 }
 
@@ -50,7 +50,6 @@ fun Ask(matter: Matter, phone: Phone, close: () -> Unit) {
         Act.Delete -> "Delete this message?" to "It goes away for everyone."
         Act.Remove -> "Remove ${matter.name} from your contacts?" to "You can no longer write to or call each other, on " +
             "any server. Both of you keep what was written."
-        Act.GiveUp -> "Give up access to #${matter.name}?" to "You need a new invite to come back."
         Act.NewLink -> "Replace your contact link?" to "The old one stops working."
         Act.EndLink -> "Turn off your contact link?" to "It stops working."
     }
@@ -64,7 +63,6 @@ fun Ask(matter: Matter, phone: Phone, close: () -> Unit) {
                         Act.Block -> phone.block(user, name, true)
                         Act.Delete -> phone.erase(place, number)
                         Act.Remove -> phone.contact(ContactAct.Remove(user))
-                        Act.GiveUp -> phone.giveUp(name)
                         Act.NewLink -> phone.contact(ContactAct.Link(true))
                         Act.EndLink -> phone.contact(ContactAct.Link(false))
                     }

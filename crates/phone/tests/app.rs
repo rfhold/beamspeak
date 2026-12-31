@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use beamspeak_core::{Identity, hex};
 use beamspeak_phone::{
-    FileKind, FileState, Listener, NewFile, Notice, Phone, Problem, Relation, Screen, ShareId,
-    ShareSource, Sound, SoundLine, Speech, Watching,
+    FileKind, FileState, Listener, MemberAct, NewFile, Notice, Phone, Problem, Relation, Screen,
+    ServerAct, ShareId, ShareSource, Sound, SoundLine, Speech, Watching,
 };
 use beamspeak_relay::Rules;
 use beamspeak_server::Server;
@@ -185,6 +185,461 @@ fn with_voice() -> beamspeak_server::Config {
         relay: Some(relay),
         ..Default::default()
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tower_reads_and_writes_a_channel_without_moving_voice() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let url = format!("ws://{address}");
+    let layout = beamspeak_server::Object {
+        scope: beamspeak_tower::CHANNEL.into(),
+        name: beamspeak_tower::LAYOUT.into(),
+        value: br#"{"floors":[{}]}"#.to_vec(),
+        lasts: false,
+        owners_only: true,
+        everywhere: true,
+    };
+    let config = beamspeak_server::Config {
+        objects: vec![layout],
+        store: Some(Store::memory().unwrap()),
+        owners: [Identity::from_seed([5; 32]).public_key()].into(),
+        gateway: Some(beamspeak_server::gateway::Config {
+            neighbors: vec![url.clone()],
+            address: address.ip(),
+            port: 0,
+        }),
+        ..with_voice()
+    };
+    drop(listener);
+    let server = Server::bind(address, config).await.unwrap();
+    tokio::spawn(server.run());
+    let files = std::env::temp_dir().join(format!("beamspeak-tower-{}", std::process::id()));
+    let owner = User::new(&files.join("owner"), [5; 32], 0.0);
+    owner.phone.connect(url.clone(), "Owner".into());
+    owner.until("can create", |s| s.can_create_channel).await;
+    assert!(
+        owner
+            .phone
+            .create_channel(url.clone(), "locked".into(), true)
+            .is_none()
+    );
+    owner
+        .until("locked channel", |s| {
+            s.sites[0]
+                .rooms
+                .iter()
+                .any(|it| it.name == "locked" && it.private)
+        })
+        .await;
+    owner
+        .phone
+        .watch_members(url.clone(), "locked".into(), true);
+    owner
+        .until("access", |s| {
+            s.members.as_ref().is_some_and(|m| m.private && !m.loading)
+        })
+        .await;
+    owner.phone.create_invite(1, "locked".into(), false);
+    owner.until("invite", |s| s.invite.is_some()).await;
+    let link = owner.phone.screen().invite.unwrap().link;
+    owner.phone.disconnect();
+    owner.until("owner disconnected", |s| !s.connected).await;
+    let ann = User::new(&files, [4; 32], 440.0);
+    let p = &ann.phone;
+    assert!(p.tower_frame(0., 0., 1.).is_none());
+    p.connect(url.clone(), "Ann".into());
+    ann.until("tower layout", |s| s.can_enter_tower).await;
+    p.show(url.clone(), "lobby".into());
+    ann.until("lobby", |s| s.place.channel == "lobby").await;
+    p.set_tower(true);
+    ann.until("tower", |s| {
+        s.in_tower && s.place.channel == beamspeak_tower::CHANNEL
+    })
+    .await;
+    let frame = p.tower_frame(0., 0., 1.).unwrap();
+    assert_eq!(frame.floors, 1);
+    p.join_voice();
+    ann.until("nearby voice", |s| s.voice.on && s.voice.here)
+        .await;
+    p.tower_panel(true);
+    p.show(url.clone(), "locked".into());
+    ann.until("refusal returns to tower with reason", |s| {
+        s.place.channel == beamspeak_tower::CHANNEL
+            && s.tip
+                .as_deref()
+                .is_some_and(|it| it.starts_with("Could not open this conversation: "))
+    })
+    .await;
+    p.open_link(link);
+    ann.until("preview in tower", |s| s.in_tower && s.preview.is_some())
+        .await;
+    p.accept_invite();
+    ann.until("access without leaving voice", |s| {
+        s.in_tower
+            && s.voice.on
+            && s.preview.is_none()
+            && s.sites[0].rooms.iter().any(|it| it.name == "locked")
+    })
+    .await;
+    p.show(url.clone(), "studio".into());
+    ann.until("studio beside tower", |s| {
+        s.in_tower
+            && s.online
+            && !s.place.is_private
+            && s.place.channel == "studio"
+            && s.voice.here
+            && s.voice.channel == beamspeak_tower::CHANNEL
+    })
+    .await;
+    ann.says("quiet reading");
+    ann.reads("quiet reading").await;
+    let before = p.tower_frame(0., 0., 1.).unwrap();
+    let covered = p.tower_frame(1., 1., 1.).unwrap();
+    assert_eq!(before.focus, covered.focus);
+    p.tower_panel(false);
+    ann.until("tower again", |s| {
+        s.in_tower && s.voice.on && s.place.channel == beamspeak_tower::CHANNEL
+    })
+    .await;
+    p.set_attentive(false);
+    p.set_attentive(true);
+    p.tower_panel(true);
+    p.show(url, "studio".into());
+    ann.until("reopened panel", |s| {
+        s.place.channel == "studio" && s.online
+    })
+    .await;
+    p.close_channel();
+    ann.until("closed panel", |s| {
+        s.place.channel == beamspeak_tower::CHANNEL
+    })
+    .await;
+    p.set_tower(false);
+    ann.until("back to lobby", |s| {
+        !s.in_tower && !s.voice.on && s.place.channel == "lobby"
+    })
+    .await;
+    assert!(p.tower_frame(0., 0., 1.).is_none());
+    p.disconnect();
+    ann.until("disconnected", |s| !s.connected).await;
+    std::fs::remove_dir_all(files).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn owner_manages_access_and_retention_without_switching_targets() {
+    let store = Store::memory().unwrap();
+    let members = beamspeak_server::Members::open(store.clone(), "")
+        .await
+        .unwrap();
+    let layout = beamspeak_server::Object {
+        scope: beamspeak_tower::CHANNEL.into(),
+        name: beamspeak_tower::LAYOUT.into(),
+        value: br#"{"floors":[{}]}"#.to_vec(),
+        lasts: true,
+        owners_only: true,
+        everywhere: true,
+    };
+    let config = beamspeak_server::Config {
+        members: Some(Arc::new(members)),
+        owners: [Identity::from_seed([3; 32]).public_key()].into(),
+        store: Some(store),
+        objects: vec![layout],
+        ..Default::default()
+    };
+    let server = Server::bind("127.0.0.1:0".parse().unwrap(), config)
+        .await
+        .unwrap();
+    let url = format!("ws://{}", server.local_addr().unwrap());
+    tokio::spawn(server.run());
+    let files = std::env::temp_dir().join(format!("beamspeak-manage-{}", std::process::id()));
+    let ann = User::new(&files, [3; 32], 440.0);
+    let p = &ann.phone;
+    p.connect(url.clone(), "Ann".into());
+    ann.until("owner", |s| {
+        s.can_manage && s.can_create_channel && s.can_manage_servers
+    })
+    .await;
+    let version = p.screen().layout_version;
+    p.change_servers(
+        url.clone(),
+        version,
+        ServerAct::Add {
+            name: "Study".into(),
+            url: "ws://127.0.0.1:17778".into(),
+        },
+    );
+    p.change_servers(
+        url.clone(),
+        version,
+        ServerAct::Add {
+            name: "Unconfirmed edit".into(),
+            url: "ws://127.0.0.1:17779".into(),
+        },
+    );
+    ann.until("server added", |s| {
+        s.sites.len() == 2 && s.sites[1].name == "Study"
+    })
+    .await;
+    p.change_servers(
+        url.clone(),
+        version,
+        ServerAct::Remove {
+            url: p.screen().sites[1].url.clone(),
+        },
+    );
+    ann.until("stale layout refused", |s| {
+        s.servers_problem.is_some() && s.sites.len() == 2
+    })
+    .await;
+    let layout = p.screen();
+    let slot = layout
+        .tower_slots
+        .iter()
+        .position(|it| it.label.ends_with("Study"))
+        .unwrap();
+    p.change_servers(
+        url.clone(),
+        layout.layout_version,
+        ServerAct::MoveRoom {
+            slot: slot as u32,
+            from: 1,
+            to: 0,
+        },
+    );
+    ann.until("rooms rearranged", |s| {
+        s.tower_slots[slot].rooms == ["music", "general"]
+    })
+    .await;
+    let other = slot ^ 1;
+    p.change_servers(
+        url.clone(),
+        p.screen().layout_version,
+        ServerAct::Swap {
+            from: slot as u32,
+            to: other as u32,
+        },
+    );
+    ann.until("server moved", |s| {
+        s.tower_slots[other].label.ends_with("Study")
+    })
+    .await;
+
+    p.watch_members(url.clone(), "".into(), true);
+    let panel = || p.screen().members.unwrap();
+    ann.until("roster", |s| {
+        s.members
+            .as_ref()
+            .is_some_and(|m| !m.loading && m.permissions.is_some())
+    })
+    .await;
+    let roster = panel();
+    assert!(!roster.people[0].removable);
+    let sharing = roster.permissions.as_ref().unwrap().sharing.clone();
+    let new_sharing = if sharing == "Nobody" {
+        "Members"
+    } else {
+        "Nobody"
+    };
+    p.manage(
+        roster.clone(),
+        MemberAct::Files {
+            choice: "Nobody".into(),
+        },
+    );
+    p.manage(
+        roster.clone(),
+        MemberAct::Sharing {
+            choice: new_sharing.into(),
+        },
+    );
+    ann.until("files disabled", |_| {
+        let rules = panel().permissions.unwrap();
+        rules.files == "Nobody" && rules.sharing == new_sharing
+    })
+    .await;
+    p.manage(
+        panel(),
+        MemberAct::Inviting {
+            policy: "Selected members".into(),
+        },
+    );
+    ann.until("selected inviters", |_| {
+        panel().inviting == "Selected members"
+    })
+    .await;
+    p.manage(
+        panel(),
+        MemberAct::Invite {
+            people: 2,
+            history: false,
+        },
+    );
+    ann.until("invite", |s| {
+        s.invite.is_some() && panel().invites.len() == 1
+    })
+    .await;
+    p.manage(
+        panel(),
+        MemberAct::Cancel {
+            code: panel().invites[0].code.clone(),
+        },
+    );
+    ann.until("cancel", |s| {
+        s.invite.is_none() && panel().invites.is_empty()
+    })
+    .await;
+    p.watch_members(url.clone(), "".into(), false);
+    ann.until("panel closed", |s| s.members.is_none()).await;
+
+    assert!(
+        p.create_channel("other".into(), "den".into(), false)
+            .is_some()
+    );
+    assert!(
+        p.create_channel(url.clone(), "lobby".into(), false)
+            .is_some()
+    );
+    p.show(url.clone(), "den".into());
+    ann.until("personal channel", |s| {
+        s.sites[0]
+            .rooms
+            .iter()
+            .any(|r| r.name == "den" && r.remembered)
+            && !s.retention.is_empty()
+    })
+    .await;
+    let before = p.screen();
+    p.set_keep(
+        before.place.clone(),
+        before.keep.clone(),
+        "Kept for good".into(),
+        false,
+    );
+    ann.until("keep messages", |s| s.keep == "Kept for good")
+        .await;
+    ann.says("keep this");
+    ann.reads("keep this").await;
+    p.set_keep(
+        before.place.clone(),
+        "Kept for good".into(),
+        "Not kept".into(),
+        false,
+    );
+    assert_eq!(p.create_channel(url.clone(), "den".into(), true), None);
+    ann.until("listed private channel", |s| {
+        s.sites[0]
+            .rooms
+            .iter()
+            .any(|r| r.name == "den" && r.private && !r.remembered)
+    })
+    .await;
+    assert_eq!(p.screen().keep, "Kept for good");
+    assert!(p.screen().retention[0].confirmation.is_some());
+    assert!(p.create_channel(url.clone(), "den".into(), false).is_some());
+    p.watch_members(url.clone(), "den".into(), true);
+    ann.until("access", |s| {
+        s.members.as_ref().is_some_and(|m| m.private && !m.loading)
+    })
+    .await;
+    p.manage(
+        roster,
+        MemberAct::Invite {
+            people: 1,
+            history: false,
+        },
+    );
+    let den = panel();
+    p.manage(den.clone(), MemberAct::Entry { private: false });
+    p.manage(
+        den,
+        MemberAct::Inviting {
+            policy: "Any member".into(),
+        },
+    );
+    ann.until("open", |_| {
+        !panel().private && panel().inviting == "Any member"
+    })
+    .await;
+    assert!(p.screen().invite.is_none());
+    ann.reads("keep this").await;
+    p.set_keep(
+        before.place,
+        "Kept for good".into(),
+        "Not kept".into(),
+        true,
+    );
+    ann.until("confirmed shorter retention", |s| s.keep == "Not kept")
+        .await;
+    p.manage(panel(), MemberAct::DeleteChannel);
+    ann.until("deleted", |s| {
+        s.at_home && s.members.is_none() && s.sites[0].rooms.iter().all(|r| r.name != "den")
+    })
+    .await;
+    p.disconnect();
+    ann.until("disconnected", |s| !s.connected).await;
+    std::fs::remove_dir_all(files).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_foreground_returns_quietly_unless_opening_a_notice_or_after_leave() {
+    let server = Server::bind("127.0.0.1:0".parse().unwrap(), with_voice())
+        .await
+        .unwrap();
+    let url = format!("ws://{}", server.local_addr().unwrap());
+    tokio::spawn(server.run());
+    let files = std::env::temp_dir().join(format!("beamspeak-return-{}", std::process::id()));
+    let launch = || User::new(&files, [3; 32], 440.0);
+    let first = launch();
+    first.phone.connect(url.clone(), "Ann".into());
+    first.until("server", |s| s.online).await;
+    first.phone.show(url.clone(), "music".into());
+    first
+        .until("music", |s| s.online && s.place.channel == "music")
+        .await;
+    first.phone.join_voice();
+    first
+        .until("recording", |s| {
+            s.voice.on && first.devices.recording.load(Ordering::Relaxed)
+        })
+        .await;
+    first.phone.set_attentive(false);
+    first.phone.set_attentive(true);
+    first.phone.show_home();
+    first.until("same voice", |s| s.at_home && s.voice.on).await;
+    drop(first);
+
+    let again = launch();
+    again.phone.set_attentive(true);
+    again
+        .until("quiet return", |s| s.online && s.place.channel == "music")
+        .await;
+    let screen = again.phone.screen();
+    assert!(!screen.voice.on && !screen.in_tower && screen.shares.is_empty());
+    assert!(!again.devices.recording.load(Ordering::Relaxed));
+    drop(again);
+
+    let notice = launch();
+    notice.phone.open(url.clone(), "lobby".into());
+    notice.phone.set_attentive(true);
+    notice
+        .until("notification wins", |s| {
+            s.online && s.place.channel == "lobby"
+        })
+        .await;
+    notice.phone.disconnect();
+    notice.until("left", |s| !s.connected).await;
+    drop(notice);
+    let left = launch();
+    left.phone.set_attentive(true);
+    assert!(!left.phone.screen().connected);
+    assert_eq!(left.phone.screen().recent, [url]);
+    assert!(
+        beamspeak_native::Profile::new(files.join("identity.key"))
+            .last_room()
+            .is_none()
+    );
+    std::fs::remove_dir_all(files).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

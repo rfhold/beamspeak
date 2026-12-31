@@ -78,7 +78,11 @@ impl BeamSpeak {
                 Button::new("connect")
                     .primary()
                     .large()
-                    .label(action)
+                    .label(if self.problem.is_some() && invite.is_none() {
+                        "Retry connection"
+                    } else {
+                        action
+                    })
                     .disabled(host.is_empty())
                     .loading(self.connected)
                     .on_click(cx.listener(|this, _, window, cx| this.connect(window, cx))),

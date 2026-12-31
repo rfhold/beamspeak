@@ -55,6 +55,7 @@ internal object DeviceKey {
             if (blob == null) {
                 if (old == null) {
                     check(Files.notExists(folder.resolve("identity.alias")))
+                    check(Files.notExists(folder.resolve("identity.key.room")))
                     check(Files.notExists(folder.resolve("identity.server")))
                 }
                 expected = ByteArray(64).also(SecureRandom()::nextBytes)

@@ -8,7 +8,7 @@ use beamspeak_core::{
     Allowed, Attachment, ChannelAccess, Chat, Contact, Contacts, Earlier, Entry, Erase, Inviting,
     Keep, Limit, LinkPhase, MAX_TEXT_BYTES, Member, NAME_DOTS, NewFile, OpenInvite, Person,
     Relation, Ring, Roster, State, Status, clean_alias, file_size, hex, is_direct, name_dots,
-    name_hue, parse_hex, parse_server,
+    name_hue, parse_hex, parse_server, put_first, room_record,
 };
 use beamspeak_tower::{Layout, Site};
 use wasm_bindgen::prelude::*;
@@ -476,6 +476,24 @@ impl Page {
         // They cannot enter the tower.
         get::<HtmlElement>("visit-3d").set_hidden(guest);
         get::<HtmlElement>("new-channel").set_hidden(guest || !state.is_admitted());
+        let creation = get::<HtmlElement>("creation");
+        creation.set_hidden(!state.is_owner || !state.can_create_channel || !state.is_online());
+        if let Some(previous) = old.as_ref()
+            && (previous.server != state.server || previous.channels != state.channels)
+        {
+            let name = value("created-name");
+            let name = name.trim().trim_start_matches('#').trim();
+            let listed = |s: &State| {
+                s.channels
+                    .iter()
+                    .any(|it| !it.remembered && it.name == name)
+            };
+            if previous.server != state.server || (!listed(previous) && listed(state)) {
+                take("created-name");
+                get::<HtmlInputElement>("created-private").set_checked(true);
+                let _ = creation.remove_attribute("open");
+            }
+        }
         self.show_contacts(state);
         self.show_roster(state);
         show_captions(chat);
@@ -565,6 +583,18 @@ impl Page {
                 set(&button, "aria-current", "true");
             }
             let private = is_private(channel);
+            if state
+                .channels
+                .iter()
+                .any(|it| it.remembered && it.name == *channel)
+            {
+                set(&button, "data-remembered", "");
+                set(
+                    &button,
+                    "title",
+                    "Your devices and agents see this shortcut. Other members can still open the channel by name.",
+                );
+            }
             append(
                 &button,
                 &create("i", if private { "icon lock" } else { "icon hash" }),
@@ -1896,6 +1926,43 @@ fn time(timestamp_ms: i64) -> String {
 /// What the user wants to be called.
 pub fn alias() -> String {
     clean_alias(&get::<HtmlInputElement>("alias").value())
+}
+
+const RECENT: &str = "beamspeak.recent";
+
+fn plain_server(url: &str) -> bool {
+    room_record((url, "")).is_some()
+}
+
+fn recent_servers() -> Vec<String> {
+    let storage = window().local_storage().ok().flatten();
+    let saved = storage.and_then(|storage| storage.get_item(RECENT).ok().flatten());
+    saved
+        .unwrap_or_default()
+        .lines()
+        .filter(|url| plain_server(url))
+        .map(String::from)
+        .collect()
+}
+
+pub fn remember_server(server: &str) {
+    if plain_server(server)
+        && let Ok(Some(storage)) = window().local_storage()
+    {
+        let mut recent = recent_servers();
+        put_first(&mut recent, server);
+        let _ = storage.set_item(RECENT, &recent.join("\n"));
+    }
+}
+
+pub fn show_recent() {
+    let list = get::<Element>("recent");
+    list.set_text_content(None);
+    for url in recent_servers() {
+        let option = create("option", "");
+        set(&option, "value", &url);
+        append(&list, &option);
+    }
 }
 
 /// Where to go on after signing in.

@@ -3,6 +3,7 @@
 # shares are also tested in that program.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+node tests/browser/captions.mjs
 scripts/build-web.sh
 cargo build -q -p beamspeak-accounts -p beamspeak-server -p beamspeak-native --bins --examples
 source scripts/virtual-audio.sh

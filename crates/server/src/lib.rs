@@ -23,6 +23,7 @@ mod manage;
 mod mcp;
 mod members;
 mod people;
+mod recent;
 mod rules;
 mod talk;
 mod trust;
@@ -202,11 +203,11 @@ struct Shared {
     /// How many people the relay lets one hear at once.
     voices: u32,
     last_voice_id: AtomicU32,
-    /// Held while saving an object, so that everyone learns of changes in the
-    /// same order.
+    /// Orders object writes and keeps layout checks atomic with channel edits.
     saving: tokio::sync::Mutex<()>,
     histories: Option<Histories>,
     access: Access,
+    recent: recent::Recent,
     consents: Consents,
     calls: Calls,
     rules: Mutex<Permissions>,
@@ -254,6 +255,14 @@ impl Shared {
         let standing = |user: &[u8; 32]| self.standing(user);
         self.hub.lock().unwrap().may_change(&update, id, standing)?;
         let is_layout = (&*update.scope, &*update.name) == (CHANNEL, LAYOUT);
+        let mut objects = self.config.objects.iter();
+        let object = objects.find(|it| (&it.scope, &it.name) == (&update.scope, &update.name));
+        let lasting = object.filter(|it| it.lasts).zip(self.config.store.as_ref());
+        let _in_order = if is_layout || lasting.is_some() {
+            Some(self.saving.lock().await)
+        } else {
+            None
+        };
         if is_layout
             && let Ok(layout) = Layout::parse(&update.value)
             && let Some(name) = self
@@ -272,16 +281,11 @@ impl Shared {
                 Err(err) => return refuse("invalid_object", format!("{err:#}")),
             };
         }
-        let mut objects = self.config.objects.iter();
-        let object = objects.find(|it| (&it.scope, &it.name) == (&update.scope, &update.name));
-        let object = object.filter(|it| it.lasts);
-        let mut _in_order = None;
-        if let (Some(object), Some(store)) = (object, &self.config.store) {
-            _in_order = Some(self.saving.lock().await);
-            if let Err(err) = store.set(&object.key(), &update.value).await {
-                eprintln!("cannot save {}: {err:#}", object.name);
-                return refuse("not_saved", "the server cannot save that");
-            }
+        if let Some((object, store)) = lasting
+            && let Err(err) = store.set(&object.key(), &update.value).await
+        {
+            eprintln!("cannot save {}: {err:#}", object.name);
+            return refuse("not_saved", "the server cannot save that");
         }
         if let (Some(neighbors), Some(gateway)) = (neighbors, &self.gateway) {
             gateway.set_neighbors(neighbors);
@@ -344,6 +348,7 @@ impl Server {
             saving: Default::default(),
             histories: config.store.clone().map(Histories::new),
             access: Access::open(config.store.clone()).await?,
+            recent: recent::Recent::open(config.store.as_ref()).await?,
             consents: Consents::default(),
             calls: Calls::default(),
             rules: Mutex::new(rules),

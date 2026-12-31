@@ -126,6 +126,16 @@ impl Client {
         self.books.contains_key(&accounts) && self.ask(&accounts, Some(action), Why::Action)
     }
 
+    pub(crate) fn cancel_direct_requests(&mut self) {
+        self.main_mut().cancel_open_direct();
+        for question in self.questions.values_mut() {
+            if matches!(&question.why, Why::Open(url, _) if url == &self.shown) {
+                // A late answer may still have a newer contact list.
+                question.why = Why::Lists;
+            }
+        }
+    }
+
     /// Looks at the private conversation with these people, by handle, on the
     /// server that the user looks at. It appears once the server knows it.
     pub fn open_direct(&mut self, people: &[String]) {
@@ -138,6 +148,7 @@ impl Client {
         if names.is_empty() {
             return;
         }
+        self.cancel_direct_requests();
         let state = self.state();
         let known = state.directs.iter().find(|(_, it)| {
             let others: BTreeSet<_> = it.people.iter().map(|it| it.to_lowercase()).collect();
@@ -536,6 +547,32 @@ mod tests {
         let problem = client.state().contacts.problem.as_deref();
         assert_eq!(problem, Some("that link no longer works"));
         assert_eq!(client.state().contacts.people.len(), 1, "still known");
+    }
+
+    #[test]
+    fn dismissing_a_pending_conversation_ignores_late_consent_and_open() {
+        for before_consent in [true, false] {
+            let mut client = online();
+            let (_, asked) = drain(&mut client);
+            client.got_contacts(asked[0].0, Ok(with_bob()));
+            drain(&mut client);
+            client.open_direct(&["Bob/helper".into()]);
+            let (_, asked) = drain(&mut client);
+            if before_consent {
+                client.close_direct();
+            }
+            client.got_contacts(consent_for(&asked).unwrap(), Ok(consent()));
+            let (sent, _) = drain(&mut client);
+            assert_eq!(
+                sent.iter().any(|it| matches!(it, Body::DirectOpen(_))),
+                !before_consent
+            );
+            if !before_consent {
+                client.close_direct();
+            }
+            hears(&mut client, direct());
+            assert!(client.phone().is_none());
+        }
     }
 
     #[test]

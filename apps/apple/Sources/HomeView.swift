@@ -10,8 +10,13 @@ struct HomeView: View {
         let screen = model.screen, book = screen.book, phone = model.phone
         ScrollView {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Choose a channel to read and talk. Nobody sees that you are here until you write or join voice.")
-                    .foregroundStyle(Color.muted)
+                if screen.inTower {
+                    Text("Your position stays visible in the tower while you use these panels.").foregroundStyle(Color.system)
+                } else {
+                    Text("Choose a channel to read and talk. Reading is quiet. Writing, joining voice or entering the tower makes you visible.")
+                        .foregroundStyle(Color.muted)
+                    if screen.canEnterTower { TowerEntry() }
+                }
                 if book.available && book.known && book.people.isEmpty {
                     Text("No contacts yet. Nobody can write to you in private until you accept them.")
                         .foregroundStyle(Color.muted)
@@ -42,6 +47,9 @@ struct HomeView: View {
                     Section(title: "What others can see")
                     VisibleView()
                 }
+                Section(title: "Notifications")
+                Button("Manage messages, mentions and calls") { model.manageNotifications() }
+                    .frame(minHeight: 44)
             }
             .frame(maxWidth: 600).padding(16).frame(maxWidth: .infinity)
         }
@@ -116,6 +124,9 @@ private struct AddingView: View {
             )
             .font(.small).foregroundStyle(Color.muted)
             Field("Contact or invite link", text: $link, send: open)
+            if model.screen.inTower {
+                Text("Opening an invite leaves the tower.").font(.small).foregroundStyle(Color.muted)
+            }
             if !link.isEmpty { Button("Open link", action: open).buttonStyle(MainButton()) }
             if let owner = book.invited {
                 Someone(face: owner) {}
@@ -131,6 +142,7 @@ private struct AddingView: View {
                 Button("Create my contact link") { phone.contact(act: .link(on: true)) }.buttonStyle(MainButton())
             } else {
                 Text(book.link).font(.small).foregroundStyle(Color.bright).textSelection(.enabled)
+                Button("Copy link") { UIPasteboard.general.string = book.link }
                 HStack(spacing: 16) {
                     ShareLink("Send link", item: book.link).buttonStyle(MainButton())
                     if let page = URL(string: book.link) { Link("Show QR code", destination: page) }
@@ -200,6 +212,7 @@ struct InvitedView: View {
             VStack(alignment: .leading, spacing: 16) {
                 Text(invitation.title).font(.ours(22, "Medium")).foregroundStyle(Color.bright)
                 Text(invitation.text)
+                if model.screen.inTower { Text("After accepting, open the channel from Channels.") }
                 HStack(spacing: 20) {
                     Button("Accept invite") { model.phone.acceptInvite() }.buttonStyle(MainButton())
                         .disabled(model.screen.waiting)

@@ -195,6 +195,9 @@ impl BeamSpeak {
         actions: Vec<SystemNotificationAction>,
         cx: &mut Context<Self>,
     ) {
+        if !self.notifications && alert.tag != RUNNING {
+            return;
+        }
         cx.show_system_notification(SystemNotification {
             tag: alert.tag.clone().into(),
             title: alert.title.into(),

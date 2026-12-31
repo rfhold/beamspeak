@@ -71,6 +71,23 @@ impl beamspeak_core::Archive for Records {
 }
 
 const ALIAS: &str = "beamspeak.alias";
+const ROOM: &str = "beamspeak.room";
+
+pub fn last_room() -> Option<(String, String)> {
+    let storage = window().local_storage().ok()??;
+    beamspeak_core::saved_room(&storage.get_item(ROOM).ok()??)
+}
+
+pub fn save_last_room(room: Option<(&str, &str)>) {
+    if let Ok(Some(storage)) = window().local_storage() {
+        if let Some(record) = room.and_then(beamspeak_core::room_record)
+            && storage.set_item(ROOM, &record).is_ok()
+        {
+            return;
+        }
+        let _ = storage.remove_item(ROOM);
+    }
+}
 
 /// What the user last wanted to be called. Empty if nothing.
 pub fn load_alias() -> String {

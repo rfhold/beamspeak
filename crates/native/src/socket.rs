@@ -61,7 +61,7 @@ async fn connect(
                 Some(message) = outgoing.recv() => Frame::Binary(message.into()),
                 _ = ping.tick() => Frame::Ping(Default::default()),
             };
-            sink.send(frame).await?;
+            timeout(IDLE_TIMEOUT, sink.send(frame)).await??;
         }
     };
     let read = async {

@@ -58,4 +58,20 @@ grep '^chat' "$work/probe.log"
 grep heard "$work/probe.log" | tail -n 8
 grep -q '^chat .*: hello from the desktop$' "$work/probe.log"
 grep heard "$work/probe.log" | grep -Eq "hz=4(3[5-9]|4[0-5])\."
+reopen() {
+    env -u WAYLAND_DISPLAY -u DISPLAY GPUI_KIT_DRIVER=stdin timeout 15 \
+        target/debug/beamspeak-desktop --identity "$work/id.key"
+}
+reopen <<COMMANDS
+wait 1500
+find id:send
+click id:disconnect
+wait 500
+find id:connect
+COMMANDS
+test ! -e "$work/id.key.room"
+reopen <<COMMANDS
+wait 500
+find id:connect
+COMMANDS
 echo PASS

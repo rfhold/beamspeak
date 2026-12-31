@@ -68,6 +68,8 @@ pub struct Client {
     pasts: HashMap<Destination, Past>,
     pub(crate) outputs: VecDeque<Output>,
     pub(crate) ticks: u64,
+    login_started: Option<u64>,
+    cancel_redial: bool,
     last_tunnel: u32,
     /// Counts what the user has said. Also the id of the latest.
     utterances: u64,
@@ -98,15 +100,17 @@ pub struct Client {
 
 /// How long to use a pass before getting the next. They last longer.
 const RENEWAL: Duration = Duration::from_secs(5 * 60);
-const RENEWAL_RETRY: Duration = Duration::from_secs(60);
+const RENEWAL_RETRY: Duration = Duration::from_secs(4);
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub(crate) struct Pass {
     pub(crate) grant: Option<Grant>,
     /// The tick at which to get another.
     due: u64,
-    /// Whether that is happening.
-    requested: bool,
+    /// Wall time also covers a wake before the first timer callback.
+    renew_at_ms: u64,
+    requested_ms: Option<u64>,
 }
 
 /// A session with a server behind the gateway.
@@ -141,6 +145,8 @@ impl Client {
             pasts: HashMap::new(),
             outputs: VecDeque::new(),
             ticks: 0,
+            login_started: None,
+            cancel_redial: false,
             last_tunnel: 0,
             utterances: 0,
             captioned: None,
@@ -177,8 +183,7 @@ impl Client {
         }
     }
 
-    /// The private conversation that the user looks at, if any. Its channel is
-    /// the scope.
+    /// The private conversation or quiet channel beside the main view.
     pub fn phone(&self) -> Option<&State> {
         let wanted = self.phone.as_ref()?;
         let mut phones = self.phones.iter();
@@ -431,6 +436,7 @@ impl Client {
     /// Looks at the server at `url`, opening it if necessary, in this channel to
     /// begin with. Tries again if it had turned the user away.
     pub fn show(&mut self, url: &str, channel: &str) {
+        self.cancel_direct_requests();
         self.phone = None;
         self.shown = url.into();
         match self.place(url) {
@@ -503,6 +509,26 @@ impl Client {
         self.settle();
     }
 
+    /// Only previews channel invites on the connected home server. Never reconnects.
+    pub fn preview_home_channel_invite(&mut self, invite: &str) {
+        let (url, code) = parse_server(invite);
+        let local = code.is_none() || url == self.host_url.trim_end_matches('/');
+        let code = code.as_deref().unwrap_or_else(|| invite.trim());
+        if self.shown == self.host_url
+            && self.state().is_online()
+            && local
+            && code
+                .strip_prefix(pb::CHANNEL_CODE)
+                .is_some_and(|it| !it.is_empty() && it.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            self.host.look_invite(code);
+        } else {
+            self.main_mut()
+                .tell("Enter a channel invitation for your connected home server.");
+        }
+        self.settle();
+    }
+
     /// Connects again to the server that the user looks at.
     fn reopen(&mut self) {
         match self.place(&self.shown) {
@@ -516,6 +542,12 @@ impl Client {
         if self.main_mut().accept_invite() {
             self.reopen();
         }
+        self.settle();
+    }
+
+    /// Accepts an online preview without joining or changing voice.
+    pub fn accept_invite_in_place(&mut self) {
+        self.main_mut().accept_invite_in_place();
         self.settle();
     }
 
@@ -540,6 +572,25 @@ impl Client {
         if !crate::is_direct(scope) && !scope.starts_with("inbox/") {
             return;
         }
+        self.show_phone(scope);
+    }
+
+    /// Reads an ordinary channel without moving voice or leaving the tower.
+    /// Use `phone()` for its state and `close_direct()` to put it away.
+    pub fn show_channel(&mut self, scope: &str) {
+        if scope.trim().is_empty()
+            || scope.len() > 128
+            || scope.contains(char::is_control)
+            || crate::is_direct(scope)
+            || scope.starts_with("inbox/")
+        {
+            return;
+        }
+        self.show_phone(scope);
+    }
+
+    fn show_phone(&mut self, scope: &str) {
+        self.cancel_direct_requests();
         let destination = Destination {
             url: self.shown.clone(),
             channel: scope.into(),
@@ -563,8 +614,9 @@ impl Client {
         self.settle();
     }
 
-    /// Stops looking at a private conversation. A call goes on.
+    /// Stops looking at a conversation or quiet channel. A call goes on.
     pub fn close_direct(&mut self) {
+        self.cancel_direct_requests();
         self.phone = None;
         self.settle();
     }
@@ -578,7 +630,10 @@ impl Client {
 
     /// As [`Self::say`], in the private conversation.
     pub fn say_direct(&mut self, text: &str) {
-        if let Some(phone) = self.phone_mut() {
+        if let Some(phone) = self.phone_mut()
+            && (crate::is_direct(&phone.state().channel)
+                || phone.state().channel.starts_with("inbox/"))
+        {
             phone.say(text);
         }
         self.settle();
@@ -649,7 +704,11 @@ impl Client {
     /// up wherever they are in one. There is only one call at a time. In a world
     /// with proximity voice, people nearby go on hearing the user.
     pub fn set_call(&mut self, on: bool) {
-        if on && !self.phone().is_some_and(State::can_call) {
+        if on
+            && !self
+                .phone()
+                .is_some_and(|state| crate::is_direct(&state.channel) && state.can_call())
+        {
             return;
         }
         let shown = self.phone.clone().filter(|_| on);
@@ -786,7 +845,7 @@ impl Client {
         if !self.state().captioning || self.state().muted || !self.is_talking() {
             return;
         }
-        self.open()
+        self.sessions()
             .for_each(|session| session.set_caption_problem(None));
         let id = self.captioned.take().unwrap_or_else(|| {
             self.utterances += 1;
@@ -801,7 +860,7 @@ impl Client {
 
     pub fn caption_failed(&mut self, why: &str) {
         if self.state().captioning {
-            self.open()
+            self.sessions()
                 .for_each(|session| session.set_caption_problem(Some(why)));
         }
         self.captioned = None;
@@ -934,6 +993,12 @@ impl Client {
         self.settle();
     }
 
+    /// See [`Session::create_channel`].
+    pub fn create_channel(&mut self, name: &str, private: bool) {
+        self.main_mut().create_channel(name, private);
+        self.settle();
+    }
+
     /// See [`Session::set_channel`].
     pub fn set_channel(&mut self, name: &str, private: bool, inviting: &Inviting) {
         self.main_mut().set_channel(name, private, inviting);
@@ -1005,6 +1070,16 @@ impl Client {
     pub fn set_pass(&mut self, pass: Vec<u8>) {
         self.host.set_pass(pass);
         self.settle();
+    }
+
+    /// Switches between spatial and ordinary channels after leaving voice and visits.
+    pub fn set_hearing(&mut self, hearing: Option<Hearing>) {
+        self.hearing = hearing;
+        self.pose = None;
+        self.host.set_hearing(hearing);
+        for visit in &mut self.behind {
+            visit.session.set_hearing(hearing);
+        }
     }
 
     /// Cheap enough to call every frame.
@@ -1085,12 +1160,27 @@ impl Client {
 /// What happened. These mirror [`Session`].
 impl Client {
     pub fn opened(&mut self) {
+        self.login_started = Some(self.ticks);
         self.host.opened(&self.host_url);
         self.settle();
     }
 
+    /// Whether the driver should close a stalled login or a revoked connection.
+    pub fn should_disconnect(&self) -> bool {
+        self.cancel_redial
+            || self
+                .login_started
+                .is_some_and(|start| match self.host.state().status {
+                    Status::SignIn(_) | Status::Refused(_) => true,
+                    Status::Online => false,
+                    _ => self.ticks - start >= ticks(LOGIN_TIMEOUT),
+                })
+    }
+
     /// Returns how long to wait before connecting again, if that is worth it.
     pub fn closed(&mut self, reason: &str) -> Option<Duration> {
+        self.login_started = None;
+        self.cancel_redial = false;
         let delay = self.host.closed(reason);
         for visit in self
             .behind
@@ -1177,19 +1267,51 @@ impl Client {
 
     /// Answers [`Output::GetPass`].
     pub fn got_pass(&mut self, accounts: &str, grant: Result<Grant, PassProblem>) {
-        let wait = if grant.is_ok() {
-            RENEWAL
+        let now = crate::keys::now();
+        let requested = self
+            .passes
+            .get(accounts)
+            .and_then(|pass| pass.requested_ms)
+            .unwrap_or(now);
+        let renew_at_ms = requested.saturating_add(RENEWAL.as_millis() as u64);
+        let grant = if grant.is_ok() && now >= renew_at_ms {
+            Err(PassProblem::Failed("the pass arrived too late".into()))
         } else {
-            RENEWAL_RETRY
+            grant
+        };
+        let wait = match &grant {
+            Ok(_) => RENEWAL,
+            Err(PassProblem::Failed(_)) => RENEWAL_RETRY,
+            Err(PassProblem::SignedOut | PassProblem::Blocked) => Duration::ZERO,
         };
         let due = self.ticks + ticks(wait);
         for session in self.sessions() {
             session.got_pass(accounts, &grant);
         }
+        if matches!(grant, Err(PassProblem::SignedOut | PassProblem::Blocked)) {
+            if self.host.needs_pass_from(accounts) {
+                self.cancel_redial = true;
+                for session in self.sessions() {
+                    session.set_voice(false);
+                }
+            }
+            for visit in self
+                .behind
+                .iter_mut()
+                .chain(&mut self.visits)
+                .chain(&mut self.phones)
+            {
+                if visit.session.needs_pass_from(accounts) {
+                    visit.hang_up("signed out", &mut self.host, &mut self.outputs);
+                    visit.due = None;
+                }
+            }
+        }
         let known = Pass {
             grant: grant.ok(),
             due,
-            requested: false,
+            renew_at_ms,
+            requested_ms: None,
         };
         self.passes.insert(accounts.into(), known);
         self.settle();
@@ -1215,6 +1337,16 @@ impl Client {
     /// Sees to it that every server gets the passes it needs.
     fn follow_passes(&mut self) {
         let now = self.ticks;
+        let expired = self
+            .sessions()
+            .filter_map(Session::take_expired_pass)
+            .collect::<Vec<_>>();
+        for accounts in expired {
+            if let Some(known) = self.passes.get_mut(&accounts) {
+                known.grant = None;
+                known.due = now;
+            }
+        }
         let sessions = self.sessions();
         let wanted: BTreeSet<(String, bool)> = sessions
             .filter_map(|session| match session.awaits_pass() {
@@ -1224,15 +1356,19 @@ impl Client {
             .collect();
         for (accounts, at_login) in wanted {
             let known = self.passes.entry(accounts.clone()).or_default();
-            let fresh = known.grant.clone().filter(|_| now < known.due);
-            if at_login && let Some(grant) = fresh {
+            let wall = crate::keys::now();
+            let due = now >= known.due || (known.grant.is_some() && wall >= known.renew_at_ms);
+            if at_login
+                && !due
+                && let Some(grant) = known.grant.clone()
+            {
                 for session in self.sessions() {
                     if session.awaits_pass().is_some() {
                         session.got_pass(&accounts, &Ok(grant.clone()));
                     }
                 }
-            } else if !known.requested && (at_login || now >= known.due) {
-                known.requested = true;
+            } else if known.requested_ms.is_none() && due {
+                known.requested_ms = Some(wall);
                 self.outputs.push_back(Output::GetPass(accounts));
             }
         }
@@ -1240,7 +1376,13 @@ impl Client {
 
     /// Handles everything that depends on time. Call once per [`TICK`].
     pub fn tick(&mut self) {
-        self.ticks += 1;
+        self.tick_elapsed(TICK);
+    }
+
+    /// Account for sleep and throttled timers without replaying missed media ticks.
+    pub fn tick_elapsed(&mut self, elapsed: Duration) {
+        let elapsed = elapsed.min(Duration::from_secs(86400));
+        self.ticks += (elapsed.as_nanos() / TICK.as_nanos()).max(1) as u64;
         self.host.tick();
         for visit in self
             .behind
@@ -1342,12 +1484,25 @@ impl Client {
         if let Some(scope) = self.main_mut().take_opened() {
             self.show_direct(&scope);
         }
-        if let Some(wanted) = self.phone.clone().filter(|_| self.attentive) {
+        if let Some(wanted) = self
+            .phone
+            .clone()
+            .filter(|it| self.attentive && crate::is_direct(&it.channel))
+        {
             if let Some(phone) = self.phone_mut() {
                 phone.read_direct(&wanted.channel, true);
             }
             let place = self.place(&wanted.url);
             self.at_mut(place).read_direct(&wanted.channel, false);
+        } else if self.attentive
+            && let Some(wanted) = self.phone.clone()
+            && !wanted.channel.starts_with("inbox/")
+            && self.phone().is_some_and(|state| {
+                state.channel == wanted.channel && state.is_online() && state.closed.is_none()
+            })
+        {
+            let place = self.place(&wanted.url);
+            self.at_mut(place).clear_mention(&wanted.channel);
         }
         let mut index = 0;
         let mut problems = Vec::new();
@@ -1357,7 +1512,13 @@ impl Client {
             if let Some(why) = phone.session.take_send_problem()
                 && (!is_shown || !phone.session.state().is_online())
             {
-                problems.push(format!("Private message: {why}"));
+                let place = match &phone.destination.channel {
+                    name if crate::is_direct(name) || name.starts_with("inbox/") => {
+                        "Private message".into()
+                    }
+                    name => format!("#{name}"),
+                };
+                problems.push(format!("{place}: {why}"));
             }
             if is_shown || phone.session.state().in_voice || phone.session.sending() {
                 index += 1;
@@ -1869,6 +2030,67 @@ mod tests {
     }
 
     #[test]
+    fn a_home_channel_invite_can_be_accepted_without_leaving_tower_voice() {
+        let mut world = World::online(None);
+        world.client.set_voice(true);
+        for input in [
+            "https://elsewhere/#invite=ch-1",
+            "cafe",
+            "https://elsewhere",
+            "ch-url/",
+            &pb::invite_link(HOST, "cafe"),
+        ] {
+            world.client.preview_home_channel_invite(input);
+        }
+        world.collect();
+        assert!(!world.host.iter().any(|b| matches!(b, Body::InviteLook(_))));
+        world
+            .client
+            .preview_home_channel_invite(&pb::invite_link(HOST, "ch-1"));
+        world.collect();
+        assert!(
+            world
+                .host
+                .iter()
+                .any(|b| matches!(b, Body::InviteLook(it) if it.code=="ch-1"))
+        );
+        let preview = Body::InvitePreview(pb::InvitePreview {
+            code: "ch-1".into(),
+            channel: "den".into(),
+            ..Default::default()
+        });
+        world.host_sends(preview.clone());
+        world.client.decline_invite();
+        world.client.accept_invite_in_place();
+        world.collect();
+        assert!(
+            !world
+                .host
+                .iter()
+                .any(|b| matches!(b, Body::InviteAccept(_)))
+        );
+        world.host_sends(preview);
+        world.client.accept_invite_in_place();
+        world.host_sends(Body::ChannelList(pb::ChannelList {
+            channels: vec![pb::Channel {
+                name: "den".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        assert!(
+            world
+                .host
+                .iter()
+                .any(|b| matches!(b, Body::InviteAccept(it) if it.code=="ch-1"))
+        );
+        assert!(world.client.state().preview.is_none());
+        assert_eq!(world.client.state().channel, "tower");
+        assert!(world.client.state().in_voice);
+        assert!(!world.outputs.iter().any(|o| matches!(o, Output::Reconnect)));
+    }
+
+    #[test]
     fn an_invite_opens_a_server_that_wants_one() {
         const A: &str = "wss://a.example";
         let mut world = World::online(None);
@@ -2087,8 +2309,16 @@ mod tests {
         assert_eq!(drain(&mut client).0, 1);
         client.tick();
         assert_eq!(drain(&mut client).0, 0, "one request at a time");
+        client.got_pass(ACCOUNTS, Err(PassProblem::Failed("offline".into())));
+        client.tick_elapsed(RENEWAL_RETRY - TICK);
+        assert_eq!(drain(&mut client).0, 0, "wait before retrying");
+        client.tick();
+        assert_eq!(drain(&mut client).0, 1, "retry the pending challenge");
         client.got_pass(ACCOUNTS, Err(PassProblem::SignedOut));
         assert_eq!(client.state().status, Status::SignIn(ACCOUNTS.into()));
+        client.tick_elapsed(RENEWAL);
+        assert_eq!(drain(&mut client).0, 0, "stop after denial");
+        assert!(client.should_disconnect());
         assert_eq!(client.closed("closed"), None);
 
         // A server cannot collect passes for others.
@@ -2133,6 +2363,86 @@ mod tests {
         let (requests, sent) = drain(&mut client);
         assert_eq!(requests, 0);
         assert!(sent.iter().any(|body| matches!(body, Body::AuthProof(_))));
+
+        let expired = Body::Error(pb::Error {
+            code: "pass_expired".into(),
+            ..Default::default()
+        });
+        client.received(&Envelope::new(0, expired.clone()).encode_to_vec());
+        assert!(client.closed("expired").is_some());
+        hello(&mut client);
+        let (requests, sent) = drain(&mut client);
+        assert_eq!(requests, 1, "replace even a recently cached pass");
+        assert!(!sent.iter().any(|body| matches!(body, Body::AuthProof(_))));
+        client.got_pass(ACCOUNTS, Ok(pass("host.example:1")));
+        client.received(&Envelope::new(0, ready()).encode_to_vec());
+        drain(&mut client);
+        client.tick_elapsed(RENEWAL * 4);
+        assert_eq!(drain(&mut client).0, 1, "one renewal after sleep");
+        client.got_pass(ACCOUNTS, Err(PassProblem::Failed("offline".into())));
+        assert!(client.state().is_online());
+        client.tick_elapsed(RENEWAL_RETRY);
+        assert_eq!(drain(&mut client).0, 1, "retry while still connected");
+        client.got_pass(ACCOUNTS, Ok(pass("host.example:1")));
+        assert!(matches!(&drain(&mut client).1[..], [Body::PassRenewal(_)]));
+        client.received(&Envelope::new(0, expired).encode_to_vec());
+        assert_eq!(drain(&mut client).0, 1, "renew after online expiry");
+        client.got_pass(ACCOUNTS, Err(PassProblem::SignedOut));
+        assert!(client.should_disconnect());
+        assert_eq!(client.closed("revoked"), None);
+        assert_eq!(client.state().status, Status::SignIn(ACCOUNTS.into()));
+        client.tick_elapsed(RENEWAL);
+        assert_eq!(drain(&mut client).0, 0);
+
+        // A renewal can finish after the WebSocket has already scheduled a retry.
+        hello(&mut client);
+        drain(&mut client);
+        client.got_pass(ACCOUNTS, Ok(pass("host.example:1")));
+        client.received(&Envelope::new(0, ready()).encode_to_vec());
+        client.join("music");
+        client.set_voice(true);
+        client.tick_elapsed(RENEWAL);
+        assert_eq!(drain(&mut client).0, 1);
+        assert!(client.closed("lost").is_some());
+        assert!(client.voice().in_voice);
+        client.got_pass("https://unrelated.example", Err(PassProblem::SignedOut));
+        assert!(!client.should_disconnect());
+        assert!(client.voice().in_voice);
+        client.got_pass(ACCOUNTS, Err(PassProblem::SignedOut));
+        assert!(client.should_disconnect());
+        assert!(!client.voice().in_voice);
+        assert_eq!(client.state().status, Status::SignIn(ACCOUNTS.into()));
+        assert_eq!(client.closed("cancel redial"), None);
+        assert!(!client.should_disconnect());
+        client.tick_elapsed(RENEWAL);
+        assert_eq!(drain(&mut client).0, 0);
+
+        hello(&mut client);
+        drain(&mut client);
+        client.got_pass(ACCOUNTS, Ok(pass("host.example:1")));
+        client.received(&Envelope::new(0, ready()).encode_to_vec());
+        client.tick_elapsed(RENEWAL);
+        assert_eq!(drain(&mut client).0, 1);
+        client.got_pass(ACCOUNTS, Err(PassProblem::Blocked));
+        assert!(client.should_disconnect());
+        assert_eq!(client.closed("blocked"), None);
+        assert!(matches!(&client.state().status, Status::Refused(why) if why.contains("blocked")));
+        client.tick_elapsed(RENEWAL);
+        assert_eq!(drain(&mut client).0, 0);
+    }
+
+    #[test]
+    fn a_stalled_login_expires_even_when_heartbeats_arrive() {
+        let mut client = Client::new(identity(1), HOST, None);
+        client.opened();
+        client.tick_elapsed(LOGIN_TIMEOUT - TICK);
+        assert!(!client.should_disconnect());
+        let beat = Body::Heartbeat(pb::Heartbeat {});
+        client.received(&Envelope::new(0, beat).encode_to_vec());
+        client.tick();
+        assert!(client.should_disconnect());
+        assert!(client.closed("timeout").is_some());
+        assert!(!client.should_disconnect());
     }
 
     fn direct(newest: u64, read: u64) -> pb::Direct {
@@ -2538,6 +2848,104 @@ mod tests {
     }
 
     #[test]
+    fn leaving_the_tower_forgets_position_and_restores_exclusive_calls() {
+        let mut world = with_directs(None);
+        let hearing = Falloff {
+            near: 1.0,
+            far: 10.0,
+        };
+        world.client.set_hearing(Some(hearing.into()));
+        world.client.set_pose(Pose::at([3.0; 3]));
+        assert!(world.client.pose.is_some());
+        world.client.set_hearing(None);
+        assert!(world.client.pose.is_none());
+        world.client.join("music");
+        world.client.set_voice(true);
+        world.client.show_direct("direct/1");
+        world.collect();
+        world.from(*world.tunnels.keys().next().unwrap(), named());
+        world.client.set_call(true);
+        assert!(!world.client.state().in_voice);
+        assert_eq!(world.client.voice().channel, "direct/1");
+    }
+
+    #[test]
+    fn a_quiet_channel_only_clears_mentions_while_visible_and_online() {
+        let mut world = with_directs(None);
+        let mention = |number| {
+            Body::TextEvent(pb::TextEvent {
+                scope: "inbox/1".into(),
+                origin: "music".into(),
+                handle: "Bob".into(),
+                user: vec![9; 32].into(),
+                number,
+                ..Default::default()
+            })
+        };
+        world.host_sends(mention(1));
+        world.client.show_channel("music");
+        world.collect();
+        let tunnel = *world.tunnels.keys().next().unwrap();
+        assert!(world.client.state().mentioned.contains("music"));
+        world.client.set_attentive(false);
+        world.from(tunnel, named());
+        assert!(world.client.state().mentioned.contains("music"));
+        world.client.set_attentive(true);
+        assert!(!world.client.state().mentioned.contains("music"));
+        world.client.close_direct();
+        world.host_sends(mention(2));
+        assert!(world.client.state().mentioned.contains("music"));
+    }
+
+    #[test]
+    fn a_quiet_channel_keeps_tower_voice_and_calls_separate() {
+        let hearing = Falloff {
+            near: 1.0,
+            far: 10.0,
+        };
+        let mut world = with_directs(Some(hearing.into()));
+        world.client.set_voice(true);
+        world.client.show_direct("direct/1");
+        world.collect();
+        let call = *world.tunnels.keys().next().unwrap();
+        world.from(call, named());
+        world.client.set_call(true);
+        world.client.show_channel("music");
+        world.collect();
+        let chat = *world.tunnels.keys().find(|&&id| id != call).unwrap();
+        world.from(chat, named());
+        for invalid in ["", "direct/1", "inbox/2", "bad\nname"] {
+            world.client.show_channel(invalid);
+        }
+        world.client.set_call(true);
+        world.client.say_direct("private");
+        world.collect();
+        let sent = &world.tunnels[&chat].1;
+        assert!(
+            sent.iter()
+                .any(|it| matches!(it, Body::Subscribe(s) if s.scope == "music"))
+        );
+        assert!(!sent.iter().any(|it| matches!(
+            it,
+            Body::VoicePublish(_) | Body::CallRing(_) | Body::TextPublish(_)
+        )));
+        assert!(!world.client.phone().unwrap().in_voice);
+        world.client.send_files("music", "hello", vec![]);
+        world.collect();
+        assert!(
+            world.tunnels[&chat]
+                .1
+                .iter()
+                .any(|it| matches!(it, Body::TextPublish(p) if p.scope == "music"))
+        );
+        world.client.close_direct();
+        world.collect();
+        assert!(!world.tunnels.contains_key(&chat));
+        assert!(world.client.voice().in_voice);
+        assert_eq!(world.client.call().unwrap().channel, "direct/1");
+    }
+
+    #[test]
     fn a_call_goes_on_while_the_user_looks_elsewhere() {
         let falloff = Falloff {
             near: 1.0,
@@ -2561,6 +2969,14 @@ mod tests {
             world.collect();
             assert!(world.client.phone().is_none() && world.client.call().is_some());
             assert_eq!(world.tunnels.len(), 1);
+            world.tunnels.get_mut(&tunnel).unwrap().1.clear();
+            world.from(tunnel, Body::Direct(direct(10, 5)));
+            assert!(
+                !world.tunnels[&tunnel]
+                    .1
+                    .iter()
+                    .any(|body| matches!(body, Body::DirectRead(_)))
+            );
             world.client.set_call(false);
             world.collect();
             assert!(world.client.call().is_none() && world.tunnels.is_empty());

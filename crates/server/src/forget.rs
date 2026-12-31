@@ -54,6 +54,7 @@ async fn look(shared: &Shared) -> Result<()> {
     }
     forget(shared, &gone).await?;
     for user in &gone {
+        let _guard = shared.recent.forget(user).await?;
         let lifetime = Some(MARK_LIFETIME);
         store.put(&mark(user), b"", ABSENT, lifetime).await?;
     }
@@ -61,7 +62,7 @@ async fn look(shared: &Shared) -> Result<()> {
     Ok(())
 }
 
-fn mark(user: &[u8; 32]) -> String {
+pub fn mark(user: &[u8; 32]) -> String {
     format!("forgotten.{}", hex(user))
 }
 

@@ -155,21 +155,28 @@ impl Shared {
                 names.push(name);
             }
         }
-        names.retain(|it| self.access.since(user, standing, it).is_some());
+        let listed = names.len();
+        for name in self.recent.list(user) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
         let granted = self.access.grants(user);
-        let channels = names.into_iter().map(|name| {
+        let channels = names.into_iter().enumerate().filter_map(|(index, name)| {
+            self.access.since(user, standing, &name)?;
             let private = self.access.is_private(&name);
             let needs_grant = match standing {
                 Standing::Owner => false,
                 Standing::Member => private,
                 Standing::Outsider => true,
             };
-            pb::Channel {
+            Some(pb::Channel {
                 private,
+                remembered: index >= listed,
                 can_invite: self.access.may_invite_to(user, standing, &name),
                 granted: needs_grant && granted.contains(&name),
                 name,
-            }
+            })
         });
         let invites = match standing {
             Standing::Owner => Vec::new(),
@@ -177,6 +184,8 @@ impl Shared {
         };
         pb::ChannelList {
             channels: channels.collect(),
+            evicted_shortcut: String::new(),
+            can_create: standing == Standing::Owner && self.config.store.is_some(),
             can_invite: self.config.members.is_some() && self.access.may_invite(user, standing),
             is_guest: standing == Standing::Outsider,
             invites,

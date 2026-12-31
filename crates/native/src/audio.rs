@@ -17,6 +17,10 @@ use crate::captions::Heard;
 /// Where sound comes from and goes to.
 pub trait Audio: Send {
     fn microphone(&self) -> Result<Box<dyn Microphone>>;
+    /// Discard any open stream and partial frames when the input changes.
+    fn microphone_changed(&mut self) -> bool {
+        false
+    }
     fn speaker(&self) -> Result<Box<dyn Speaker>>;
 }
 
@@ -135,7 +139,7 @@ impl AudioThread {
                 Err(RecvTimeoutError::Disconnected) => return None,
             }
 
-            if wanted.muted || previous != wanted.capture {
+            if wanted.muted || previous != wanted.capture || self.audio.microphone_changed() {
                 microphone = Device::closed();
                 talking = false;
             }

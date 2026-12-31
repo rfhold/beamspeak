@@ -2,6 +2,7 @@
 //! may be drawn while the window is hidden.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use beamspeak_core::{Alert, Ring, State, Talk};
@@ -16,6 +17,19 @@ const CALL: &str = "call ";
 // Some systems give back the label instead of the name, so they are the same.
 const ANSWER: &str = "Answer";
 const DECLINE: &str = "Decline";
+
+static ENABLED: AtomicBool = AtomicBool::new(true);
+
+#[derive(Resource)]
+pub struct Settings(pub beamspeak_native::cli::ClientArgs);
+
+pub fn enable(on: bool) {
+    ENABLED.store(on, Ordering::Relaxed);
+}
+
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
 
 /// Windows shows notifications only of programs that it knows by such a name.
 #[cfg(target_os = "windows")]
@@ -129,6 +143,9 @@ impl Notices {
     }
 
     fn show(&mut self, tag: String, (server, scope): (String, String), notice: Notification) {
+        if !enabled() {
+            return;
+        }
         let (close, closed) = oneshot::channel();
         self.shown.insert(tag, close);
         let (remote, chosen) = (self.remote.clone(), self.chosen.clone());

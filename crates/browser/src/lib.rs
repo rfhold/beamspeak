@@ -9,6 +9,7 @@
 #![cfg(target_arch = "wasm32")]
 
 mod attention;
+pub mod captions;
 mod engine;
 mod files;
 mod identity;
@@ -31,7 +32,7 @@ pub use files::{
     accept_files, link_file, on_seen, pick_files, picture, read_file, save_file, unlink,
     watch_element,
 };
-pub use identity::{load_alias, load_identity, save_alias};
+pub use identity::{last_room, load_alias, load_identity, save_alias, save_last_room};
 pub use notices::Notices;
 pub use ringer::Ringer;
 pub use shares::{Capture, Pictures, can_share_screens};

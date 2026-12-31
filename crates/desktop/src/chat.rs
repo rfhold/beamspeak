@@ -99,7 +99,8 @@ impl BeamSpeak {
     /// about that.
     fn access_button(&self, main: &State, cx: &mut Context<Self>) -> Option<Button> {
         let listed = main.listed_channel();
-        let concerns = main.is_owner || listed.is_some_and(|it| it.can_invite || it.granted);
+        let concerns = listed
+            .is_some_and(|it| !it.remembered && (main.is_owner || it.can_invite || it.granted));
         (concerns && main.is_admitted() && self.phone.is_none()).then(|| {
             Button::new("access")
                 .ghost()

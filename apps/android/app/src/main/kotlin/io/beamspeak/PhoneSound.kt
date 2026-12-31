@@ -17,6 +17,19 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.widget.Toast
+import androidx.compose.foundation.layout.Box
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
 import io.beamspeak.core.Problem
 import io.beamspeak.core.Sound
 import io.beamspeak.core.SoundLine
@@ -30,18 +43,36 @@ private const val FRAME = RATE / 50
 class PhoneSound(private val context: Context) : Sound {
     private val manager = context.getSystemService(AudioManager::class.java)
     private var microphone: Recording? = null
+    var preferredInput by mutableStateOf<Int?>(null)
+        private set
     private var speaker: Playing? = null
 
+    @Synchronized
     override fun openMicrophone(line: SoundLine) {
         if (!context.mayRecord()) throw Problem.Failed("BeamSpeak may not use the microphone")
         closeMicrophone()
-        microphone = Recording(line)
+        val input = preferredInput?.let { id ->
+            manager.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull { it.id == id }
+                ?: throw Problem.Failed("Selected microphone disconnected. Choose another microphone or System default.")
+        }
+        microphone = Recording(line, input)
     }
 
+    @Synchronized
     override fun closeMicrophone() {
         microphone?.close()
         microphone = null
     }
+
+    @Synchronized
+    fun prefer(input: AudioDeviceInfo?): Boolean {
+        if (microphone?.record?.setPreferredDevice(input) == false) return false
+        preferredInput = input?.id
+        return true
+    }
+
+    @Synchronized
+    fun currentInput() = microphone?.record?.routedDevice?.id
 
     override fun openSpeaker(line: SoundLine) {
         closeSpeaker()
@@ -58,9 +89,62 @@ class PhoneSound(private val context: Context) : Sound {
     }
 }
 
+@Composable
+internal fun MicrophonePicker(sound: PhoneSound) {
+    val context = LocalContext.current
+    val manager = context.getSystemService(AudioManager::class.java)
+    var inputs by remember { mutableStateOf(emptyList<AudioDeviceInfo>()) }
+    var expanded by remember { mutableStateOf(false) }
+    var active by remember { mutableStateOf<Int?>(null) }
+    DisposableEffect(manager) {
+        val devices = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) = refresh()
+            override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) = refresh()
+            fun refresh() {
+                inputs = manager.getDevices(AudioManager.GET_DEVICES_INPUTS).filter {
+                    when (it.type) {
+                        AudioDeviceInfo.TYPE_BUILTIN_MIC, AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                        AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_BLE_HEADSET,
+                        AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET -> true
+                        else -> false
+                    }
+                }
+                active = sound.currentInput()
+            }
+        }
+        manager.registerAudioDeviceCallback(devices, Handler(Looper.getMainLooper()))
+        onDispose { manager.unregisterAudioDeviceCallback(devices) }
+    }
+    val preferred = sound.preferredInput
+    if ((inputs.size < 2 && preferred == null) || !context.mayRecord()) return
+    fun choose(input: AudioDeviceInfo?) {
+        expanded = false
+        if (!runCatching { sound.prefer(input) }.getOrDefault(false)) {
+            Toast.makeText(context, "Could not switch microphones.", Toast.LENGTH_SHORT).show()
+        }
+    }
+    Box {
+        IconButton({ active = sound.currentInput(); expanded = true }) {
+            Sign(Glyph.More, "Choose microphone", Muted)
+        }
+        DropdownMenu(expanded, { expanded = false }) {
+            DropdownMenuItem(text = { Text("System default") }, onClick = { choose(null) })
+            for (input in inputs) {
+                val name = if (input.type == AudioDeviceInfo.TYPE_BUILTIN_MIC) "Built-in microphone" else input.productName
+                val label = "$name (${input.id})" + when (input.id) {
+                    active -> " · In use"
+                    preferred -> " · Selected"
+                    else -> ""
+                }
+                DropdownMenuItem(text = { Text(label) }, onClick = { choose(input) })
+            }
+        }
+    }
+}
+
 @SuppressLint("MissingPermission")
-private class Recording(line: SoundLine) {
-    private val record: AudioRecord
+private class Recording(line: SoundLine, input: AudioDeviceInfo?) {
+    val record: AudioRecord
     private var echo: AcousticEchoCanceler? = null
     @Volatile private var open = true
     private val reader: Thread
@@ -75,6 +159,10 @@ private class Recording(line: SoundLine) {
         if (record.state != AudioRecord.STATE_INITIALIZED) {
             record.release()
             throw Problem.Failed("the microphone does not open")
+        }
+        if (input != null && !runCatching { record.setPreferredDevice(input) }.getOrDefault(false)) {
+            record.release()
+            throw Problem.Failed("Cannot use the selected microphone. Choose another microphone or System default.")
         }
         if (AcousticEchoCanceler.isAvailable()) {
             echo = AcousticEchoCanceler.create(record.audioSessionId)?.apply { enabled = true }

@@ -21,6 +21,15 @@ pub fn parse_server(text: &str) -> (String, Option<String>) {
     (url, code)
 }
 
+/// Whether this link or code offers a channel preview without a new login.
+pub fn is_channel_invite(text: &str) -> bool {
+    parse_server(text)
+        .1
+        .as_deref()
+        .unwrap_or_else(|| text.trim())
+        .starts_with(beamspeak_protocol::CHANNEL_CODE)
+}
+
 /// The code in a link that asks someone to be a contact, if this is one.
 pub fn parse_contact(text: &str) -> Option<&str> {
     let (_, code) = text.trim().split_once(CONTACT_MARK)?;
@@ -29,6 +38,35 @@ pub fn parse_contact(text: &str) -> Option<&str> {
 
 /// How many servers clients remember.
 const REMEMBERED: usize = 6;
+
+/// A return address never includes a login link, a query or a private conversation.
+fn checked_room<'a>(url: &'a str, channel: &'a str) -> Option<(&'a str, &'a str)> {
+    beamspeak_protocol::connection_address(url)?;
+    if url.contains('?') || channel.contains(char::is_control) || channel.len() > 128 {
+        return None;
+    }
+    let channel = if crate::is_direct(channel)
+        || channel.starts_with("inbox/")
+        || channel.contains('#')
+        || channel.contains("://")
+    {
+        ""
+    } else {
+        channel
+    };
+    Some((url, channel))
+}
+
+pub fn saved_room(record: &str) -> Option<(String, String)> {
+    let (url, channel) = record.split_once('\n')?;
+    let (url, channel) = checked_room(url, channel)?;
+    Some((url.into(), channel.into()))
+}
+
+pub fn room_record((url, channel): (&str, &str)) -> Option<String> {
+    let (server, room) = checked_room(url, channel)?;
+    Some(format!("{server}\n{room}"))
+}
 
 /// Puts a server before those where the user was earlier.
 pub fn put_first(servers: &mut Vec<String>, server: &str) {
@@ -42,6 +80,32 @@ mod tests {
     use beamspeak_protocol::invite_link as link;
 
     use super::*;
+
+    #[test]
+    fn return_addresses_exclude_invites_and_direct_messages() {
+        let home = "wss://example.test";
+        let record = room_record((home, "Music room")).unwrap();
+        assert_eq!(
+            saved_room(&record),
+            Some((home.into(), "Music room".into()))
+        );
+        assert_eq!(room_record((home, "direct/bob")), Some(format!("{home}\n")));
+        for name in [
+            "inbox/123",
+            "#contact=secret",
+            "https://example.test/#sign=code",
+        ] {
+            assert_eq!(room_record((home, name)), Some(format!("{home}\n")));
+            assert_eq!(
+                saved_room(&format!("{home}\n{name}")),
+                Some((home.into(), String::new()))
+            );
+        }
+        assert!(room_record((&link(home, "secret"), "music")).is_none());
+        assert!(room_record(("wss://example.test/?token=secret", "")).is_none());
+        assert!(saved_room("ws://remote\nmusic").is_none());
+        assert!(saved_room("wss://example.test\nmusic\nother").is_none());
+    }
 
     #[test]
     fn the_latest_servers_are_remembered_once() {

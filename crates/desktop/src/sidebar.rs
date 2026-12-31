@@ -109,6 +109,10 @@ impl BeamSpeak {
             listed.any(|it| it.private && it.name == name)
         };
         let channels = channels.iter().enumerate().map(|(index, name)| {
+            let remembered = state
+                .channels
+                .iter()
+                .any(|it| it.name == *name && it.remembered);
             let current = *name == state.channel && shows_channel;
             let glyph = match is_private(name) {
                 true => Glyph::Lock,
@@ -117,6 +121,9 @@ impl BeamSpeak {
             let target = name.clone();
             let called = state.mentioned.contains(name);
             place(("channel", index), glyph, name, current, cx)
+                .when(remembered, |row| {
+                    row.child(div().text_xs().text_color(muted).child("Remembered"))
+                })
                 .when(called, |row| row.child(div().flex_1()).child(mark()))
                 .on_click(cx.listener(move |this, _, _, cx| this.join(&target, cx)))
                 .test_support()
@@ -141,10 +148,30 @@ impl BeamSpeak {
             .child(contacts)
             .children(channels)
             .children(may_enter.then(|| {
-                Input::new(&self.inputs.new_channel)
+                div().id("new-channel").child(Input::new(&self.inputs.new_channel)
                     .aria_label("Join a channel")
                     .appearance(false)
-                    .prefix(Icon::new(Glyph::Plus).small().text_color(muted))
+                    .prefix(Icon::new(Glyph::Hash).small().text_color(muted))).test_support()
+            }))
+            .children((may_enter && state.is_online() && state.is_owner && state.can_create_channel).then(|| {
+                let name = self.typed_channel(cx);
+                let section = v_flex().px_2().gap_1().text_xs().text_color(muted);
+                if name.is_empty() {
+                    return section.child("Enter a name to open or create a channel.");
+                }
+                if state.channels.iter().any(|it| it.name == name && !it.remembered) {
+                    return section.child("Already listed. Press Enter to open.");
+                }
+                let create = |private| {
+                    let name = name.clone();
+                    let server = state.server.clone();
+                    cx.listener(move |this, _, window, cx| {
+                        this.create_channel(&server, &name, private, window, cx);
+                    })
+                };
+                section.child("Enter opens quietly. Creating lists existing history for everyone allowed in.")
+                    .child(Button::new("create-channel").small().label("Create for members").on_click(create(false)))
+                    .child(Button::new("create-private-channel").small().icon(Glyph::Lock).label("Create private channel").on_click(create(true)))
             }))
             .children(self.direct_list(state, cx))
     }

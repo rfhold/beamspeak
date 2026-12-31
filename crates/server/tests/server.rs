@@ -3064,6 +3064,10 @@ async fn deleted_accounts_leave_nothing_behind() {
     let url = start(config("")).await;
     let mut ann = Person::arrive(&issuer, &url, 1, "Ann").await;
     let mut bob = Person::arrive(&issuer, &url, 3, "Bob").await;
+    bob.client
+        .request(subscribe("remember this"))
+        .await
+        .unwrap();
     ann.client.request(keep_in("lobby")).await.unwrap();
     bob.client
         .request(text("lobby", "remember me, @Ann"))
@@ -3126,6 +3130,247 @@ fn names(list: &pb::ChannelList) -> Vec<&str> {
 }
 
 #[tokio::test]
+async fn shortcut_eviction_is_only_reported_to_its_owner_once() {
+    let issuer = Issuer::from_seed([5; 32]);
+    let store = Store::memory().unwrap();
+    let key = format!("opened.{}", "02".repeat(32));
+    let names: Vec<_> = (0..100).map(|i| format!("room{i}")).collect();
+    store
+        .set(&key, &serde_json::to_vec(&names).unwrap())
+        .await
+        .unwrap();
+    let url = start_for_members(&issuer, store, &[2, 3]).await;
+    let enter = async |who| Person::enter(&issuer, &url, who, "", false).await.unwrap();
+    let (mut ann, list) = enter((2, "Ann")).await;
+    let (mut bob, _) = enter((3, "Bob")).await;
+    assert!(list.evicted_shortcut.is_empty());
+    ann.client.send(subscribe("new")).await;
+    let list = ann.channels().await;
+    ann.acked().await;
+    assert_eq!(list.evicted_shortcut, "room99");
+    assert!(!list.channels.iter().any(|it| it.name == "room99"));
+    bob.client.send(subscribe("another")).await;
+    let list = bob.channels().await;
+    assert!(list.evicted_shortcut.is_empty());
+    assert_eq!(list.channels.len(), 2);
+    ann.client.send(subscribe("room5")).await;
+    assert!(ann.channels().await.evicted_shortcut.is_empty());
+    let (_, list) = enter((2, "Ann")).await;
+    assert!(list.evicted_shortcut.is_empty());
+}
+
+#[tokio::test]
+async fn shortcut_cleanup_failure_does_not_undo_creation() {
+    let issuer = Issuer::from_seed([5; 32]);
+    let store = Store::memory().unwrap();
+    let url = start_for_members(&issuer, store.clone(), &[2]).await;
+    let mut ann = Person::arrive(&issuer, &url, 2, "Ann").await;
+    ann.client.request(subscribe("garden")).await.unwrap();
+    let key = format!("opened.{}", "02".repeat(32));
+    store.set(&key, b"invalid").await.unwrap();
+    let mut owner = Person::arrive(&issuer, &url, 1, "Olga").await;
+    let create = Body::ChannelSet(pb::ChannelSet {
+        name: "garden".into(),
+        create_only: true,
+        ..Default::default()
+    });
+    owner.client.request(create).await.unwrap();
+    let list = ann.channels().await;
+    assert_eq!(names(&list), ["lobby", "garden"]);
+    assert!(!list.channels[1].remembered);
+    assert_eq!(
+        store.get(&key).await.unwrap().unwrap().value.as_slice(),
+        b"invalid"
+    );
+}
+
+#[tokio::test]
+async fn opened_channels_are_private_across_logins_and_restarts() {
+    let issuer = Issuer::from_seed([5; 32]);
+    let store = Store::memory().unwrap();
+    let start_again = async || start_for_members(&issuer, store.clone(), &[2, 3]).await;
+    let url = start_again().await;
+    let (mut ann, list) = Person::enter(&issuer, &url, (2, "Ann"), "", false)
+        .await
+        .unwrap();
+    assert!(!list.can_create);
+    for hidden in [
+        "tower",
+        "https://here/#invite=abc",
+        "invite=ch-0123456789abcdef0123456789abcdef",
+        "ch-0123456789abcdef0123456789abcdef",
+    ] {
+        ann.client.request(subscribe(hidden)).await.unwrap();
+    }
+    assert_eq!(
+        ann.client.request(subscribe("bad\n")).await.unwrap_err(),
+        "invalid_name"
+    );
+    ann.client.send(subscribe("garden")).await;
+    let list = ann.channels().await;
+    ann.acked().await;
+    assert_eq!(names(&list), ["lobby", "garden"]);
+    assert!(!list.channels[0].remembered && list.channels[1].remembered);
+    let (_, again) = Person::enter(&issuer, &url, (2, "Ann"), "", false)
+        .await
+        .unwrap();
+    assert_eq!(again, list);
+    drop(ann);
+
+    let url = start_again().await;
+    let enter = async |who| Person::enter(&issuer, &url, who, "", false).await.unwrap();
+    let (mut ann, again) = enter((2, "Ann")).await;
+    assert_eq!(again, list);
+    let (mut owner, owner_list) = enter((1, "Olga")).await;
+    assert!(owner_list.can_create);
+    assert_eq!(names(&owner_list), ["lobby"]);
+    let (_, bob) = enter((3, "Bob")).await;
+    assert_eq!(names(&bob), ["lobby"]);
+    let scout = Agent::new(&issuer, &url, 2, "Ann", "scout", 60);
+    let helper = Agent::new(&issuer, &url, 3, "Bob", "helper", 60);
+    let channels = "beamspeak://channels";
+    assert_eq!(
+        scout.read(channels).await["channels"][1]["channel"],
+        "garden"
+    );
+    helper.read("beamspeak://channels/garden").await;
+    assert_eq!(
+        helper.read(channels).await["channels"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let create = |name: &str, private, remove| {
+        Body::ChannelSet(pb::ChannelSet {
+            name: name.into(),
+            private,
+            remove,
+            create_only: true,
+            ..Default::default()
+        })
+    };
+    for name in [
+        "invite=ch-0123456789abcdef0123456789abcdef",
+        "https://here/#invite=abc",
+        "ch-0123456789abcdef0123456789abcdef",
+        "0123456789abcdef0123456789abcdef",
+    ] {
+        let set = Body::ChannelSet(pb::ChannelSet {
+            name: name.into(),
+            ..Default::default()
+        });
+        let invite = Body::InviteCreate(pb::InviteCreate {
+            channel: name.into(),
+            people: 1,
+            ..Default::default()
+        });
+        for request in [set, invite, create(name, false, false)] {
+            assert_eq!(
+                owner.client.request(request).await.unwrap_err(),
+                "not_allowed"
+            );
+        }
+    }
+    assert!(
+        ann.client
+            .request(create("garden", false, false))
+            .await
+            .is_err()
+    );
+    for name in ["lobby", "tower", "direct/test", "https://here/#invite=x"] {
+        assert!(
+            owner
+                .client
+                .request(create(name, false, false))
+                .await
+                .is_err()
+        );
+    }
+    owner
+        .client
+        .request(create("garden", true, false))
+        .await
+        .unwrap();
+    assert_eq!(names(&ann.channels().await), ["lobby"]);
+    assert!(
+        owner
+            .client
+            .request(create("garden", false, false))
+            .await
+            .is_err()
+    );
+    assert!(
+        owner
+            .client
+            .request(create("garden", false, true))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        ann.client.request(subscribe("garden")).await.unwrap_err(),
+        "not_allowed"
+    );
+    owner
+        .client
+        .request(create("square", false, false))
+        .await
+        .unwrap();
+    let list = ann.channels().await;
+    assert_eq!(names(&list), ["lobby", "square"]);
+    assert!(list.channels.iter().all(|it| !it.remembered));
+    let (_, list) = enter((1, "Olga")).await;
+    assert_eq!(names(&list), ["lobby", "garden", "square"]);
+    assert!(list.channels[1].private && !list.channels[1].remembered);
+
+    ann.client.request(subscribe("pond")).await.unwrap();
+    for name in ["pond", "garden"] {
+        owner
+            .client
+            .request(Body::ChannelSet(pb::ChannelSet {
+                name: name.into(),
+                remove: true,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+    }
+    let url = start_again().await;
+    let (_, list) = Person::enter(&issuer, &url, (2, "Ann"), "", false)
+        .await
+        .unwrap();
+    assert_eq!(names(&list), ["lobby", "square"]);
+}
+
+#[tokio::test]
+async fn listing_an_opened_channel_preserves_history() {
+    let issuer = Issuer::from_seed([5; 32]);
+    let url = start_for_members(&issuer, Store::memory().unwrap(), &[2]).await;
+    let mut owner = Person::arrive(&issuer, &url, 1, "Olga").await;
+    owner.client.request(subscribe("garden")).await.unwrap();
+    owner.client.request(keep_in("garden")).await.unwrap();
+    owner
+        .client
+        .request(text("garden", "before"))
+        .await
+        .unwrap();
+    let create = Body::ChannelSet(pb::ChannelSet {
+        name: "garden".into(),
+        create_only: true,
+        ..Default::default()
+    });
+    owner.client.request(create).await.unwrap();
+    let (mut ann, list) = Person::enter(&issuer, &url, (2, "Ann"), "", false)
+        .await
+        .unwrap();
+    assert_eq!(names(&list), ["lobby", "garden"]);
+    assert!(!list.channels[1].remembered);
+    ann.client.request(subscribe("garden")).await.unwrap();
+    assert_eq!(ann.history("garden").await[0].text, "before");
+}
+
+#[tokio::test]
 async fn a_guest_sees_only_the_channel_that_they_were_let_into() {
     let issuer = Issuer::from_seed([5; 32]);
     let url = start_for_members(&issuer, Store::memory().unwrap(), &[2]).await;
@@ -3148,6 +3393,7 @@ async fn a_guest_sees_only_the_channel_that_they_were_let_into() {
             private,
             inviting: Some(inviting),
             remove: false,
+            create_only: false,
         })
     };
     // Of the tower, so everyone hears it.
@@ -3371,7 +3617,8 @@ async fn members_invite_to_the_server_if_the_owner_lets_them() {
 #[tokio::test]
 async fn no_other_link_brings_back_whom_the_owner_removed() {
     let issuer = Issuer::from_seed([5; 32]);
-    let url = start_for_members(&issuer, Store::memory().unwrap(), &[2, 3]).await;
+    let store = Store::memory().unwrap();
+    let url = start_for_members(&issuer, store.clone(), &[2, 3]).await;
     let enter = async |who, code: &str| Person::enter(&issuer, &url, who, code, true).await;
     let (mut owner, _) = enter((1, "Olga"), "").await.unwrap();
     let (mut ann, _) = enter((2, "Ann"), "").await.unwrap();
@@ -3395,7 +3642,9 @@ async fn no_other_link_brings_back_whom_the_owner_removed() {
             Body::Invite(invite) => Some(invite.code),
             _ => None,
         });
-        made.await
+        let code = made.await;
+        owner.acked().await;
+        code
     };
     let (to_server, to_cafe, dead) = (make("").await, make("cafe").await, make("").await);
 
@@ -3412,7 +3661,10 @@ async fn no_other_link_brings_back_whom_the_owner_removed() {
         let user = vec![user; 32].into();
         Body::MemberRemove(pb::MemberRemove { user })
     };
+    ann.client.request(subscribe("garden")).await.unwrap();
+    assert_eq!(store.keys("opened").await.unwrap().len(), 1);
     owner.client.request(remove(2)).await.unwrap();
+    assert!(store.keys("opened").await.unwrap().is_empty());
     ann.client.assert_thrown_out("removed").await;
     let refused = enter((2, "Ann"), &to_cafe).await.err().unwrap();
     assert_eq!(refused.0, "invalid_invite");

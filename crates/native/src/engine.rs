@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use beamspeak_core::{
@@ -125,6 +125,7 @@ impl Engine {
             signing_in: None,
             invited,
             connection: 0,
+            socket_task: None,
             client,
             state: state_sender,
             voice: voice_sender,
@@ -269,6 +270,7 @@ struct Driver {
     invited: bool,
     /// Counts connections, so that news from an earlier one can be ignored.
     connection: u64,
+    socket_task: Option<AbortHandle>,
     client: Client,
     state: watch::Sender<State>,
     voice: watch::Sender<State>,
@@ -298,6 +300,7 @@ impl Driver {
         self.dial(Duration::ZERO);
         let mut inputs = Vec::new();
         let mut tick = interval(TICK);
+        let mut last = SystemTime::now();
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
@@ -313,7 +316,13 @@ impl Driver {
                     }
                 }
                 _ = tick.tick() => {
-                    self.client.tick();
+                    let now = SystemTime::now();
+                    let elapsed = now.duration_since(last).unwrap_or(TICK);
+                    last = now;
+                    if elapsed > Duration::from_secs(15) && self.socket_task.is_some() {
+                        self.socket_event(SocketEvent::Closed("connection interrupted".into()));
+                    }
+                    self.client.tick_elapsed(elapsed);
                     self.carry_out();
                 }
             }
@@ -363,6 +372,10 @@ impl Driver {
             SocketEvent::Opened => self.client.opened(),
             SocketEvent::Received(message) => self.client.received(&message),
             SocketEvent::Closed(reason) => {
+                self.connection += 1;
+                if let Some(task) = self.socket_task.take() {
+                    task.abort();
+                }
                 if let Some(delay) = self.client.closed(&reason) {
                     self.dial(delay);
                 }
@@ -398,6 +411,9 @@ impl Driver {
     }
 
     fn carry_out(&mut self) {
+        if self.client.should_disconnect() {
+            self.socket_event(SocketEvent::Closed("login did not complete".into()));
+        }
         while let Some(output) = self.client.poll() {
             match output {
                 Output::Send(message) => drop(self.socket.send(message)),
@@ -481,9 +497,10 @@ impl Driver {
         let code = self.code.take_if(|(from, _)| *from == accounts);
         let (key, inputs) = (self.key.clone(), self.inputs.clone());
         let identity = self.identity.clone();
-        tokio::task::spawn_blocking(move || {
+        let url = accounts.clone();
+        let request = tokio::task::spawn_blocking(move || {
             let code = code.as_ref().map(|(_, code)| code.as_str());
-            let pass = sign_in::get_pass(&accounts, &key, code).and_then(|grant| {
+            sign_in::get_pass(&accounts, &key, code).and_then(|grant| {
                 if let Some(request) = identity.refill(&grant).map_err(PassProblem::Failed)? {
                     let answer =
                         sign_in::ask(&accounts, "keys", &request).map_err(PassProblem::Failed)?;
@@ -492,8 +509,14 @@ impl Driver {
                         .map_err(PassProblem::Failed)?;
                 }
                 Ok(grant)
-            });
-            let _ = inputs.send(Input::Pass(accounts, pass));
+            })
+        });
+        tokio::spawn(async move {
+            let pass = match tokio::time::timeout(Duration::from_secs(20), request).await {
+                Ok(Ok(pass)) => pass,
+                _ => Err(PassProblem::Failed("could not get a pass in time".into())),
+            };
+            let _ = inputs.send(Input::Pass(url, pass));
         });
     }
 
@@ -599,11 +622,14 @@ impl Driver {
         self.connection += 1;
         let connection = self.connection;
         let (url, inputs) = (self.url.clone(), self.inputs.clone());
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             tokio::time::sleep(delay).await;
             let report = |event| drop(inputs.send(Input::Socket(connection, event)));
             socket::run(&url, outgoing, report).await;
         });
+        if let Some(previous) = self.socket_task.replace(task.abort_handle()) {
+            previous.abort();
+        }
     }
 
     fn open_link(&mut self, id: u64, call: Call) {
@@ -645,4 +671,71 @@ fn share<T: PartialEq + Clone>(sender: &watch::Sender<T>, value: &T) {
         }
         changed
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use beamspeak_protocol::{Body, Envelope, Message, ServerHello};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+    use tokio_tungstenite::{accept_async, tungstenite::Message as Frame};
+
+    #[tokio::test]
+    async fn a_denial_between_sockets_cancels_the_delayed_dial() {
+        timeout(Duration::from_secs(5), async {
+            let chat = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let service = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let accounts = format!("http://{}", service.local_addr().unwrap());
+            let (audio, _recorder) = crate::synthetic::ToneAudio::new(440.0);
+            let mut engine = Engine::start(Config {
+                url: format!("ws://{}", chat.local_addr().unwrap()),
+                identity: Identity::from_seed([17; 32]),
+                alias: String::new(),
+                pass: None,
+                audio: Box::new(audio),
+                recognizer: None,
+                captions: false,
+                gate_db: -40.0,
+                rings: false,
+                direct_voice: false,
+                hearing: None,
+            })
+            .unwrap();
+            let mut socket = accept_async(chat.accept().await.unwrap().0).await.unwrap();
+            while !matches!(socket.next().await.unwrap().unwrap(), Frame::Binary(_)) {}
+            let hello = Body::ServerHello(ServerHello {
+                accounts: accounts.clone(),
+                ..Default::default()
+            });
+            let bytes = Envelope::new(0, hello).encode_to_vec();
+            socket.send(Frame::Binary(bytes.into())).await.unwrap();
+            let (mut request, _) = service.accept().await.unwrap();
+            assert!(request.read(&mut [0; 1024]).await.unwrap() > 0);
+            drop(socket);
+            engine
+                .state
+                .wait_for(|state| matches!(state.status, Status::Offline(_)))
+                .await
+                .unwrap();
+            request
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            engine
+                .state
+                .wait_for(|state| matches!(&state.status, Status::SignIn(url) if url == &accounts))
+                .await
+                .unwrap();
+            assert!(
+                timeout(Duration::from_millis(500), chat.accept())
+                    .await
+                    .is_err()
+            );
+        })
+        .await
+        .unwrap();
+    }
 }

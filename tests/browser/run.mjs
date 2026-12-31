@@ -66,6 +66,12 @@ const enterLobby = async (page) => {
 };
 const online = (page, seconds) =>
   until("connection", async () => (await page.text("status")) === "Connected", seconds);
+const resumed = async (page) => {
+  await online(page);
+  await until("restored lobby", async () => (await page.text("title")) === "lobby");
+  assert.equal(await page.text("voice"), "Join voice");
+  assert.equal(await page.count("#playback audio"), 0);
+};
 const nameOf = (page) => page.text("name");
 const live = (page) =>
   until("microphone", async () => (await page.text("audio")) === "microphone live");
@@ -226,6 +232,8 @@ async function interfaceTests(page) {
   step("everything fits a phone");
 
   await page.click("#leave");
+  await page.reload();
+  await until("Leave survives reload", () => page.eval(`document.activeElement?.id === "server"`));
   await page.selectAll();
   await page.keys("nonsense", "Enter");
   assert.equal(await page.count("#server:invalid"), 1);
@@ -261,6 +269,8 @@ async function directTests(page) {
   for (let attempt = 0; roles.size < 2 && attempt < 20; attempt++) {
     const from = peer.log.length;
     await page.reload();
+    await resumed(page);
+    await page.click("#leave");
     await until("form", () => page.eval(`document.activeElement?.id === "server"`));
     assert.equal(await page.eval(`document.getElementById("direct").checked`), false);
     await page.click("#direct");
@@ -274,6 +284,7 @@ async function directTests(page) {
     roles.add(pageId < probeId ? "offers" : "answers");
   }
   assert.equal(roles.size, 2, "both signaling roles should occur");
+  await page.click("#leave");
   await peer.stop();
   step("direct voice works as both offerer and answerer");
 }
@@ -298,6 +309,11 @@ async function inviteTests(web) {
   await deleteDevice(page);
   await page.reload();
   await until("missing identity refused", async () => (await page.text("problem")).includes("missing or damaged"));
+  await page.eval(`localStorage.removeItem("beamspeak.identity")`);
+  await page.eval(`localStorage.setItem("beamspeak.room", "wss://example.test\\nlobby")`);
+  await page.reload();
+  await until("missing identity with saved room refused", async () => (await page.text("problem")).includes("missing or damaged"));
+  await page.eval(`localStorage.removeItem("beamspeak.room")`);
   await page.eval(`void localStorage.setItem("beamspeak.identity", "${hex(owner.d)}")`);
   await page.reload();
   await join(page);
@@ -342,6 +358,7 @@ async function inviteTests(web) {
   await until("Ann among the members", listed, 30);
   assert.ok(!(await page.text("roster-lists")).includes("Here now"), "nobody learns who is there");
   await instructions("one person");
+  await guest.click("#leave");
   await guest.reload();
 
   await join(guest);
@@ -439,7 +456,7 @@ try {
   await probeHears(first, silence, "silence after leaving voice");
   assert.equal(await page.count("#playback audio"), 0);
   await page.reload();
-  await join(page);
+  await resumed(page);
   assert.equal(await nameOf(page), identity);
   // They greet whoever they see.
   await page.keys("F2");
@@ -457,13 +474,15 @@ try {
   await page.keys("F2");
   await live(page);
   const other = await firefox.page(`http://127.0.0.1:${WEB}/`);
-  await join(other);
+  await resumed(other);
   await other.keys("F2");
   await live(other);
   await pageHears(page, FAKE_MIC_HZ);
   await pageHears(other, FAKE_MIC_HZ);
   step("voice flows between two browsers");
+  await other.click("#leave");
   await other.close();
+  await page.click("#leave");
   await page.close();
   await server.stop();
 

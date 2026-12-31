@@ -16,8 +16,6 @@ const REQUESTS_LISTED: usize = 2;
 const CONVERSATIONS_LISTED: usize = 6;
 const CONTACTS_LISTED: usize = 4;
 const NEARBY_LISTED: usize = 3;
-/// The text client shows more.
-const MESSAGES_KEPT: usize = 24;
 const LETTERS_SHOWN: usize = 600;
 /// The largest that pictures in messages get.
 const PICTURE: (f32, f32) = (270.0, 200.0);
@@ -35,15 +33,15 @@ pub enum View {
 
 #[derive(Resource, Default)]
 pub struct Phone {
-    view: View,
+    pub(crate) view: View,
     /// With whom the user wants to talk, until the server has found them.
     wanted: Option<BTreeSet<String>>,
     /// Why that did not work.
     problem: String,
     /// The latest of each conversation, by scope.
-    messages: HashMap<String, VecDeque<Entry>>,
+    pub(crate) messages: HashMap<String, VecDeque<Entry>>,
     /// Counts changes of these.
-    version: u64,
+    pub(crate) version: u64,
     /// What the rows of the list stand for: scopes, handles of contacts, and the
     /// accounts of people nearby and of those who ask to be contacts.
     listed: Vec<String>,
@@ -55,11 +53,21 @@ pub struct Phone {
 }
 
 impl Phone {
+    pub(crate) fn record(&mut self, scope: String, entry: Entry, earlier: bool) {
+        let messages = self.messages.entry(scope).or_default();
+        if earlier {
+            messages.push_front(entry);
+        } else {
+            messages.push_back(entry);
+        }
+        self.version += 1;
+    }
+
     pub fn is_out(&self) -> bool {
         self.view != View::Away
     }
 
-    fn turn_to(&mut self, view: View, typing: &mut Typing) {
+    pub(crate) fn turn_to(&mut self, view: View, typing: &mut Typing) {
         // What was meant for one place must not get to another.
         typing.0 = None;
         self.view = view;
@@ -282,6 +290,8 @@ pub fn look(client: &mut beamspeak_core::Client, scope: &str) {
         client.show_direct(scope);
     } else if scope.is_empty() {
         client.close_direct();
+    } else {
+        client.show_channel(scope);
     }
 }
 
@@ -290,6 +300,7 @@ fn turn(
     mut phone: ResMut<Phone>,
     mut typing: ResMut<Typing>,
     mut windows: Query<&mut Window>,
+    mut panels: ResMut<crate::panels::Panels>,
 ) {
     let Some(mut chosen) = chosen else {
         return;
@@ -298,6 +309,11 @@ fn turn(
         for mut window in &mut windows {
             window.focused = true;
         }
+        if !scope.is_empty() && !is_direct(&scope) {
+            panels.notify(&scope, &mut phone, &mut typing);
+            continue;
+        }
+        panels.dismiss(&mut typing);
         if is_direct(&scope) {
             phone.turn_to(View::Chat(scope), &mut typing);
         } else if scope.is_empty() {
@@ -355,6 +371,7 @@ fn receive(
     mut typing: ResMut<Typing>,
     mut pictures: ResMut<Pictures>,
     mut images: ResMut<Assets<Image>>,
+    mut panels: ResMut<crate::panels::Panels>,
 ) {
     if pictures.bypass_change_detection().receive(&mut images) {
         phone.version += 1;
@@ -364,8 +381,7 @@ fn receive(
             Talk::Chat(chat) => chat,
             Talk::Erase(erase) => {
                 // Only the host's conversations are here.
-                let host = client.0.phone.borrow().as_ref().map(|it| it.server.clone());
-                let host = host.unwrap_or_default();
+                let host = client.0.state.borrow().server.clone();
                 for (scope, messages) in &mut phone.messages {
                     messages.retain(|entry| !erase.covers(&host, scope, entry));
                 }
@@ -375,24 +391,23 @@ fn receive(
             // Already handled, if there is a window.
             Talk::Alert(_) | Talk::Calm(_) => continue,
             Talk::File(loaded) => {
+                panels.loaded(&loaded);
                 pictures.loaded(loaded);
                 continue;
             }
         };
-        if is_direct(&chat.channel) {
-            let messages = phone.messages.entry(chat.channel).or_default();
-            if !chat.earlier {
-                messages.push_back(chat.entry);
-            } else if messages.len() < MESSAGES_KEPT {
-                messages.push_front(chat.entry);
-            }
-            if messages.len() > MESSAGES_KEPT {
-                messages.pop_front();
-            }
-            phone.version += 1;
-        } else if let (Some(_), Entry::Notice(why)) = (&phone.wanted, chat.entry) {
+        if chat.server != client.0.state.borrow().server {
+            continue;
+        }
+        if !is_direct(&chat.channel)
+            && phone.wanted.is_some()
+            && let Entry::Notice(why) = &chat.entry
+        {
             phone.wanted = None;
-            phone.problem = why;
+            phone.problem.clone_from(why);
+        }
+        if chat.channel != beamspeak_tower::CHANNEL {
+            phone.record(chat.channel, chat.entry, chat.earlier);
         }
     }
     let found = phone.wanted.as_ref().and_then(|wanted| {
@@ -641,7 +656,12 @@ fn show(
                 screen.spawn(column).with_children(|column| {
                     pictures.turn_to(scope);
                     let mut previous: Option<&Entry> = None;
-                    for entry in phone.messages.get(scope).into_iter().flatten() {
+                    for entry in phone
+                        .messages
+                        .get(scope)
+                        .into_iter()
+                        .flat_map(|messages| messages.iter().rev().take(24).rev())
+                    {
                         let continues = previous.is_some_and(|it| entry.continues(it));
                         previous = Some(entry);
                         match entry {

@@ -9,10 +9,10 @@ use std::path::PathBuf;
 use std::process;
 
 use anyhow::{Context, Result};
-use beamspeak_core::{Identity, ShareSize, Status, hex, parse_server};
+use beamspeak_core::{Identity, ShareSize, State, Status, hex, is_direct, parse_server};
 use beamspeak_desktop::{Command, Icons, Start, Update};
 use beamspeak_native::cli::{ClientArgs, DEFAULT_SERVER};
-use beamspeak_native::{Capture, Engine};
+use beamspeak_native::{Capture, Engine, SystemAudio};
 use beamspeak_tower::{CHANNEL, LAYOUT, Layout};
 use clap::Parser;
 use door::Door;
@@ -24,9 +24,12 @@ use futures_util::future::LocalBoxFuture;
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    /// Without a server, the window asks for one.
     #[command(flatten)]
     client: ClientArgs,
+
+    /// Show the connection screen instead of returning to a saved server.
+    #[arg(long, conflicts_with = "url")]
+    no_resume: bool,
 
     /// Print your public key, for a server's allowlist, and exit.
     #[arg(long)]
@@ -45,25 +48,32 @@ fn main() -> Result<()> {
     }
     // An address asks for a window of its own.
     if !args.show_key
+        && !args.no_resume
         && args.client.url.is_none()
         && args.client.door().is_ok_and(|it| door::knock(&it))
     {
         return Ok(());
     }
-    let identity = args.client.load_identity()?;
     if args.show_key {
+        let identity = args.client.load_identity()?;
         println!("{}", hex(&identity.public_key()));
         return Ok(());
     }
+    let room = args.resume();
     let recent = args.client.load_servers();
     let start = Start {
-        connect: args.client.url.is_some(),
+        connect: args.client.url.is_some() || room.is_some(),
         direct_voice: args.client.direct_voice,
         alias: args.client.load_alias(),
-        server: args.client.url.clone().unwrap_or_else(|| {
-            let last = recent.first().cloned();
-            last.unwrap_or_else(|| DEFAULT_SERVER.into())
-        }),
+        server: args
+            .client
+            .url
+            .clone()
+            .or_else(|| room.as_ref().map(|it| it.0.clone()))
+            .unwrap_or_else(|| {
+                let last = recent.first().cloned();
+                last.unwrap_or_else(|| DEFAULT_SERVER.into())
+            }),
         recent,
         has_3d: client_in_3d().is_some(),
         keep_running: args.client.load_keep_running(),
@@ -77,10 +87,14 @@ fn main() -> Result<()> {
         cx.set_app_identity("io.beamspeak", "BeamSpeak");
         let (command_sender, commands) = unbounded();
         let (updates, update_receiver) = unbounded();
+        let _ = updates.unbounded_send(Update::Notifications(args.client.notifications()));
         let (knocks, mut knocked) = unbounded();
         let client = Client {
             args: args.client,
-            identity,
+            identity: None,
+            microphone: tokio::sync::watch::Sender::new(None),
+            resume: room,
+            last: None,
             engine: None,
             choosing: None,
             sign_in: false,
@@ -101,6 +115,52 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+impl Args {
+    fn resume(&self) -> Option<(String, String)> {
+        if self.no_resume || self.client.url.is_some() {
+            return None;
+        }
+        self.client.profile().ok()?.last_room()
+    }
+}
+
+#[test]
+fn automatic_return_is_separate_from_recents_and_never_replaces_a_missing_key() {
+    let mut nonce = [0; 12];
+    getrandom::fill(&mut nonce).unwrap();
+    let dir = std::env::temp_dir().join(format!("bs-desktop-{}", hex(&nonce)));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("test.key");
+    let load = |options: &[&str]| {
+        let mut args = Args::parse_from(std::iter::once("desktop").chain(options.iter().copied()));
+        args.client.identity = Some(path.clone());
+        args
+    };
+    let args = load(&[]);
+    let profile = args.client.profile().unwrap();
+    profile.save_server("wss://old.test").unwrap();
+    assert_eq!(args.resume(), None);
+    profile
+        .save_last_room(Some(("wss://new.test", "music")))
+        .unwrap();
+    assert_eq!(
+        args.resume(),
+        Some(("wss://new.test".into(), "music".into()))
+    );
+    assert_eq!(load(&["--no-resume"]).resume(), None);
+    assert_eq!(load(&["wss://other.test"]).resume(), None);
+    assert!(args.client.load_identity().is_err());
+    assert!(!path.exists());
+    std::fs::write(&path, [3; 32]).unwrap();
+    assert!(args.client.load_identity().is_ok());
+    assert!(args.client.notifications());
+    args.client.save_notifications(false).unwrap();
+    assert!(!load(&[]).client.notifications());
+    profile.save_last_room(None).unwrap();
+    assert_eq!(args.resume(), None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The program next to this one, as named by the packages or by Cargo.
 fn client_in_3d() -> Option<PathBuf> {
     let program = std::env::current_exe().ok()?;
@@ -112,7 +172,10 @@ fn client_in_3d() -> Option<PathBuf> {
 /// Connects the window to an engine, one per server visited.
 struct Client {
     args: ClientArgs,
-    identity: Identity,
+    identity: Option<Identity>,
+    microphone: tokio::sync::watch::Sender<Option<String>>,
+    resume: Option<(String, String)>,
+    last: Option<(String, String)>,
     engine: Option<Engine>,
     /// While the user chooses what to share, and where they were in voice then.
     choosing: Option<(Choosing, Option<(String, String)>)>,
@@ -159,6 +222,20 @@ impl Client {
                 alias,
                 direct_voice,
             } => {
+                if self.identity.is_none() {
+                    match self.args.load_identity() {
+                        Ok(identity) => self.identity = Some(identity),
+                        Err(err) => {
+                            eprintln!("cannot load identity: {err:#}");
+                            let why = if self.args.identity.is_some() {
+                                "Check access to your original identity file or restore it from backup, then retry."
+                            } else {
+                                "Unlock your system keyring or restore the original BeamSpeak credential, then retry."
+                            };
+                            return self.report(Update::IdentityProblem(why.into()));
+                        }
+                    }
+                }
                 if let Err(err) = self.args.save_alias(&alias) {
                     eprintln!("cannot remember the alias: {err:#}");
                 }
@@ -172,7 +249,14 @@ impl Client {
                 };
                 self.connect(args);
             }
-            Command::Disconnect => self.engine = None,
+            Command::Disconnect => {
+                if self.engine.take().is_some() {
+                    self.save_room(None);
+                }
+                self.resume = None;
+                self.arriving = None;
+                self.sign_in = false;
+            }
             Command::Show { server, channel } => {
                 self.update(move |client| client.show(&server, &channel));
             }
@@ -221,6 +305,21 @@ impl Client {
             }
             Command::Attend(on) => self.update(move |client| client.set_attentive(on)),
             Command::Hidden(on) => self.door = if on { self.open_door() } else { None },
+            Command::ListMicrophones => {
+                let updates = self.updates.clone();
+                std::thread::spawn(move || {
+                    let devices = SystemAudio::microphones().unwrap_or_default();
+                    let _ = updates.unbounded_send(Update::Microphones(devices));
+                });
+            }
+            Command::Microphone(id) => {
+                self.microphone.send_replace(id);
+            }
+            Command::Notifications(on) => {
+                if let Err(err) = self.args.save_notifications(on) {
+                    eprintln!("cannot remember notification setting: {err:#}");
+                }
+            }
             Command::KeepRunning(on) => {
                 if let Err(err) = self.args.save_keep_running(on) {
                     eprintln!("cannot remember that: {err:#}");
@@ -299,6 +398,15 @@ impl Client {
             Command::SetInviting(inviting) => {
                 self.update(move |client| client.set_inviting(&inviting));
             }
+            Command::CreateChannel {
+                server,
+                name,
+                private,
+            } => self.update(move |client| {
+                if client.state().server == server {
+                    client.create_channel(&name, private);
+                }
+            }),
             Command::SetChannel {
                 name,
                 private,
@@ -346,12 +454,66 @@ impl Client {
         let Update::State(state, _) = update else {
             return;
         };
-        if state.is_online()
-            && let Some(server) = self.arriving.take_if(|it| *it == state.server)
+        if state.home_denied {
+            if self.last.as_ref().is_some_and(|(url, _)| {
+                self.args
+                    .url
+                    .as_deref()
+                    .is_some_and(|home| parse_server(home).0 == *url)
+            }) {
+                self.save_room(None);
+            }
+            return;
+        }
+        if self
+            .args
+            .url
+            .as_deref()
+            .is_none_or(|url| parse_server(url).0 != state.server)
+        {
+            return;
+        }
+        if !state.is_admitted() || state.is_guest {
+            if self
+                .last
+                .as_ref()
+                .is_some_and(|(server, _)| *server == state.server)
+            {
+                self.save_room(None);
+            }
+            return;
+        }
+        if !state.is_online()
+            || !state.channels_ready
+            || state.preview.is_some()
+            || beamspeak_core::room_record((&state.server, "")).is_none()
+        {
+            return;
+        }
+        if let Some(server) = self.arriving.take_if(|it| *it == state.server)
             && let Err(err) = self.args.save_server(&server)
         {
             eprintln!("cannot remember the server: {err:#}");
         }
+        let channel = ordinary_channel(state);
+        if !self
+            .last
+            .as_ref()
+            .is_some_and(|(url, scope)| url == &state.server && scope == channel)
+        {
+            self.save_room(Some((&state.server, channel)));
+        }
+    }
+
+    fn save_room(&mut self, room: Option<(&str, &str)>) {
+        if let Err(err) = self
+            .args
+            .profile()
+            .and_then(|profile| profile.save_last_room(room))
+        {
+            eprintln!("cannot remember the room: {err:#}");
+        }
+        self.last = room.map(|(server, channel)| (server.to_owned(), channel.to_owned()));
     }
 
     fn visit_in_3d(&self) -> Result<()> {
@@ -368,11 +530,25 @@ impl Client {
     }
 
     fn connect(&mut self, args: ClientArgs) {
-        self.sign_in = true;
+        let room = self
+            .resume
+            .take()
+            .filter(|(url, _)| Some(url) == args.url.as_ref());
+        self.sign_in = room.is_none();
+        self.last = args.profile().ok().and_then(|profile| profile.last_room());
         // Lets go of the sound devices before they are opened again.
         self.engine = None;
-        match Engine::start(args.config(self.identity.clone(), None)) {
+        let identity = self
+            .identity
+            .clone()
+            .expect("identity loaded before connecting");
+        let mut config = args.config(identity, None);
+        config.audio = SystemAudio::with_microphone(self.microphone.subscribe());
+        match Engine::start(config) {
             Ok(engine) => {
+                if let Some((_, channel)) = room.filter(|it| !it.1.is_empty()) {
+                    engine.update(move |client| client.join(&channel));
+                }
                 self.report(state(&engine));
                 self.report(Update::Pictures(engine.pictures.clone()));
                 self.engine = Some(engine);
@@ -414,6 +590,14 @@ impl Client {
 
     fn report(&self, update: Update) {
         let _ = self.updates.unbounded_send(update);
+    }
+}
+
+fn ordinary_channel(state: &State) -> &str {
+    if is_direct(&state.channel) || state.channel.starts_with("inbox/") || state.closed.is_some() {
+        ""
+    } else {
+        &state.channel
     }
 }
 

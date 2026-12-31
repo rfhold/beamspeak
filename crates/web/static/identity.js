@@ -55,7 +55,8 @@ async function unlock() {
     legacy = Uint8Array.from(saved.match(/../g), (pair) => parseInt(pair, 16));
   }
 
-  const initial = legacy ?? (saved === null ? crypto.getRandomValues(new Uint8Array(32)) : null);
+  const fresh = saved === null && localStorage.getItem("beamspeak.room") === null;
+  const initial = legacy ?? (fresh ? crypto.getRandomValues(new Uint8Array(32)) : null);
   try {
     const record = await read(initial && await seal(initial));
     const { key, iv, ciphertext } = record ?? {};

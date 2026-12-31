@@ -32,7 +32,9 @@ pub use files::{
     Sending, StoredFile, file_size, is_huge, media_type, most_pixels,
 };
 pub use identity::{Identity, hex, parse_hex};
-pub use invite::{parse_contact, parse_server, put_first};
+pub use invite::{
+    is_channel_invite, parse_contact, parse_server, put_first, room_record, saved_room,
+};
 pub use keys::{Archive, expired as key_expired};
 pub use markdown::{MENTION, is_web, link_mentions, markdown};
 pub use session::{Call, Chat, Entry, Erase, MediaKey, Object, Output, Session, TICK, Talk};

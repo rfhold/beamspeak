@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,11 +24,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Button
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -37,7 +38,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -72,14 +72,14 @@ import io.beamspeak.core.Phone
 import io.beamspeak.core.Place
 import io.beamspeak.core.Relation
 import io.beamspeak.core.Screen
+import io.beamspeak.core.excessBytes
 import io.beamspeak.core.faceOf
+import io.beamspeak.core.openMention
 import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.launch
 
 val Round = RoundedCornerShape(10.dp)
-/** A mention that is being typed. */
-private val MENTION = Regex("(?:^|\\s)@(\\S*)$")
 
 /** The channel in view, if there is one. */
 private val Screen.room get() = sites.firstOrNull { it.url == place.server }?.rooms?.firstOrNull { it.name == place.channel }
@@ -87,24 +87,35 @@ private val Screen.room get() = sites.firstOrNull { it.url == place.server }?.ro
 /** Everything once a server was chosen. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun Conversation(screen: Screen, log: List<Line>, phone: Phone, activity: MainActivity) {
+fun Conversation(screen: Screen, log: List<Line>, phone: Phone, activity: MainActivity, resumeTower: () -> Unit) {
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val close: () -> Unit = { scope.launch { drawer.close() } }
-    var people by remember { mutableStateOf(false) }
-    var matter by remember { mutableStateOf<Matter?>(null) }
-    LaunchedEffect(screen.place) { people = false }
+    val site = screen.sites.firstOrNull { it.shown }
+    var people by remember(screen.place, screen.preview) { mutableStateOf(false) }
+    var matter by remember(screen.place, screen.preview) { mutableStateOf<Matter?>(null) }
+    var panel by remember(screen.home, site?.url, screen.place, screen.preview) { mutableStateOf<Management?>(null) }
+    var visit by remember(screen.canEnterTower, screen.inTower, screen.preview) { mutableStateOf(false) }
+    var leave by remember(screen.inTower, screen.home, screen.layoutVersion) { mutableStateOf<Pair<String, String>?>(null) }
+    val open = { server: String, channel: String ->
+        if (screen.inTower && server != screen.home) leave = server to channel
+        else {
+            phone.show(server, channel)
+            close()
+        }
+    }
     BackHandler(drawer.isOpen, close)
     ModalNavigationDrawer(
         drawerContent = {
             ModalDrawerSheet(drawerContainerColor = Side, modifier = Modifier.width(320.dp)) {
-                Places(screen, phone, activity, close)
+                Places(screen, phone, close, { panel = it }, { visit = true }, open)
             }
         },
         drawerState = drawer,
     ) {
         Surface(Modifier.fillMaxSize(), color = Color.Black) {
             Column(Modifier.safeDrawingPadding()) {
+                if (screen.inTower) TextButton(resumeTower) { Text("Return to 3D · You’re visible in the tower") }
                 Calls(screen, phone, activity)
                 Heading(screen, phone, activity, { scope.launch { drawer.open() } }) { people = true }
                 HorizontalDivider(color = Edge)
@@ -124,9 +135,19 @@ fun Conversation(screen: Screen, log: List<Line>, phone: Phone, activity: MainAc
             }
         }
     }
-    if (people) ModalBottomSheet({ people = false }, containerColor = Side) {
-        People(screen, phone, activity, { matter = it }) { people = false }
+    if (visit) ConfirmAction(
+        "Visit in 3D?", "People in the tower can see your name and position. Private calls stay private. Channel voice stops until you join tower voice.",
+        "Enter tower", { visit = false },
+    ) { phone.setTower(true) }
+    leave?.let { (server, channel) ->
+        ConfirmAction(
+            "Leave the tower?", "Opening ${host(server)} ends your visit and tower voice.", "Leave and open", { leave = null },
+        ) { phone.show(server, channel); close() }
     }
+    if (people) ModalBottomSheet({ people = false }, containerColor = Side) {
+        People(screen, phone, { matter = it }, { panel = it }) { people = false }
+    }
+    if (site != null) panel?.let { Manage(it, site, screen, phone, activity) { panel = null } }
     matter?.let { Ask(it, phone) { matter = null } }
     val files = activity.app.files
     files.viewed?.let { Viewer(it, screen.online) { files.viewed = null } }
@@ -135,7 +156,7 @@ fun Conversation(screen: Screen, log: List<Line>, phone: Phone, activity: MainAc
 
 /** Those that the user can answer, whatever else is in view. */
 @Composable
-private fun Calls(screen: Screen, phone: Phone, activity: MainActivity) {
+internal fun Calls(screen: Screen, phone: Phone, activity: MainActivity) {
     for (call in screen.ringing) Row(
         Modifier.fillMaxWidth().background(You.copy(alpha = 0.1f)).padding(16.dp, 8.dp),
         Arrangement.spacedBy(10.dp), Alignment.CenterVertically,
@@ -143,8 +164,9 @@ private fun Calls(screen: Screen, phone: Phone, activity: MainActivity) {
         Dots(remember(call.name) { faceOf(call.name) })
         Column(Modifier.weight(1f)) {
             Text(call.title, color = Bright)
-            if (screen.voice.on) {
-                Text("If you answer, you leave the voice that you are in", color = Muted,
+            val leavesTower = screen.inTower && screen.home != call.server
+            if (screen.voice.on || leavesTower) {
+                Text(if (leavesTower) "Answering on another server leaves the tower." else "If you answer, you leave the voice that you are in", color = Muted,
                     style = MaterialTheme.typography.labelSmall)
             }
         }
@@ -183,10 +205,12 @@ private fun Heading(screen: Screen, phone: Phone, activity: MainActivity, menu: 
         }
         if (place.isPrivate && (place.canCall || screen.voice.here)) {
             val ringing = screen.conversations.any { it.shown && it.calling }
+            val call = activity::joinVoice
             when {
                 screen.voice.here -> TextButton({ phone.leaveVoice() }) { Text("Hang up", color = Failed) }
-                ringing -> Button(activity::joinVoice, enabled = screen.online, shape = Round) { Text("Join call") }
-                else -> TextButton(activity::joinVoice, enabled = screen.online) { Text("Call") }
+                screen.inTower && screen.voice.on -> TextButton(call, enabled = screen.online) { Text("Switch to call") }
+                ringing -> Button(call, enabled = screen.online, shape = Round) { Text("Join call") }
+                else -> TextButton(call, enabled = screen.online) { Text("Call") }
             }
         }
         if (!screen.atHome && screen.preview == null) {
@@ -222,10 +246,17 @@ private fun Messages(screen: Screen, log: List<Line>, phone: Phone, modifier: Mo
     }
     val latest = log.lastOrNull()?.id
     LaunchedEffect(latest) { if (list.firstVisibleItemIndex <= 1) list.scrollToItem(0) }
-    LazyColumn(modifier.fillMaxWidth(), list, reverseLayout = true) {
-        item("space") { Spacer(Modifier.height(8.dp)) }
-        items(log.asReversed(), { it.id }) { Message(it, screen, phone, ask) }
-        if (screen.loadingEarlier) item("loading") { Text("Loading", Modifier.padding(16.dp), Muted) }
+    val away by remember(list) { derivedStateOf { list.firstVisibleItemIndex > 1 } }
+    val scope = rememberCoroutineScope()
+    Box(modifier.fillMaxWidth()) {
+        LazyColumn(Modifier.fillMaxSize(), list, reverseLayout = true) {
+            item("space") { Spacer(Modifier.height(8.dp)) }
+            items(log.asReversed(), { it.id }) { Message(it, screen, phone, ask) }
+            if (screen.loadingEarlier) item("loading") { Text("Loading", Modifier.padding(16.dp), Muted) }
+        }
+        if (away) Button(
+            { scope.launch { list.scrollToItem(0) } }, Modifier.align(Alignment.BottomEnd).padding(12.dp), shape = Round,
+        ) { Text("Jump to latest") }
     }
 }
 
@@ -269,7 +300,7 @@ private fun Message(line: Line, screen: Screen, phone: Phone, ask: (Matter) -> U
                     Text(line.text, color = Failed)
                 }
             } else if (line.text.isNotEmpty()) {
-                Text(line.text)
+                MessageText(line.text)
             }
             if (line.files.isNotEmpty()) MessageFiles(line.files, screen.online) { open = true }
             Options(open, { open = false }, options)
@@ -278,7 +309,7 @@ private fun Message(line: Line, screen: Screen, phone: Phone, ask: (Matter) -> U
 }
 
 @Composable
-private fun Captions(screen: Screen) {
+internal fun Captions(screen: Screen) {
     if (screen.captions.isEmpty()) return
     Column(Modifier.fillMaxWidth().background(Plate).padding(16.dp, 8.dp), Arrangement.spacedBy(2.dp)) {
         for (caption in screen.captions.takeLast(3)) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -289,17 +320,23 @@ private fun Captions(screen: Screen) {
 }
 
 @Composable
-private fun VoiceBar(screen: Screen, phone: Phone, activity: MainActivity) {
+internal fun VoiceBar(screen: Screen, phone: Phone, activity: MainActivity) {
     val voice = screen.voice
     // A private conversation has its call button at the top.
-    val canJoin = !screen.place.isPrivate && !screen.atHome && screen.preview == null
+    val canJoin = !screen.place.isPrivate && (!screen.atHome || screen.inTower) && screen.preview == null
     if (!voice.on && !canJoin) return
     HorizontalDivider(color = Edge)
     Row(
         Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp).heightIn(min = 52.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(Modifier.weight(1f)) {
+        Column(Modifier.weight(1f).clickable(
+            enabled = voice.on && !voice.here && (!screen.inTower || voice.call != null),
+            onClickLabel = "Return to ${voice.title}",
+        ) {
+            activity.openTowerPanel = screen.inTower
+            phone.open(voice.server, voice.channel)
+        }) {
             if (voice.on) Text(
                 if (voice.connecting) "Joining ${voice.title}" else voice.title,
                 color = if (voice.speaking) You else System, maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -308,11 +345,14 @@ private fun VoiceBar(screen: Screen, phone: Phone, activity: MainActivity) {
             Text(voice.summary, color = Muted, maxLines = 2, style = MaterialTheme.typography.bodySmall)
         }
         if (!voice.on) {
-            Button(activity::joinVoice, enabled = screen.online, shape = Round) { Text("Join voice") }
+            Button(activity::joinVoice, enabled = screen.online, shape = Round) {
+                Text(if (screen.inTower) "Join tower voice" else "Join voice")
+            }
             Spacer(Modifier.width(12.dp))
             return@Row
         }
-        if (!voice.here && canJoin) TextButton(activity::joinVoice) { Text("Talk here") }
+        if (!voice.here && canJoin && !screen.inTower) TextButton(activity::joinVoice) { Text("Talk here") }
+        MicrophonePicker(activity.app.sound)
         if (screen.canShare) ShareButton(activity)
         IconButton({ activity.toggleCaptions(!voice.captions) }) {
             Sign(
@@ -343,8 +383,9 @@ private fun Composer(screen: Screen, phone: Phone) {
         mutableStateOf(TextFieldValue())
     }
     val before = draft.text.take(draft.selection.start)
-    val suggested = remember(before, screen.groups) {
-        val typed = MENTION.find(before)?.groupValues?.get(1)
+    val excess = remember(draft.text) { excessBytes(draft.text) }
+    val suggested = remember(before, draft.selection, screen.groups, screen.book.people) {
+        val typed = openMention(before)
         if (draft.selection.collapsed && typed != null) phone.suggest(typed) else emptyList()
     }
     val files = LocalContext.current.app.files
@@ -359,8 +400,9 @@ private fun Composer(screen: Screen, phone: Phone) {
             files.problem = ""
         }
     }
-    if (suggested.isNotEmpty()) Row(Modifier.padding(horizontal = 12.dp)) {
-        for (handle in suggested.take(3)) TextButton({
+    if (excess > 0uL) Text("Message is $excess bytes too long", Modifier.padding(horizontal = 16.dp), Failed)
+    if (suggested.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
+        for (handle in suggested) TextButton({
             val typed = before.substringBeforeLast('@') + "@$handle "
             draft = TextFieldValue(typed + draft.text.drop(before.length), TextRange(typed.length))
         }) { Text("@$handle", color = You) }
@@ -384,14 +426,18 @@ private fun Composer(screen: Screen, phone: Phone) {
                 }
             },
         )
-        val ready = screen.online && attached.all { it.content != null } && (draft.text.isNotBlank() || attached.isNotEmpty())
+        val ready = screen.online && excess == 0uL && attached.all { it.content != null } &&
+            (draft.text.isNotBlank() || attached.isNotEmpty()) && (attached.isEmpty() || screen.canAttach)
         IconButton(send, enabled = ready) { Sign(Glyph.Send, "Send", if (ready) You else Muted) }
     }
 }
 
 /** Servers, channels and private conversations. */
 @Composable
-private fun Places(screen: Screen, phone: Phone, activity: MainActivity, close: () -> Unit) = LazyColumn(
+private fun Places(
+    screen: Screen, phone: Phone, close: () -> Unit, manage: (Management) -> Unit, visit: () -> Unit,
+    show: (String, String) -> Unit,
+) = LazyColumn(
     Modifier.fillMaxSize().padding(horizontal = 12.dp),
 ) {
     item {
@@ -409,26 +455,52 @@ private fun Places(screen: Screen, phone: Phone, activity: MainActivity, close: 
             phone.showHome()
             close()
         }
-    }
-    for (site in screen.sites) {
-        item { Section(site.name, site.unread) }
-        items(site.rooms) { room ->
-            Entry(if (room.private) Glyph.Lock else Glyph.Hash, room.name, room.shown, room.mentioned, if (room.talking) "in voice" else "") {
-                phone.show(site.url, room.name)
-                close()
-            }
+        if (screen.canEnterTower && !screen.inTower && screen.preview == null) {
+            Button(visit, shape = Round) { Text("Visit in 3D") }
         }
     }
-    if (!screen.isGuest) item {
-        var name by remember { mutableStateOf("") }
-        val url = screen.sites.firstOrNull { it.shown }?.url ?: screen.place.server
-        Field("Join a channel", name, { name = it }) {
-            val channel = name.trim().removePrefix("#")
-            if (channel.isNotEmpty()) {
-                phone.show(url, channel)
-                name = ""
-                close()
+    for (site in screen.sites) {
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) { Section(site.name, site.unread) }
+                if (!site.shown) TextButton({ show(site.url, "") }) { Text("Open server") }
             }
+        }
+        items(site.rooms) { room ->
+            val note = listOfNotNull(if (room.remembered) "Shortcut" else null, if (room.talking) "in voice" else null)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) {
+                    Entry(if (room.private) Glyph.Lock else Glyph.Hash, room.name, room.shown, room.mentioned, note.joinToString(" · ")) {
+                        show(site.url, room.name)
+                    }
+                }
+                if (site.shown && screen.preview == null && !room.remembered && (room.canInvite || room.granted)) {
+                    IconButton({ manage(Management.Access(room.name)) }) {
+                        Sign(Glyph.More, "Access and invites for #${room.name}")
+                    }
+                }
+            }
+        }
+        if (site.shown && screen.preview == null) item {
+            var name by remember(site.url) { mutableStateOf("") }
+            val channel = name.trim().removePrefix("#").trim()
+            val open = {
+                if (channel.isNotEmpty()) {
+                    phone.show(site.url, channel)
+                    name = ""
+                    close()
+                }
+            }
+            if (!screen.isGuest) {
+                Field("Open a channel by name", name, { name = it }, done = open)
+                if (channel.isNotEmpty()) TextButton(open) { Text("Open quietly") }
+                Text("Your devices and agents see your channel shortcuts.", color = Muted, style = MaterialTheme.typography.bodySmall)
+            }
+            if (screen.canCreateChannel) TextButton({ manage(Management.Create) }) { Text("Create channel") }
+            if (screen.canManage || screen.canInvite) TextButton({ manage(Management.Access("")) }) {
+                Text(if (screen.canManage) "Members" else "Invite people")
+            }
+            if (screen.canManageServers) TextButton({ manage(Management.Servers) }) { Text("Servers") }
         }
     }
     if (screen.hasDirects) {
@@ -450,40 +522,14 @@ private fun Places(screen: Screen, phone: Phone, activity: MainActivity, close: 
             }
         }
     }
-    if (screen.canInvite) item { Invite(screen, phone, activity, "") }
     item {
         val pages = LocalUriHandler.current
         Spacer(Modifier.height(20.dp))
         HorizontalDivider(color = Edge)
+        screen.accountLink?.let { TextButton({ pages.openUri(it) }) { Text("My account") } }
         screen.deleteAccountLink?.let { TextButton({ pages.openUri(it) }) { Text("Delete my account", color = Failed) } }
         Rules()
         Spacer(Modifier.height(24.dp))
-    }
-}
-
-/** Into a channel, or with none into the server. */
-@Composable
-private fun Invite(screen: Screen, phone: Phone, activity: MainActivity, channel: String) = Column(
-    verticalArrangement = Arrangement.spacedBy(8.dp),
-) {
-    Section(if (channel.isEmpty()) "Invite to this server" else "Invite to #$channel", false)
-    val invite = screen.invite?.takeIf { it.channel == channel }
-    if (invite == null) {
-        var history by remember { mutableStateOf(false) }
-        var people by remember { mutableStateOf(1f) }
-        val count = people.toInt()
-        Text(if (count == 1) "A link for one person" else "A link for $count people", color = Muted)
-        Slider(people, { people = it }, valueRange = 1f..100f)
-        if (channel.isNotEmpty() && screen.isOwner) Choice("Show what was kept before", history) { history = it }
-        Button({ phone.createInvite(count.toUInt(), channel, history) }, enabled = screen.online, shape = Round) { Text("Create invite") }
-    } else {
-        Text(invite.note, color = Muted, style = MaterialTheme.typography.bodySmall)
-        SelectionContainer { Text(invite.link, color = Bright, style = MaterialTheme.typography.bodySmall) }
-        Row {
-            Button({ activity.share(invite.link) }, shape = Round) { Text("Send link") }
-            TextButton({ phone.dismissInvite() }) { Text("Done") }
-            TextButton({ phone.cancelInvite() }) { Text("Cancel invite", color = Failed) }
-        }
     }
 }
 
@@ -513,9 +559,14 @@ private fun Entry(glyph: Glyph, name: String, shown: Boolean, news: Boolean, not
 /** Who can hear the user here, and what else there is to the channel. */
 @Composable
 private fun People(
-    screen: Screen, phone: Phone, activity: MainActivity, ask: (Matter) -> Unit, close: () -> Unit,
+    screen: Screen, phone: Phone, ask: (Matter) -> Unit, manage: (Management) -> Unit, close: () -> Unit,
 ) = LazyColumn(Modifier.padding(horizontal = 16.dp)) {
     item { Text(screen.voiceCount, color = Muted) }
+    val room = screen.room
+    if (room != null && !screen.place.isPrivate && !room.remembered && (room.canInvite || room.granted)) item {
+        TextButton({ close(); manage(Management.Access(room.name)) }) { Text("Access and invites") }
+    }
+    if (screen.keep.isNotEmpty()) item { MessageRetention(screen, phone) }
     for (group in screen.groups) {
         item { Section(group.title, false) }
         items(group.people) { face ->
@@ -536,20 +587,14 @@ private fun People(
             Text(if (screen.silenced) "Turn notifications on here" else "Turn notifications off here")
         }
     }
-    val room = screen.room
-    if (room != null && !screen.place.isPrivate) item {
-        if (room.canInvite) Invite(screen, phone, activity, room.name)
+    item {
         Spacer(Modifier.height(16.dp))
         HorizontalDivider(color = Edge)
         Row {
             TextButton({
                 close()
                 phone.closeChannel()
-            }) { Text("Close channel") }
-            if (room.granted) TextButton({
-                close()
-                ask(Matter(Act.GiveUp, screen.place, room.name, ""))
-            }) { Text("Give up my access", color = Failed) }
+            }) { Text(if (screen.place.isPrivate) "Close conversation" else "Close channel") }
         }
     }
     item { Spacer(Modifier.height(24.dp)) }

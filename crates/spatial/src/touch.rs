@@ -86,11 +86,16 @@ fn build(mut commands: Commands) {
 
 fn push(
     touches: Res<Touches>,
+    panels: Res<crate::panels::Panels>,
     window: Single<&Window>,
     phone: Res<Phone>,
     viewing: Res<Viewing>,
     mut stick: ResMut<Stick>,
 ) {
+    if panels.open() {
+        *stick = Stick::default();
+        return;
+    }
     let middle = Vec2::new(LEFT + RADIUS, window.height() - bottom(&window) - RADIUS);
     let landed = touches
         .iter_just_pressed()
@@ -128,7 +133,15 @@ fn show(
 }
 
 /// Two fingers away from the stick change the distance.
-fn pinch(touches: Res<Touches>, stick: Res<Stick>, mut zoom: ResMut<Zoom>) {
+fn pinch(
+    touches: Res<Touches>,
+    stick: Res<Stick>,
+    mut zoom: ResMut<Zoom>,
+    panels: Res<crate::panels::Panels>,
+) {
+    if panels.open() {
+        return;
+    }
     let mut fingers = touches
         .iter()
         .filter(|touch| Some(touch.id()) != stick.finger);

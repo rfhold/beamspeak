@@ -1,6 +1,6 @@
 //! The app without its views.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -17,10 +17,14 @@ use tokio::sync::watch;
 use crate::Problem;
 use crate::files::{FileState, NewFile};
 use crate::log::{Line, Log};
-use crate::screen::{Book, Place, Room, Screen, Site};
+use crate::management::{MemberAct, Members, ServerAct};
+use crate::screen::{Book, Place, Retention, Room, Screen, Site};
 use crate::shares::{ShareFilm, ShareId, ShareSource, Still};
 use crate::sound::{PhoneAudio, Sound};
 use crate::speech::{PhoneRecognizer, Speech};
+
+#[path = "tower.rs"]
+pub mod tower;
 
 /// Where the account service sends users after signing in.
 const SIGNED_IN: &str = "io.beamspeak:/signed-in?code=";
@@ -63,6 +67,7 @@ pub struct Phone {
 /// What the views may ask for at any time.
 #[derive(Default)]
 struct Shared {
+    tower: Option<tower::Tower>,
     screen: Screen,
     logs: HashMap<(String, String), Log>,
     state: Option<State>,
@@ -85,6 +90,11 @@ impl Shared {
 }
 
 enum Order {
+    Panel(bool),
+    Refresh,
+    Tower(bool),
+    Restore(bool),
+    Show(String, String),
     Connect {
         server: String,
         alias: String,
@@ -99,6 +109,9 @@ enum Order {
     Attentive(bool),
     DeclineInvite,
     Share(Capture),
+    Members(String, String, bool),
+    Manage(Box<Members>, MemberAct),
+    Servers(String, u64, ServerAct),
     Update(Box<dyn FnOnce(&mut Client) + Send>),
 }
 
@@ -173,6 +186,8 @@ impl Phone {
             listener,
             shared: Arc::clone(&shared),
             engine: None,
+            saved: profile.last_room(),
+            first_launch: true,
             arriving: None,
             captions: false,
             home: String::new(),
@@ -181,6 +196,13 @@ impl Phone {
             alerts: BTreeSet::new(),
             problem: None,
             layout: Layout::default(),
+            writable: false,
+            layout_version: 0,
+            watching: None,
+            layout_error: None,
+            layout_pending: false,
+            edits: VecDeque::new(),
+            panel_tip: None,
             channels: BTreeMap::new(),
             unread: BTreeSet::new(),
             log_version: 0,
@@ -249,6 +271,9 @@ impl Phone {
 
     /// Takes an invite, or a link of someone who can be a contact.
     pub fn open_link(&self, link: String) {
+        if parse_contact(&link).is_none() && !beamspeak_core::is_channel_invite(&link) {
+            self.set_tower(false);
+        }
         self.update(move |client| match parse_contact(&link) {
             Some(_) => client.contact(ContactAction::Look(link)),
             None => client.use_invite(&link),
@@ -257,6 +282,9 @@ impl Phone {
 
     /// Enters the channel in [`Screen::preview`].
     pub fn accept_invite(&self) {
+        if self.screen().in_tower {
+            return self.update(Client::accept_invite_in_place);
+        }
         self.order(Order::Home(false));
         self.update(Client::accept_invite);
     }
@@ -273,12 +301,22 @@ impl Phone {
 
     /// Whether members of the server in view can find the user by name.
     pub fn set_discoverable(&self, on: bool) {
-        self.update(move |client| client.set_discoverable(on));
+        let server = self.screen().place.server;
+        self.update(move |client| {
+            if client.state().server == server {
+                client.set_discoverable(on);
+            }
+        });
     }
 
     /// Finds members who allow that. Nothing ends it.
     pub fn search_people(&self, text: String) {
-        self.update(move |client| client.search_people(text.trim()));
+        let server = self.screen().place.server;
+        self.update(move |client| {
+            if client.state().server == server {
+                client.search_people(text.trim());
+            }
+        });
     }
 
     /// Looks at the first page. The channel stays open.
@@ -289,28 +327,119 @@ impl Phone {
 
     /// Leaves the channel in view, and stays on the server.
     pub fn close_channel(&self) {
-        self.update(|client| client.join(""));
+        let screen = self.screen();
+        if screen.in_tower {
+            return self.order(Order::Show(String::new(), String::new()));
+        }
+        self.at(screen.place, |client| {
+            if client.phone().is_some() {
+                client.close_direct();
+            } else {
+                client.join("");
+            }
+        });
+    }
+
+    /// Creates a listing without entering it. Only available on servers that
+    /// reject duplicate creation. Returns a local validation error, if any.
+    pub fn create_channel(&self, server: String, name: String, private: bool) -> Option<String> {
+        let name = name.trim().to_string();
+        let code = name.strip_prefix("ch-").unwrap_or(&name);
+        if name == CHANNEL
+            || name.contains("#invite=")
+            || name.starts_with("invite=")
+            || (code.len() == 32 && code.bytes().all(|it| it.is_ascii_hexdigit()))
+        {
+            return Some("Choose a channel name other than the tower or an invite.".into());
+        }
+        if name.is_empty()
+            || name.len() > 128
+            || name.contains(char::is_control)
+            || is_direct(&name)
+            || name.starts_with("inbox/")
+        {
+            return Some("Use a channel name of 1 to 128 printable bytes.".into());
+        }
+        let shared = self.shared.lock().unwrap();
+        let state = shared.state.as_ref().filter(|it| it.server == server);
+        let Some(state) = state.filter(|_| shared.screen.can_create_channel) else {
+            return Some("Channel creation is unavailable here.".into());
+        };
+        if state
+            .channels
+            .iter()
+            .any(|it| !it.remembered && it.name == name)
+        {
+            return Some("That channel is already listed.".into());
+        }
+        self.update(move |client| {
+            let state = client.state();
+            if state.server == server
+                && state.is_online()
+                && state.is_owner
+                && state.can_create_channel
+            {
+                client.create_channel(&name, private);
+            }
+        });
+        None
+    }
+
+    /// Show Members (empty channel) or a listed channel's access. Stop watching
+    /// the same target when its panel closes.
+    pub fn watch_members(&self, server: String, channel: String, watch: bool) {
+        self.order(Order::Members(server, channel, watch));
+    }
+
+    /// Use the snapshot that was shown when the user chose the action.
+    pub fn manage(&self, members: Members, act: MemberAct) {
+        self.order(Order::Manage(Box::new(members), act));
+    }
+
+    pub fn change_servers(&self, home: String, version: u64, act: ServerAct) {
+        self.order(Order::Servers(home, version, act));
+    }
+
+    /// Pass Screen.keep as `before` and the selected Retention.label as `after`.
+    pub fn set_keep(&self, place: Place, before: String, after: String, confirmed: bool) {
+        self.at(place, move |client| {
+            let view = client.phone().unwrap_or_else(|| client.state());
+            if !view.keep.is_some_and(|it| it.limit.label() == before) || before == after {
+                return;
+            }
+            let choices = Retention::choices(view);
+            if let Some((limit, _)) = choices
+                .into_iter()
+                .find(|(_, it)| it.label == after && (confirmed || it.confirmation.is_none()))
+            {
+                if client.phone().is_some() {
+                    client.set_direct_keep(limit);
+                } else {
+                    client.set_keep(limit);
+                }
+            }
+        });
     }
 
     /// Gives up the user's own access to a channel.
     pub fn give_up(&self, channel: String) {
-        self.update(move |client| client.revoke(&channel, None));
+        let server = self.screen().place.server;
+        self.update(move |client| {
+            let state = client.state();
+            if state.server == server
+                && state
+                    .channels
+                    .iter()
+                    .any(|it| it.name == channel && it.granted)
+            {
+                client.revoke(&channel, None);
+            }
+        });
     }
 
     /// Looks at a channel of the server at `url`.
     pub fn show(&self, url: String, channel: String) {
-        let elsewhere = {
-            let shared = self.shared.lock().unwrap();
-            shared.state.as_ref().is_none_or(|it| it.server != url)
-        };
-        self.order(Order::Home(false));
-        self.update(move |client| {
-            client.close_direct();
-            if elsewhere {
-                client.show(&url, &channel);
-            }
-            client.join(&channel);
-        });
+        self.order(Order::Show(url, channel));
     }
 
     /// Looks at a private conversation.
@@ -320,11 +449,15 @@ impl Phone {
 
     /// Goes to where a [`Notice`] or a [`crate::Ringing`] leads.
     pub fn open(&self, server: String, scope: String) {
+        self.order(Order::Restore(false));
         if scope.is_empty() {
             return self.show_home();
         }
         if !is_direct(&scope) {
             return self.show(server, scope);
+        }
+        if server != self.screen().home {
+            self.set_tower(false);
         }
         self.update(move |client| {
             if client.state().server != server {
@@ -336,7 +469,21 @@ impl Phone {
 
     /// Joins a call that rings. See [`Screen::ringing`].
     pub fn answer(&self, server: String, scope: String) {
-        self.update(move |client| client.answer(&server, &scope));
+        self.order(Order::Restore(false));
+        if server != self.screen().home {
+            self.set_tower(false);
+        }
+        self.update(move |client| {
+            if client
+                .state()
+                .ringing
+                .iter()
+                .any(|it| it.server == server && it.scope == scope)
+            {
+                client.set_voice(false);
+            }
+            client.answer(&server, &scope);
+        });
     }
 
     pub fn decline(&self, server: String, scope: String) {
@@ -345,8 +492,9 @@ impl Phone {
 
     /// Whether to do without notifications of the place in view.
     pub fn silence(&self, on: bool) {
-        let scope = self.shared.lock().unwrap().screen.place.channel.clone();
-        self.update(move |client| client.silence(&scope, on));
+        let place = self.screen().place;
+        let scope = place.channel.clone();
+        self.at(place, move |client| client.silence(&scope, on));
     }
 
     /// Whether the user looks at the app. While they do not, messages do not
@@ -380,14 +528,8 @@ impl Phone {
         if !self.is_in_view(&place) {
             return false;
         }
-        self.update(move |client| {
-            if place.is_private {
-                if client.phone().is_some_and(|it| it.channel == place.channel) {
-                    client.say_direct(&text);
-                }
-            } else if client.state().channel == place.channel {
-                client.say(&text);
-            }
+        self.at(place.clone(), move |client| {
+            client.send_files(&place.channel, &text, Vec::new());
         });
         true
     }
@@ -398,7 +540,9 @@ impl Phone {
             return false;
         }
         let files = files.into_iter().map(Into::into).collect();
-        self.update(move |client| client.send_files(&place.channel, &text, files));
+        self.at(place.clone(), move |client| {
+            client.send_files(&place.channel, &text, files)
+        });
         true
     }
 
@@ -410,7 +554,9 @@ impl Phone {
 
     /// Gives up something in [`Screen::sending`].
     pub fn cancel_sending(&self, place: Place, id: u64) {
-        self.update(move |client| client.cancel_sending(&place.channel, id));
+        self.at(place.clone(), move |client| {
+            client.cancel_sending(&place.channel, id)
+        });
     }
 
     /// Asks for a file or a glimpse of one in the place in view. The listener
@@ -428,7 +574,9 @@ impl Phone {
 
     /// Deletes a message in `place` for everyone. See [`Line::may_erase`].
     pub fn erase(&self, place: Place, number: u64) {
-        self.update(move |client| client.erase(&place.channel, number));
+        self.at(place.clone(), move |client| {
+            client.erase(&place.channel, number)
+        });
     }
 
     /// Tells the server's owners about someone in `place`, and about a message
@@ -436,14 +584,14 @@ impl Phone {
     /// answer is a notice.
     pub fn report(&self, place: Place, user: String, number: u64, text: String, reason: String) {
         if let Some(user) = parse_user(&user) {
-            let key = (place.server, place.channel);
+            let key = (place.server.clone(), place.channel.clone());
             let files = {
                 let shared = self.shared.lock().unwrap();
                 let log = shared.logs.get(&key).filter(|_| number != 0);
                 log.map(|it| it.files_of(number).to_vec())
             };
             let files = files.unwrap_or_default();
-            self.update(move |client| {
+            self.at(place, move |client| {
                 client.report(&key.1, user, number, (&text, &files), &reason);
             });
         }
@@ -464,7 +612,7 @@ impl Phone {
         if is_full {
             return;
         }
-        self.update(|client| match client.phone() {
+        self.at(self.screen().place, |client| match client.phone() {
             Some(_) => client.load_earlier_direct(),
             None => client.load_earlier(),
         });
@@ -472,10 +620,30 @@ impl Phone {
 
     /// Joins voice in the place in view.
     pub fn join_voice(&self) {
-        self.update(|client| match client.phone() {
-            Some(_) => client.set_call(true),
-            None => client.set_voice(true),
-        });
+        let screen = self.screen();
+        let place = screen.place;
+        if place.is_private {
+            self.at(place, |client| {
+                if client
+                    .phone()
+                    .is_some_and(|it| is_direct(&it.channel) && it.can_call())
+                {
+                    client.set_voice(false);
+                    client.set_call(true);
+                }
+            });
+        } else if screen.in_tower {
+            self.update(move |client| {
+                if client.state().server == screen.home
+                    && client.state().channel == CHANNEL
+                    && client.call().is_none()
+                {
+                    client.set_voice(true);
+                }
+            });
+        } else {
+            self.at(place, |client| client.set_voice(true));
+        }
     }
 
     /// Leaves voice, wherever that is.
@@ -539,7 +707,12 @@ impl Phone {
     /// Asks for a link that lets so many people into a channel, or without one
     /// into the server. Owners can show them what was said there before.
     pub fn create_invite(&self, people: u32, channel: String, history: bool) {
-        self.update(move |client| client.create_invite(people, &channel, history));
+        let server = self.screen().place.server;
+        self.update(move |client| {
+            if let Some(panel) = Members::of(client.state(), &server, &channel) {
+                panel.apply(client, MemberAct::Invite { people, history });
+            }
+        });
     }
 
     pub fn dismiss_invite(&self) {
@@ -548,10 +721,21 @@ impl Phone {
 
     /// Ends the invite whose link is shown.
     pub fn cancel_invite(&self) {
-        self.update(|client| {
-            if let Some(code) = client.state().invite.as_ref().map(|it| it.code.clone()) {
+        let shared = self.shared.lock().unwrap();
+        let Some(state) = &shared.state else { return };
+        let server = state.server.clone();
+        let Some(code) = state.invite.as_ref().map(|it| it.code.clone()) else {
+            return;
+        };
+        self.update(move |client| {
+            if client.state().server == server
+                && client
+                    .state()
+                    .invite
+                    .as_ref()
+                    .is_some_and(|it| it.code == code)
+            {
                 client.cancel_invite(&code);
-                client.dismiss_invite();
             }
         });
     }
@@ -566,10 +750,20 @@ impl Phone {
 }
 
 impl Phone {
+    fn at(&self, place: Place, change: impl FnOnce(&mut Client) + Send + 'static) {
+        self.update(move |client| {
+            if place.matches(client) {
+                change(client);
+            }
+        });
+    }
+
     fn is_in_view(&self, place: &Place) -> bool {
         let shared = self.shared.lock().unwrap();
         let now = &shared.screen.place;
-        (&now.server, &now.channel) == (&place.server, &place.channel)
+        !place.channel.is_empty()
+            && now.is_private == place.is_private
+            && (&now.server, &now.channel) == (&place.server, &place.channel)
     }
 
     fn order(&self, order: Order) {
@@ -590,6 +784,8 @@ struct Worker {
     listener: Arc<dyn Listener>,
     shared: Arc<Mutex<Shared>>,
     engine: Option<Engine>,
+    saved: Option<(String, String)>,
+    first_launch: bool,
     /// The URL of the server that the user chose.
     home: String,
     /// Whether they look at the first page although they are in a channel.
@@ -605,6 +801,13 @@ struct Worker {
     alias: String,
     captions: bool,
     layout: Layout,
+    writable: bool,
+    layout_version: u64,
+    layout_error: Option<String>,
+    layout_pending: bool,
+    edits: VecDeque<MemberAct>,
+    panel_tip: Option<String>,
+    watching: Option<(String, String)>,
     /// Those that the user may enter, as far as the servers said, and others
     /// where they were.
     channels: BTreeMap<String, Vec<Channel>>,
@@ -642,8 +845,19 @@ impl Worker {
 
     fn obey(&mut self, order: Order) {
         match order {
+            Order::Panel(open) => self.panel(open),
+            Order::Refresh => {}
+            Order::Tower(on) => self.tower_mode(on),
+            Order::Restore(room) => self.restore(room),
+            Order::Show(server, channel) => {
+                self.panel_tip = None;
+                self.show_channel(server, channel);
+            }
             Order::Connect { server, alias } => self.connect(&server, &alias),
-            Order::Disconnect => self.leave(),
+            Order::Disconnect => {
+                self.leave();
+                self.remember(None);
+            }
             Order::SignedIn(code) => {
                 if let Some(engine) = &self.engine {
                     engine.signed_in(code);
@@ -656,9 +870,87 @@ impl Worker {
             Order::Home(on) => self.at_home = on,
             Order::Attentive(on) => {
                 self.attentive = on;
-                self.update(move |client| client.set_attentive(on));
+                if on {
+                    self.restore(true);
+                }
+                let hidden = self
+                    .shared
+                    .lock()
+                    .unwrap()
+                    .tower
+                    .as_ref()
+                    .is_some_and(|t| t.active() && !t.covered);
+                self.update(move |client| client.set_attentive(on && !hidden));
             }
             Order::DeclineInvite => self.decline(),
+            Order::Members(server, channel, watch) => {
+                let target = (server.clone(), channel.clone());
+                if watch {
+                    if !self.engine.as_ref().is_some_and(|it| {
+                        Members::of(&it.state.borrow(), &server, &channel).is_some()
+                    }) {
+                        return;
+                    }
+                    self.watching = Some(target);
+                } else if self.watching.as_ref() == Some(&target) {
+                    self.watching = None;
+                } else {
+                    return;
+                }
+                self.edits.clear();
+                self.update(move |client| {
+                    if client.state().server == server {
+                        client.dismiss_invite();
+                        client.watch_channel((watch && !channel.is_empty()).then_some(&channel));
+                        client.watch_members(watch);
+                    }
+                });
+            }
+            Order::Manage(panel, act) => {
+                if self.watching.as_ref().is_some_and(|(server, channel)| {
+                    *server == panel.server && *channel == panel.channel
+                }) {
+                    if act.edits_policy() {
+                        if self.edits.is_empty() {
+                            let current = self.engine.as_ref().and_then(|engine| {
+                                Members::of(&engine.state.borrow(), &panel.server, &panel.channel)
+                            });
+                            if let Some(current) =
+                                current.filter(|it| !it.loading && !act.settled(it))
+                            {
+                                self.edits.push_back(act.clone());
+                                self.update(move |client| current.apply(client, act));
+                            }
+                        } else {
+                            self.edits.push_back(act);
+                        }
+                    } else {
+                        self.update(move |client| panel.apply(client, act));
+                    }
+                }
+            }
+            Order::Servers(home, version, act) => {
+                if self.layout_pending {
+                    self.layout_error =
+                        Some("Waiting for the server list. Try again after it updates.".into());
+                    return;
+                }
+                if !self.writable || home != self.home || version != self.layout_version {
+                    self.layout_error = Some("The server list changed. Try again.".into());
+                    return;
+                }
+                let mut layout = self.layout.clone();
+                self.layout_error = act.apply(&mut layout, &home).err().map(|it| it.to_string());
+                if self.layout_error.is_none() && layout != self.layout {
+                    self.layout_pending = true;
+                    let value = layout.to_json();
+                    self.update(move |client| {
+                        if client.state().server == home && client.state().is_online() {
+                            client.set_object(CHANNEL, LAYOUT, value);
+                        }
+                    });
+                }
+            }
             Order::Share(capture) => {
                 if let Some(engine) = &self.engine {
                     engine.remote().share(capture);
@@ -695,11 +987,20 @@ impl Worker {
     }
 
     fn leave(&mut self) {
+        self.first_launch = false;
+        self.shared.lock().unwrap().tower = None;
         // Lets go of the sound devices before they are opened again.
         self.engine = None;
         self.arriving = None;
         self.problem = None;
         self.layout = Layout::default();
+        self.layout_version += 1;
+        self.writable = false;
+        self.layout_error = None;
+        self.layout_pending = false;
+        self.edits.clear();
+        self.panel_tip = None;
+        self.watching = None;
         self.at_home = false;
         self.channels.clear();
         self.unread.clear();
@@ -711,6 +1012,32 @@ impl Worker {
         shared.state = None;
         shared.view = None;
         shared.pictures = None;
+    }
+
+    fn restore(&mut self, room: bool) {
+        if !std::mem::take(&mut self.first_launch) {
+            return;
+        }
+        if let Some((server, channel)) = self.saved.clone() {
+            self.connect(&server, &self.alias.clone());
+            if room && !channel.is_empty() && channel != CHANNEL && !channel.starts_with("inbox/") {
+                self.update(move |client| client.join(&channel));
+            }
+        }
+    }
+
+    fn remember(&mut self, room: Option<(&str, &str)>) {
+        let saved = self
+            .saved
+            .as_ref()
+            .map(|(url, channel)| (url.as_str(), channel.as_str()));
+        if saved != room {
+            if self.profile.save_last_room(room).is_err() {
+                self.problem = Some("Could not save the choice for next launch.".into());
+            } else {
+                self.saved = room.map(|(url, channel)| (url.to_owned(), channel.to_owned()));
+            }
+        }
     }
 
     fn connect(&mut self, server: &str, alias: &str) {
@@ -741,7 +1068,9 @@ impl Worker {
             Ok(engine) => {
                 let attentive = self.attentive;
                 engine.update(move |client| client.set_attentive(attentive));
-                self.shared.lock().unwrap().pictures = Some(engine.pictures.clone());
+                let mut shared = self.shared.lock().unwrap();
+                shared.pictures = Some(engine.pictures.clone());
+                shared.tower = Some(tower::Tower::new(&engine, &self.home));
                 self.engine = Some(engine);
             }
             Err(err) => self.problem = Some(format!("{err:#}")),
@@ -753,9 +1082,18 @@ impl Worker {
             News::State => self.look(),
             News::Pictures => self.listener.pictures(),
             News::Object(object) => {
-                if (&*object.scope, &*object.name) == (CHANNEL, LAYOUT)
-                    && let Ok(layout) = Layout::parse(&object.value)
-                {
+                if let Some(tower) = self.shared.lock().unwrap().tower.as_mut() {
+                    tower.observe(&object);
+                }
+                if (&*object.scope, &*object.name) == (CHANNEL, LAYOUT) {
+                    self.layout_pending = false;
+                    self.layout_version += 1;
+                    self.layout_error = None;
+                    let Ok(layout) = Layout::parse(&object.value) else {
+                        self.writable = false;
+                        return;
+                    };
+                    self.writable = object.writable;
                     let urls = layout.urls();
                     self.layout = layout;
                     self.update(move |client| client.keep_open(&urls));
@@ -791,16 +1129,22 @@ impl Worker {
             }
             News::Talk(Talk::Chat(chat)) => {
                 let mut shared = self.shared.lock().unwrap();
-                let shown = shared.state.as_ref().map(|it| &it.server);
-                if !chat.earlier
+                let unread = !chat.earlier
                     && matches!(chat.entry, Entry::Message { .. })
-                    && shown.is_some_and(|shown| *shown != chat.server)
-                {
-                    self.unread.insert(chat.server.clone());
+                    && shared
+                        .state
+                        .as_ref()
+                        .is_some_and(|it| it.server != chat.server);
+                let log = shared
+                    .logs
+                    .entry((chat.server.clone(), chat.channel))
+                    .or_default();
+                if log.add(chat.entry, chat.earlier) {
+                    if unread {
+                        self.unread.insert(chat.server);
+                    }
+                    self.log_version += 1;
                 }
-                let log = shared.logs.entry((chat.server, chat.channel)).or_default();
-                log.add(chat.entry, chat.earlier);
-                self.log_version += 1;
             }
         }
     }
@@ -811,22 +1155,113 @@ impl Worker {
             return;
         };
         let state = engine.state.borrow().clone();
+        if let Some(act) = self.edits.front() {
+            let panel = self
+                .watching
+                .as_ref()
+                .and_then(|(server, channel)| Members::of(&state, server, channel));
+            let refused = state.tip.is_some()
+                && self
+                    .shared
+                    .lock()
+                    .unwrap()
+                    .state
+                    .as_ref()
+                    .is_some_and(|old| old.tip != state.tip);
+            if let Some(panel) = panel.filter(|_| !refused) {
+                if !panel.loading && act.settled(&panel) {
+                    self.edits.pop_front();
+                    while let Some(next) = self.edits.front().cloned() {
+                        if !next.settled(&panel) {
+                            self.update(move |client| panel.apply(client, next));
+                            break;
+                        }
+                        self.edits.pop_front();
+                    }
+                }
+            } else {
+                self.edits.clear();
+            }
+        }
+        if let Some(view) = engine.phone.borrow().as_ref() {
+            if view.channel.is_empty() {
+                self.panel_tip = Some(match &view.tip {
+                    Some(reason) => format!("Could not open this conversation: {reason}"),
+                    None => "This conversation is no longer available.".into(),
+                });
+                self.update(|client| {
+                    if client.phone().is_some_and(|view| view.channel.is_empty()) {
+                        client.close_direct();
+                    }
+                });
+            } else {
+                self.panel_tip = None;
+            }
+        }
+        if self
+            .watching
+            .as_ref()
+            .is_some_and(|(server, _)| state.server != *server)
+        {
+            self.watching = None;
+            self.update(|client| {
+                client.watch_channel(None);
+                client.watch_members(false);
+            });
+        }
         self.unread.remove(&state.server);
-        if state.is_online() && self.arriving.take_if(|it| *it == state.server).is_some() {
+        if state.home_denied {
+            if self
+                .saved
+                .as_ref()
+                .is_some_and(|(url, _)| *url == self.home)
+            {
+                self.remember(None);
+            }
+        } else if state.server == self.home {
+            if !state.is_admitted() || state.is_guest {
+                if self
+                    .saved
+                    .as_ref()
+                    .is_some_and(|(url, _)| *url == state.server)
+                {
+                    self.remember(None);
+                }
+            } else if state.is_online()
+                && state.channels_ready
+                && state.preview.is_none()
+                && state.channel != CHANNEL
+            {
+                let channel = if state.channel.starts_with("inbox/") {
+                    ""
+                } else {
+                    &state.channel
+                };
+                self.remember(Some((&state.server, channel)));
+            }
+        }
+        if state.is_online()
+            && state.channels_ready
+            && !state.is_guest
+            && state.preview.is_none()
+            && self.arriving.take_if(|it| *it == state.server).is_some()
+        {
             put_first(&mut self.recent, &state.server);
             let _ = self.profile.save_server(&state.server);
         }
         if state.is_online() {
             let entry = self.channels.entry(state.server.clone()).or_default();
-            let before = std::mem::replace(entry, state.channels.clone());
+            entry.clone_from(&state.channels);
             // Not listed, but the user may be there.
             let more = state.mentioned.iter().chain([&state.channel]).cloned();
-            let more = more.filter(|it| !it.is_empty()).map(|name| Channel {
-                name,
-                ..Default::default()
-            });
-            let was_free = |it: &Channel| !it.private && !it.granted && !state.is_guest;
-            for channel in before.into_iter().filter(was_free).chain(more) {
+            let more = more
+                .filter(|it| !it.is_empty() && it != CHANNEL)
+                .map(|name| Channel {
+                    name,
+                    remembered: true,
+                    ..Default::default()
+                });
+            for channel in more {
                 if !entry.iter().any(|it| it.name == channel.name) {
                     entry.push(channel);
                 }
@@ -850,14 +1285,65 @@ impl Worker {
         let mut shared = self.shared.lock().unwrap();
         if let Some(engine) = &self.engine {
             let state = engine.state.borrow().clone();
-            let voice = engine.voice.borrow();
-            let phone = engine.phone.borrow().clone();
-            screen.show(&state, phone.as_ref(), &voice);
+            let channel_voice = engine.voice.borrow();
+            let call = engine.call.borrow();
+            let voice = call.as_ref().unwrap_or(&channel_voice);
+            let phone = engine
+                .phone
+                .borrow()
+                .clone()
+                .filter(|it| !it.channel.is_empty());
+            screen.in_tower = shared.tower.as_ref().is_some_and(tower::Tower::active);
+            screen.can_enter_tower = shared.tower.as_ref().is_some_and(tower::Tower::available);
+            let at = shared
+                .tower
+                .as_ref()
+                .filter(|it| it.active())
+                .map(|it| it.at);
+            screen.show(&state, phone.as_ref(), voice, at);
+            if screen.in_tower && call.is_some() {
+                // Spatial mode routes shares to the tower, never to the call.
+                screen.can_share = false;
+                screen.shares.clear();
+            }
+            if screen.tip.is_none() {
+                screen.tip.clone_from(&self.panel_tip);
+            }
+            screen.members = self
+                .watching
+                .as_ref()
+                .and_then(|(server, channel)| Members::of(&state, server, channel));
+            screen.can_manage_servers =
+                self.writable && state.server == self.home && state.is_online();
+            screen.layout_version = self.layout_version;
+            if screen.can_manage_servers {
+                screen.tower_slots = self
+                    .layout
+                    .slots()
+                    .map(|slot| {
+                        let site = self.layout.site(slot);
+                        let name = site.map_or("Empty", |it| it.name.as_str());
+                        crate::screen::TowerSlot {
+                            label: format!("Floor {} · {:?} · {name}", slot.floor + 1, slot.side),
+                            rooms: site.map(|it| it.rooms.clone()).unwrap_or_default(),
+                            occupied: site.is_some(),
+                        }
+                    })
+                    .collect();
+            }
+            screen.servers_problem.clone_from(&self.layout_error);
             if phone.is_none() && (self.at_home || state.channel.is_empty()) {
                 screen.show_home(&state);
             }
             screen.book = Book::of(&state);
-            screen.sites = self.sites(&state, &voice);
+            screen.sites = self.sites(&state, voice);
+            if let Some(view) = &phone {
+                for site in &mut screen.sites {
+                    for room in &mut site.rooms {
+                        room.shown = site.url == view.server && room.name == view.channel;
+                    }
+                }
+            }
             shared.view = phone.or_else(|| Some(state.clone()));
             shared.state = Some(state);
         }
@@ -885,13 +1371,15 @@ impl Worker {
                 mentioned: shown && state.mentioned.contains(&it.name),
                 talking: voice.in_voice && (&voice.server, &voice.channel) == (&site.url, &it.name),
                 private: it.private,
-                can_invite: shown && (state.is_owner || it.can_invite),
+                remembered: it.remembered,
+                can_invite: shown && !it.remembered && (state.is_owner || it.can_invite),
                 granted: it.granted,
                 name: it.name,
             });
             Site {
                 shown,
                 unread: self.unread.contains(&site.url),
+                can_rename: self.layout.sites().any(|(_, it)| it.url == site.url),
                 rooms: rooms.collect(),
                 name: site.name,
                 url: site.url,
@@ -901,7 +1389,7 @@ impl Worker {
     }
 }
 
-fn parse_user(user: &str) -> Option<[u8; 32]> {
+pub(crate) fn parse_user(user: &str) -> Option<[u8; 32]> {
     parse_hex(user)?.try_into().ok()
 }
 
@@ -915,6 +1403,7 @@ async fn news(engine: &mut Option<Engine>) -> News {
         Some(object) = engine.objects.recv() => News::Object(object),
         Ok(()) = engine.state.changed() => News::State,
         Ok(()) = engine.voice.changed() => News::State,
+        Ok(()) = engine.call.changed() => News::State,
         Ok(()) = engine.phone.changed() => News::State,
         Ok(()) = engine.pictures.changed() => News::Pictures,
         else => std::future::pending().await,

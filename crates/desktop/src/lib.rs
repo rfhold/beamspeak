@@ -113,6 +113,9 @@ pub enum Command {
     Hidden(bool),
     /// Whether to do that once the user closes the window. Also the next time.
     KeepRunning(bool),
+    Notifications(bool),
+    ListMicrophones,
+    Microphone(Option<String>),
     SetMuted(bool),
     /// Whether to show people what the user says as text.
     SetCaptions(bool),
@@ -136,6 +139,11 @@ pub enum Command {
     },
     /// Decide who can let others into the server.
     SetInviting(Inviting),
+    CreateChannel {
+        server: String,
+        name: String,
+        private: bool,
+    },
     SetChannel {
         name: String,
         private: bool,
@@ -199,6 +207,9 @@ pub enum Update {
     ShareProblem(String),
     /// The last [`Command::Connect`] cannot work, for this reason.
     Problem(String),
+    IdentityProblem(String),
+    Notifications(bool),
+    Microphones(Vec<(String, String)>),
 }
 
 /// What to show first.

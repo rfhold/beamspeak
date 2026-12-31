@@ -63,7 +63,8 @@ fn load(path: &Path, entry: &Entry) -> Result<Identity> {
         Some(identity) => identity,
         None => {
             ensure!(
-                expected.is_none(),
+                expected.is_none()
+                    && (legacy.is_some() || !path.with_added_extension("room").try_exists()?),
                 "BeamSpeak identity missing from OS keyring; restore the original credential"
             );
             let candidate = match &legacy {
@@ -139,6 +140,19 @@ mod tests {
         let entry = Entry::new_with_credential(Box::<MockCredential>::default());
         test(&dir.join("identity.key"), &entry);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_saved_room_alone_prevents_replacing_a_missing_key() {
+        fixture(|path, entry| {
+            fs::write(
+                path.with_added_extension("room"),
+                "wss://example.test\nmusic",
+            )
+            .unwrap();
+            assert!(load(path, entry).is_err());
+            assert!(matches!(entry.get_secret(), Err(Error::NoEntry)));
+        });
     }
 
     #[test]

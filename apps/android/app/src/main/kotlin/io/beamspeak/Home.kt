@@ -30,6 +30,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -50,7 +51,11 @@ fun Home(screen: Screen, phone: Phone, activity: MainActivity, modifier: Modifie
 ) {
     val book = screen.book
     val small = MaterialTheme.typography.bodySmall
-    Text("Choose a channel to read and talk. Nobody sees that you are here until you write or join voice.", color = Muted)
+    Text(
+        if (screen.inTower) "People in the tower can see your position while you use these panels."
+        else "Choose a channel to read and talk. Reading quietly keeps your presence private.",
+        color = Muted,
+    )
     if (book.available && book.known && book.people.isEmpty()) {
         Spacer(Modifier.height(12.dp))
         Text("No contacts yet. Nobody can write to you in private until you accept them.", color = Muted)
@@ -83,6 +88,12 @@ fun Home(screen: Screen, phone: Phone, activity: MainActivity, modifier: Modifie
         Section("What others can see", false)
         Visible(screen, phone)
     }
+    Section("Notifications", false)
+    val context = LocalContext.current
+    TextButton({
+        context.startActivity(android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+            .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName))
+    }) { Text("Manage messages, mentions and calls") }
     Spacer(Modifier.height(24.dp))
 }
 
@@ -130,6 +141,7 @@ private fun Adding(screen: Screen, phone: Phone, activity: MainActivity, ask: (A
                 "let you ask its author.", color = Muted, style = small,
         )
         Field("Contact or invite link", link, { link = it }, done = open)
+        if (screen.inTower) Text("Opening an invite ends your tower visit.", color = Muted, style = small)
         if (link.isNotBlank()) Button(open, shape = Round) { Text("Open link") }
         book.invited?.let { owner ->
             Someone(owner) {}
@@ -145,6 +157,7 @@ private fun Adding(screen: Screen, phone: Phone, activity: MainActivity, ask: (A
             return@Column
         }
         SelectionContainer { Text(book.link, color = Bright, style = small) }
+        CopyLink(book.link)
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             Button({ activity.share(book.link) }, shape = Round) { Text("Send link") }
             TextButton({ pages.openUri(book.link) }) { Text("Show QR code") }
@@ -165,6 +178,7 @@ private fun Visible(screen: Screen, phone: Phone) = Panel {
     var name by remember { mutableStateOf("") }
     Column(Modifier.padding(bottom = 8.dp)) {
         Field("Find a member by name", name, { name = it }) { phone.searchPeople(name) }
+        TextButton({ phone.searchPeople(name) }, enabled = name.isNotBlank()) { Text("Find") }
         val found = book.found ?: return@Column
         if (found.isEmpty()) {
             Text("Nobody by that name lets others find them here.", Modifier.padding(top = 8.dp), Muted)
@@ -199,6 +213,7 @@ fun Invited(invitation: Invitation, screen: Screen, phone: Phone, modifier: Modi
 ) {
     Text(invitation.title, color = Bright, style = MaterialTheme.typography.titleLarge)
     Text(invitation.text)
+    if (screen.inTower) Text("After accepting, open the channel from Channels.")
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Button({ phone.acceptInvite() }, enabled = !screen.waiting, shape = Round) { Text("Accept invite") }
         TextButton({ phone.declineInvite() }) { Text("Not now", color = Muted) }

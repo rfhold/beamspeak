@@ -292,6 +292,10 @@ impl Access {
         self.rules.lock().unwrap().channels.get(name).cloned()
     }
 
+    pub fn has_channel(&self, name: &str) -> bool {
+        self.rules.lock().unwrap().channels.contains_key(name)
+    }
+
     /// Where someone was let in.
     pub fn grants(&self, user: &User) -> Vec<String> {
         let rules = self.rules.lock().unwrap();
@@ -315,9 +319,16 @@ impl Access {
         .await
     }
 
-    pub async fn set_channel(&self, name: &str, private: bool, inviting: Policy) -> Result<()> {
+    pub async fn set_channel(
+        &self,
+        name: &str,
+        private: bool,
+        inviting: Policy,
+        create_only: bool,
+    ) -> Result<()> {
         self.change(|rules| {
             let is_known = rules.channels.contains_key(name);
+            ensure!(!create_only || !is_known, "that channel already exists");
             ensure!(
                 is_known || rules.channels.len() < MAX_CHANNELS,
                 "there are too many channels"
@@ -630,13 +641,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_only_checks_the_stored_rules_even_with_a_stale_cache() {
+        let store = Store::memory().unwrap();
+        let first = Access::open(Some(store.clone())).await.unwrap();
+        let second = Access::open(Some(store.clone())).await.unwrap();
+        first
+            .set_channel("den", true, selected(ANN), true)
+            .await
+            .unwrap();
+        let duplicate = second.set_channel("den", false, Policy::default(), true);
+        assert!(duplicate.await.is_err());
+        let saved = Access::open(Some(store)).await.unwrap();
+        let den = saved.channel("den").unwrap();
+        assert!(den.private);
+        assert_eq!(den.inviting, selected(ANN));
+    }
+
+    #[tokio::test]
     async fn private_channels_need_a_grant_and_guests_get_nothing_else() {
         let store = Store::memory().unwrap();
         let access = Access::open(Some(store.clone())).await.unwrap();
         let now = SystemTime::now();
         assert_eq!(may_enter(&access, &ANN, "den"), Some(0), "as before");
         assert_eq!(may_enter(&access, &EVE, "den"), None);
-        let private = access.set_channel("den", true, Policy::default());
+        let private = access.set_channel("den", true, Policy::default(), false);
         private.await.unwrap();
         assert_eq!(may_enter(&access, &ANN, "den"), None);
         assert_eq!(may_enter(&access, &OWNER, "den"), Some(0));
@@ -683,18 +711,18 @@ mod tests {
         let now = SystemTime::now();
         assert!(invite(&access, &ANN, false).await.is_err());
         access
-            .set_channel("den", false, selected(ANN))
+            .set_channel("den", false, selected(ANN), false)
             .await
             .unwrap();
         assert!(invite(&access, &ANN, true).await.is_err(), "no history");
         let code = invite(&access, &ANN, false).await.unwrap();
         assert!(invite(&access, &EVE, false).await.is_err());
         // The right has to last until someone uses the invite.
-        let none = access.set_channel("den", false, Policy::default());
+        let none = access.set_channel("den", false, Policy::default(), false);
         none.await.unwrap();
         assert!(access.redeem(&code, &EVE, standing, 1, now).await.is_err());
         access
-            .set_channel("den", true, selected(ANN))
+            .set_channel("den", true, selected(ANN), false)
             .await
             .unwrap();
         assert!(access.redeem(&code, &EVE, standing, 1, now).await.is_err());
@@ -702,10 +730,13 @@ mod tests {
             who: Who::Anyone,
             ..Default::default()
         };
-        access.set_channel("den", false, anyone).await.unwrap();
+        access
+            .set_channel("den", false, anyone, false)
+            .await
+            .unwrap();
         access.redeem(&code, &EVE, standing, 1, now).await.unwrap();
         assert!(invite(&access, &EVE, false).await.is_err(), "only a guest");
-        let chosen = access.set_channel("den", false, selected(EVE));
+        let chosen = access.set_channel("den", false, selected(EVE), false);
         chosen.await.unwrap();
         assert!(invite(&access, &EVE, false).await.is_ok());
         assert!(!access.may_invite(&EVE, Standing::Outsider));
@@ -714,7 +745,7 @@ mod tests {
         assert!(access.may_invite(&ANN, Standing::Member));
         access.revoke_all(&ANN).await.unwrap();
         assert!(!access.may_invite(&ANN, Standing::Member));
-        let chosen = access.set_channel("den", false, selected(ANN));
+        let chosen = access.set_channel("den", false, selected(ANN), false);
         chosen.await.unwrap();
         for _ in 0..MAX_OWN_INVITES {
             invite(&access, &ANN, false).await.unwrap();
@@ -722,7 +753,7 @@ mod tests {
         let last = invite(&access, &ANN, false).await;
         assert!(last.is_err(), "one member cannot use up all of them");
         access.forget(&ANN).await.unwrap();
-        let chosen = access.set_channel("den", false, selected(ANN));
+        let chosen = access.set_channel("den", false, selected(ANN), false);
         chosen.await.unwrap();
         invite(&access, &ANN, false).await.unwrap();
     }
@@ -738,7 +769,7 @@ mod tests {
 
         let access = Access::open(None).await.unwrap();
         assert!(invite(&access, &OWNER, false).await.is_err());
-        let set = access.set_channel("den", true, Policy::default());
+        let set = access.set_channel("den", true, Policy::default(), false);
         assert!(set.await.is_err());
         assert_eq!(may_enter(&access, &ANN, "den"), Some(0));
     }

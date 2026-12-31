@@ -1,4 +1,4 @@
-//! The system's default microphone and speakers.
+//! System microphones and default speakers.
 
 use std::sync::{Arc, Mutex};
 
@@ -7,6 +7,7 @@ use beamspeak_voice::{FRAME_SAMPLES, MonoFrame, SAMPLE_RATE, StereoFrame};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, ErrorKind, Stream, StreamConfig};
 use rtrb::{Consumer, Producer, RingBuffer};
+use tokio::sync::watch;
 
 use crate::audio::{Audio, Microphone, Speaker};
 
@@ -21,51 +22,114 @@ const PLAYBACK_RESERVE: usize = FRAME_SAMPLES * 2;
 
 pub struct SystemAudio;
 
-impl Audio for SystemAudio {
+impl SystemAudio {
+    /// Opaque device IDs and display names. Does not start a stream.
+    pub fn microphones() -> Result<Vec<(String, String)>> {
+        Ok(cpal::default_host()
+            .input_devices()?
+            .filter_map(|device| {
+                Some((
+                    device.id().ok()?.to_string(),
+                    device.description().ok()?.name().to_owned(),
+                ))
+            })
+            .collect())
+    }
+
+    /// Send a device ID to change input or `None` to follow the system default.
+    pub fn with_microphone(selection: watch::Receiver<Option<String>>) -> Box<dyn Audio> {
+        Box::new(SelectedAudio(selection))
+    }
+}
+
+struct SelectedAudio(watch::Receiver<Option<String>>);
+
+#[test]
+fn selecting_an_input_invalidates_only_the_current_stream() {
+    let (selection, receiver) = watch::channel(None);
+    let mut audio = SystemAudio::with_microphone(receiver);
+    assert!(!audio.microphone_changed());
+    selection.send_replace(Some("test".into()));
+    assert!(audio.microphone_changed());
+    assert!(!audio.microphone_changed());
+    selection.send_replace(None);
+    assert!(audio.microphone_changed());
+    assert!(!audio.microphone_changed());
+}
+
+impl Audio for SelectedAudio {
+    fn microphone_changed(&mut self) -> bool {
+        self.0.borrow_and_update().has_changed()
+    }
+
     fn microphone(&self) -> Result<Box<dyn Microphone>> {
-        let device = cpal::default_host().default_input_device();
-        let device = device.context("no microphone")?;
-        let channels = device.default_input_config()?.channels();
-        let failure = Failure::default();
-        let (samples, stream) = open(channels, |config| {
-            let (mut producer, samples) = RingBuffer::new(RECORDED_CAPACITY);
-            let record = move |data: &[f32], _: &_| {
-                for frame in data.chunks_exact(channels.into()) {
-                    // A full buffer means nobody is reading; drop the sound.
-                    let _ = producer.push(frame.iter().sum::<f32>() / f32::from(channels));
-                }
-            };
-            let stream = device.build_input_stream(config, record, failure.handler(), None)?;
-            Ok((samples, stream))
-        })?;
-        Ok(Box::new(SystemMicrophone {
-            samples,
-            failure,
-            _stream: stream,
-        }))
+        let Some(id) = self.0.borrow().clone() else {
+            return SystemAudio.microphone();
+        };
+        let host = cpal::default_host();
+        let device = host
+            .device_by_id(&id.parse()?)
+            .context("selected microphone unavailable")?;
+        record_from(device)
     }
 
     fn speaker(&self) -> Result<Box<dyn Speaker>> {
-        let device = cpal::default_host().default_output_device();
-        let device = device.context("no speakers")?;
-        let channels = device.default_output_config()?.channels();
-        let failure = Failure::default();
-        let (samples, stream) = open(channels, |config| {
-            let (samples, mut consumer) = RingBuffer::new(PLAYBACK_CAPACITY);
-            let play = move |data: &mut [f32], _: &_| {
-                for frame in data.chunks_exact_mut(channels.into()) {
-                    play_frame(&mut consumer, frame);
-                }
-            };
-            let stream = device.build_output_stream(config, play, failure.handler(), None)?;
-            Ok((samples, stream))
-        })?;
-        Ok(Box::new(SystemSpeaker {
-            samples,
-            failure,
-            _stream: stream,
-        }))
+        SystemAudio.speaker()
     }
+}
+
+impl Audio for SystemAudio {
+    fn microphone(&self) -> Result<Box<dyn Microphone>> {
+        let device = cpal::default_host().default_input_device();
+        record_from(device.context("no microphone")?)
+    }
+
+    fn speaker(&self) -> Result<Box<dyn Speaker>> {
+        play_to_default()
+    }
+}
+
+fn record_from(device: cpal::Device) -> Result<Box<dyn Microphone>> {
+    let channels = device.default_input_config()?.channels();
+    let failure = Failure::default();
+    let (samples, stream) = open(channels, |config| {
+        let (mut producer, samples) = RingBuffer::new(RECORDED_CAPACITY);
+        let record = move |data: &[f32], _: &_| {
+            for frame in data.chunks_exact(channels.into()) {
+                // A full buffer means nobody is reading; drop the sound.
+                let _ = producer.push(frame.iter().sum::<f32>() / f32::from(channels));
+            }
+        };
+        let stream = device.build_input_stream(config, record, failure.handler(), None)?;
+        Ok((samples, stream))
+    })?;
+    Ok(Box::new(SystemMicrophone {
+        samples,
+        failure,
+        _stream: stream,
+    }))
+}
+
+fn play_to_default() -> Result<Box<dyn Speaker>> {
+    let device = cpal::default_host().default_output_device();
+    let device = device.context("no speakers")?;
+    let channels = device.default_output_config()?.channels();
+    let failure = Failure::default();
+    let (samples, stream) = open(channels, |config| {
+        let (samples, mut consumer) = RingBuffer::new(PLAYBACK_CAPACITY);
+        let play = move |data: &mut [f32], _: &_| {
+            for frame in data.chunks_exact_mut(channels.into()) {
+                play_frame(&mut consumer, frame);
+            }
+        };
+        let stream = device.build_output_stream(config, play, failure.handler(), None)?;
+        Ok((samples, stream))
+    })?;
+    Ok(Box::new(SystemSpeaker {
+        samples,
+        failure,
+        _stream: stream,
+    }))
 }
 
 /// Starts a stream with a small buffer, or whatever size the device prefers.

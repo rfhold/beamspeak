@@ -116,6 +116,7 @@ impl Talker {
         let removed = members.remove(&user, SystemTime::now()).await;
         or_refused(removed, "not_removed")?;
         shared.enforce();
+        drop(or_unsaved(shared.recent.forget(&user).await)?);
         Ok(())
     }
 
@@ -171,7 +172,7 @@ impl Talker {
         check_name(name)?;
         let hub = self.shared.hub.lock().unwrap();
         let is_tower = name == CHANNEL && hub.object(CHANNEL, LAYOUT).is_some();
-        if is_private(name) || is_tower {
+        if is_private(name) || is_tower || crate::recent::is_invite(name) {
             return refuse("not_allowed", "that is not a channel");
         }
         Ok(())
@@ -180,9 +181,13 @@ impl Talker {
     pub async fn set_channel(&self, update: pb::ChannelSet) -> Result<(), Refusal> {
         self.check_owner()?;
         let name = &update.name;
-        self.check_channel(name)?;
         let shared = &self.shared;
+        let _in_order = shared.saving.lock().await;
+        self.check_channel(name)?;
         let is_room = shared.rooms(&shared.hub.lock().unwrap()).contains(name);
+        if update.create_only && (is_room || update.remove || !crate::recent::ordinary(name)) {
+            return refuse("not_allowed", "cannot create that channel");
+        }
         if is_room && (update.private || update.remove) {
             let message = "everyone who belongs to this server can enter that channel. \
                            Make another one instead.";
@@ -192,9 +197,14 @@ impl Talker {
             return self.remove_channel(name).await;
         }
         let policy = or_refused(Policy::parse(update.inviting), "invalid_policy")?;
-        let set = shared.access.set_channel(name, update.private, policy);
+        let set = shared
+            .access
+            .set_channel(name, update.private, policy, update.create_only);
         or_refused(set.await, "not_saved")?;
         shared.enforce();
+        if shared.recent.remove_channel(name).await.is_err() {
+            eprintln!("channel saved, but could not clean up obsolete shortcuts");
+        }
         Ok(())
     }
 
@@ -207,6 +217,7 @@ impl Talker {
             Some(history) => Some(or_unsaved(history.clear().await)?),
             None => None,
         };
+        or_unsaved(shared.recent.remove_channel(name).await)?;
         or_refused(shared.access.remove_channel(name).await, "not_saved")?;
         let gone = shared.hub.lock().unwrap().evict(name, |_| false);
         shared.silence(gone);
@@ -252,6 +263,7 @@ impl Talker {
         let revoked = self.shared.access.revoke(name, &user, !is_own).await;
         or_refused(revoked, "not_revoked")?;
         self.shared.enforce();
+        or_unsaved(self.shared.recent.remove(name, &user).await)?;
         Ok(())
     }
 }

@@ -4,7 +4,7 @@ use beamspeak_core::{NAME_DOTS, Status, glint, name_dots};
 use beamspeak_tower as tower;
 use beamspeak_tower::{Area, Lift, Side, Slot};
 use bevy::input::keyboard::{Key, KeyboardInput};
-use bevy::picking::events::PointerPress;
+use bevy::picking::events::PointerClick;
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 
@@ -58,7 +58,7 @@ pub enum Action {
     Arrange,
     Say,
     SignIn,
-    /// Go to the client without 3D.
+    /// Open chat and settings.
     Text,
     /// Take out the phone, or put it away.
     Phone,
@@ -288,6 +288,7 @@ struct Controls<'w, 's> {
     typing: ResMut<'w, Typing>,
     arranging: ResMut<'w, Arranging>,
     phone: ResMut<'w, Phone>,
+    panels: ResMut<'w, crate::panels::Panels>,
     viewing: ResMut<'w, Viewing>,
     choosing: NonSendMut<'w, Choosing>,
     player: Single<'w, 's, &'static Transform, With<Player>>,
@@ -309,8 +310,12 @@ impl Controls<'_, '_> {
         match action {
             Action::Voice => state.in_voice || state.is_online(),
             Action::Mute => state.in_voice || self.client.0.call.borrow().is_some(),
-            // Browsers have nothing to recognize speech with.
-            Action::Captions => state.in_voice && cfg!(not(target_arch = "wasm32")),
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::Captions => {
+                state.in_voice || state.captioning || self.client.0.call.borrow().is_some()
+            }
+            #[cfg(target_arch = "wasm32")]
+            Action::Captions => beamspeak_browser::captions::available(&self.client.0),
             Action::Up => self.on_lift() && self.tower.destination() < last,
             Action::Down => self.on_lift() && self.tower.destination() > 0,
             Action::Call => {
@@ -336,6 +341,21 @@ impl Controls<'_, '_> {
     }
 
     fn perform(&mut self, action: Action) {
+        if self.panels.open()
+            && !matches!(
+                action,
+                Action::Voice
+                    | Action::Mute
+                    | Action::Captions
+                    | Action::Text
+                    | Action::ShareCamera
+                    | Action::ShareScreen
+                    | Action::StopShare(_)
+                    | Action::Look(_)
+            )
+        {
+            return;
+        }
         if !self.offers(action) {
             return;
         }
@@ -347,6 +367,9 @@ impl Controls<'_, '_> {
             Action::Mute => client
                 .0
                 .update(|client| client.set_muted(!client.state().muted)),
+            #[cfg(target_arch = "wasm32")]
+            Action::Captions => beamspeak_browser::captions::toggle(&client.0),
+            #[cfg(not(target_arch = "wasm32"))]
             Action::Captions => client
                 .0
                 .update(|client| client.set_captions(!client.state().captioning)),
@@ -356,10 +379,17 @@ impl Controls<'_, '_> {
             Action::Call => tower.send_lift(client, self.here()),
             Action::Arrange => self.arranging.toggle(),
             Action::Say => self.typing.0 = Some(String::new()),
-            Action::SignIn => self.client.0.sign_in(),
+            Action::SignIn => {
+                #[cfg(target_arch = "wasm32")]
+                start::pin_server(&client.0.state.borrow().server);
+                self.client.0.sign_in();
+            }
             Action::Text => {
-                let is_invited = client.0.state.borrow().preview.is_some();
-                start::open_text_client(is_invited);
+                if self.arranging.is_on() {
+                    self.arranging.toggle();
+                }
+                self.panels
+                    .toggle(client, &mut self.phone, &mut self.typing);
             }
             Action::Phone => self.phone.toggle(client, &mut self.typing),
             Action::Back => self.phone.back(client, &mut self.typing),
@@ -372,17 +402,26 @@ impl Controls<'_, '_> {
             Action::Answer(index) => self.phone.take_call(index, client, &mut self.typing),
             Action::Refuse(index) => self.phone.refuse_call(index, client),
             Action::ShareScreen | Action::ShareCamera if self.choosing.is_on() => {}
-            Action::ShareScreen => self.choosing.screen(client),
-            Action::ShareCamera => self.choosing.camera(client),
+            Action::ShareScreen | Action::ShareCamera | Action::Look(_) => {
+                if self.panels.open() {
+                    self.panels
+                        .toggle(client, &mut self.phone, &mut self.typing);
+                }
+                match action {
+                    Action::ShareScreen => self.choosing.screen(client),
+                    Action::ShareCamera => self.choosing.camera(client),
+                    Action::Look(number) => self.viewing.look(number),
+                    _ => unreachable!(),
+                }
+            }
             Action::StopShare(place) => client.0.update(move |client| client.stop_share(place)),
-            Action::Look(number) => self.viewing.look(number),
             Action::Shrink => self.viewing.shrink(),
             Action::StopWatching => self.viewing.leave(),
         }
     }
 }
 
-fn press_button(press: On<PointerPress>, buttons: Query<&Action>, mut controls: Controls) {
+fn press_button(press: On<PointerClick>, buttons: Query<&Action>, mut controls: Controls) {
     if press.button == PointerButton::Primary
         && let Ok(action) = buttons.get(press.entity)
     {
@@ -392,6 +431,14 @@ fn press_button(press: On<PointerPress>, buttons: Query<&Action>, mut controls: 
 
 fn press_keys(mut events: MessageReader<KeyboardInput>, mut controls: Controls) {
     for event in events.read().filter(|event| event.state.is_pressed()) {
+        if controls.panels.open()
+            && !matches!(event.key_code, KeyCode::F2 | KeyCode::F3 | KeyCode::F4)
+        {
+            controls
+                .panels
+                .key(event, &controls.client, &mut controls.typing);
+            continue;
+        }
         // The same keys as in the other clients work even while typing.
         let action = match event.key_code {
             _ if event.repeat => None,
@@ -459,7 +506,12 @@ fn show_place(
     place.set_if_neq(Text(name_place(&tower, &player)));
     let trouble = state.status.trouble();
     let (text, color) = if let Some(preview) = &state.preview {
-        let text = format!("{}. Accept it in a client without 3D.", preview.title());
+        let action = if cfg!(target_arch = "wasm32") {
+            "Open the text view to accept."
+        } else {
+            "Press X to review the invite."
+        };
+        let text = format!("{}. {action}", preview.title());
         (text, SYSTEM)
     } else if let Some(trouble) = trouble {
         let refused = matches!(state.status, Status::Refused(_));
@@ -762,7 +814,7 @@ fn show_buttons(
             Action::Arrange if controls.arranging.is_on() => "Done (T)",
             Action::Arrange => "Arrange (T)",
             Action::SignIn => "Sign in (Enter)",
-            Action::Text => "Text view (X)",
+            Action::Text => "Chat & settings (X)",
             Action::Phone => phone,
             Action::ShareScreen => "Screen (G)",
             Action::ShareCamera => "Camera (B)",
@@ -794,6 +846,7 @@ fn is_main(action: &Action, in_voice: bool) -> bool {
 }
 
 fn show_typing(
+    panels: Res<crate::panels::Panels>,
     client: NonSend<Client>,
     typing: Res<Typing>,
     arranging: Res<Arranging>,
@@ -801,6 +854,7 @@ fn show_typing(
     mut say: Single<(&mut Text, &mut TextColor), With<SayText>>,
 ) {
     let (text, color) = match &typing.0 {
+        _ if panels.open() => ("Esc closes chat and settings.".into(), MUTED),
         _ if arranging.is_on() => {
             let text = "Drag servers and rooms to where you want them";
             (text.into(), YOU)

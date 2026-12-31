@@ -48,7 +48,7 @@ pub struct ClientArgs {
 }
 
 impl ClientArgs {
-    fn profile(&self) -> Result<Profile> {
+    pub fn profile(&self) -> Result<Profile> {
         let path = self.identity.clone().or_else(default_path);
         Ok(Profile::new(
             path.context("no home directory; use --identity")?,
@@ -57,7 +57,13 @@ impl ClientArgs {
 
     pub fn load_identity(&self) -> Result<Identity> {
         let profile = self.profile()?;
-        let identity = if self.identity.is_some() {
+        let identity = if let Some(path) = &self.identity {
+            if profile.last_room().is_some() || !profile.servers().is_empty() {
+                anyhow::ensure!(
+                    path.is_file(),
+                    "restore the original identity file before connecting"
+                );
+            }
             profile.identity()?
         } else {
             profile.keyring_identity()?
@@ -93,6 +99,29 @@ impl ClientArgs {
 
     pub fn save_keep_running(&self, on: bool) -> Result<()> {
         self.profile()?.save_keep_running(on)
+    }
+
+    fn notifications_path(&self) -> Result<PathBuf> {
+        let key = self
+            .identity
+            .clone()
+            .or_else(default_path)
+            .context("no home directory")?;
+        Ok(key.with_added_extension("notifications"))
+    }
+
+    pub fn notifications(&self) -> bool {
+        !self
+            .notifications_path()
+            .and_then(|path| Ok(std::fs::read(path)?))
+            .is_ok_and(|value| value == b"no")
+    }
+
+    pub fn save_notifications(&self, on: bool) -> Result<()> {
+        Ok(std::fs::write(
+            self.notifications_path()?,
+            if on { "yes" } else { "no" },
+        )?)
     }
 
     /// The file that says how to reach a client without a window.

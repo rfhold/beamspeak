@@ -104,6 +104,7 @@ impl Engine {
             microphones: microphones_sender,
             pictures: pictures_sender,
             socket: None,
+            stopped: false,
             connection: 0,
             heard: 0.0,
             opened: false,
@@ -118,8 +119,12 @@ impl Engine {
         })));
         driver.dial()?;
         let tick = driver.clone();
+        let mut last = js_sys::Date::now();
         let tick = Interval::new(TICK.as_millis() as u32, move || {
-            tick.update(Driver::tick);
+            let now = js_sys::Date::now();
+            let elapsed = Duration::from_millis((now - last) as u64);
+            last = now;
+            tick.update(|driver| driver.tick(elapsed));
             tick.check_connection();
         });
         Ok(Self {
@@ -162,12 +167,20 @@ impl Engine {
     pub fn choose_microphone(&self, id: String) {
         self.driver.update(|driver| driver.device = id);
     }
-}
 
-impl Drop for Engine {
-    fn drop(&mut self) {
+    pub(crate) fn default_microphone(&self) -> bool {
+        self.driver.0.borrow().device.is_empty()
+    }
+
+    /// Stop capture and disconnect even if navigating away stalls.
+    pub fn shutdown(&self) -> bool {
         let mut driver = self.driver.0.borrow_mut();
+        if driver.stopped {
+            return false;
+        }
+        crate::captions::abort();
         driver.client.set_voice(false);
+        driver.stopped = true;
         // Whatever is still under way belongs to the past.
         driver.connection += 1;
         driver.request += 1;
@@ -177,6 +190,13 @@ impl Drop for Engine {
         driver.captures.clear();
         driver.microphone = None;
         driver.close_context();
+        true
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -201,6 +221,7 @@ struct Driver {
     microphones: watch::Sender<Vec<(String, String)>>,
     pictures: watch::Sender<Pictures>,
     socket: Option<Socket>,
+    stopped: bool,
     /// Counts connections, so that news from an earlier one can be ignored.
     connection: u64,
     /// When it last showed that it works, in milliseconds.
@@ -260,6 +281,9 @@ struct Handle(Rc<RefCell<Driver>>);
 impl Handle {
     /// Changes something, then deals with the consequences.
     fn update(&self, change: impl FnOnce(&mut Driver)) {
+        if self.0.borrow().stopped {
+            return;
+        }
         change(&mut self.0.borrow_mut());
         self.flush();
     }
@@ -267,6 +291,8 @@ impl Handle {
     fn flush(&self) {
         let mut driver = self.0.borrow_mut();
         self.follow_voice(&mut driver);
+        let default_device = driver.device.is_empty();
+        crate::captions::follow(&mut driver.client, default_device);
         while let Some(output) = driver.client.poll() {
             match output {
                 Output::Send(message) => {
@@ -348,6 +374,7 @@ impl Handle {
                 }
                 Output::Reconnect => {
                     driver.socket = None;
+                    driver.connection += 1;
                     driver.client.closed("accepting the invite");
                     self.redial(driver.connection, Duration::ZERO);
                 }
@@ -375,6 +402,11 @@ impl Handle {
             }
             .await;
             handle.update(|driver| driver.client.got_pass(&accounts, pass));
+            // A denial can arrive while the redial timer is already running.
+            let connection = handle.0.borrow().connection;
+            if handle.0.borrow().client.should_disconnect() {
+                handle.socket_event(connection, SocketEvent::Closed);
+            }
         });
     }
 
@@ -400,7 +432,8 @@ impl Handle {
         };
         let quiet = js_sys::Date::now() - driver.heard;
         let connection = driver.connection;
-        let is_dead = driver.socket.is_some() && quiet > limit.as_millis() as f64;
+        let is_dead = driver.socket.is_some()
+            && (driver.client.should_disconnect() || quiet > limit.as_millis() as f64);
         drop(driver);
         if is_dead {
             self.socket_event(connection, SocketEvent::Closed);
@@ -423,11 +456,12 @@ impl Handle {
             SocketEvent::Closed => {
                 let mut retry = None;
                 self.update(|driver| {
+                    driver.connection += 1;
                     driver.socket = None;
                     retry = driver.client.closed("connection lost");
                 });
                 if let Some(delay) = retry {
-                    self.redial(connection, delay);
+                    self.redial(self.0.borrow().connection, delay);
                 }
             }
         }
@@ -438,9 +472,12 @@ impl Handle {
         spawn_local(async move {
             sleep(delay).await;
             // The user may have gone elsewhere in the meantime.
-            if handle.0.borrow().connection == connection {
-                // The same address was usable before.
-                let _ = handle.dial();
+            if handle.0.borrow().connection != connection {
+                return;
+            }
+            if handle.dial().is_err() {
+                let connection = handle.0.borrow().connection;
+                handle.socket_event(connection, SocketEvent::Closed);
             }
         });
     }
@@ -540,7 +577,7 @@ impl Handle {
 }
 
 impl Driver {
-    fn tick(&mut self) {
+    fn tick(&mut self, elapsed: Duration) {
         if let Some(context) = &self.context
             && context.state() == AudioContextState::Suspended
         {
@@ -551,7 +588,7 @@ impl Driver {
         let me = microphone.is_some_and(Microphone::is_speaking);
         let voices = self.links.values().flat_map(Link::speaking);
         self.client.set_speaking(me, &voices.collect());
-        self.client.tick();
+        self.client.tick_elapsed(elapsed);
         let gains = self.client.gains().into_iter().collect();
         for link in self.links.values() {
             link.set_gains(&gains);

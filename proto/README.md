@@ -35,6 +35,11 @@ the pass, name, issuer key, count of available prekeys and a list of proofs,
 or status 404 if the user has to sign in first. Each proof is a signed pass
 for just one server. Use these proofs when communicating with other devices.
 
+Pass expiry does not unlink a device. Discard an expired pass before the next
+login. A linked device can request a fresh pass without a sign-in code.
+Retry temporary failures, including timeouts, rate limits and server errors.
+If the account service says the device is signed out, stop automatic login.
+
 A pass can name an account, which then is the user, whatever their key.
 
 The account service also accepts a hex protobuf `KeyRequest` at `/api/keys`.
@@ -74,6 +79,15 @@ with `ch-`. Someone who is already logged in sends `InviteLook`, shows the
 `InvitePreview`, and only then sends `InviteAccept`. A stranger puts the code into
 `AuthProof` and gets the preview with the error `confirm_invite`. Once the user
 agrees, their client logs in again with `accept_invite`.
+
+`Channel.remembered` marks a personal shortcut. It grants no access and says
+nothing about who else has opened that name. A client offers explicit creation
+only when `ChannelList.can_create` is true. It sends `ChannelSet` with
+`create_only` set, so a concurrent creation cannot replace another owner's
+access rules. Older servers ignore unknown fields, so the capability check
+matters. Opening a name never sends `ChannelSet`. When a new shortcut
+displaces the oldest one, `ChannelList.evicted_shortcut` names it so
+clients keep local messages and mentions. Revocation still clears them.
 
 Owners change a channel with `ChannelSet`, read who has access with
 `ChannelAccessRequest`, and take it back with `ChannelRevoke`. Anyone can give up

@@ -1,6 +1,7 @@
 package io.beamspeak
 
 import android.app.Notification
+import android.app.Activity
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -12,6 +13,7 @@ import android.media.Ringtone
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import io.beamspeak.core.Notice
 import io.beamspeak.core.Ringing
 import io.beamspeak.core.Screen
@@ -100,7 +102,7 @@ class Notices(private val app: App) {
             .setContentIntent(enter(OPEN, server, scope))
 
     private fun enter(action: String, server: String, scope: String): PendingIntent {
-        val intent = intent(action, MainActivity::class.java, server, scope)
+        val intent = intent(action, NoticeActivity::class.java, server, scope)
         return PendingIntent.getActivity(app, 0, intent, FLAGS)
     }
 
@@ -114,6 +116,23 @@ class Notices(private val app: App) {
     fun placeOf(intent: Intent): Pair<String, String>? {
         if (intent.getStringExtra(TOKEN) != token) return null
         return (intent.getStringExtra(SERVER) ?: return null) to (intent.getStringExtra(SCOPE) ?: return null)
+    }
+
+    fun forward(note: Intent): Intent? {
+        val server = note.getStringExtra(SERVER) ?: return null
+        val scope = note.getStringExtra(SCOPE) ?: return null
+        // After process death an old Answer may only open the conversation.
+        val action = if (note.action == ANSWER && placeOf(note) != null) ANSWER else OPEN
+        return intent(action, MainActivity::class.java, server, scope)
+    }
+}
+
+/** Only an immutable notification intent can reach this private activity from outside the app. */
+class NoticeActivity : Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        app.notices.forward(intent)?.let { startActivity(it) }
+        finish()
     }
 }
 

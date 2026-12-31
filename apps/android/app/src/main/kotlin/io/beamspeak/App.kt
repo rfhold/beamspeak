@@ -23,6 +23,7 @@ class App : Application(), Listener {
         private set
     lateinit var speech: PhoneSpeech
         private set
+    val sound by lazy { PhoneSound(this) }
     lateinit var notices: Notices
         private set
     val files = Files(this)
@@ -47,7 +48,7 @@ class App : Application(), Listener {
         try {
             val seed = DeviceKey.load(filesDir.toPath())
             try {
-                phone = Phone(filesDir.path, seed, PhoneSound(this), speech, this)
+                phone = Phone(filesDir.path, seed, sound, speech, this)
             } finally {
                 seed.fill(0)
             }

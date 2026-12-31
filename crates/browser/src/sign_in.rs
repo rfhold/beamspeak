@@ -1,6 +1,7 @@
 //! Signing in on the page of an account service, and coming back.
 
 use beamspeak_core::{Grant, PassProblem, sign_in_link};
+use gloo_timers::callback::Timeout;
 use js_sys::Reflect;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
@@ -11,6 +12,23 @@ use crate::{describe, window};
 const MARK: &str = "#signin=";
 /// Where the user is signing in.
 const PLACE: &str = "beamspeak.sign-in";
+
+#[wasm_bindgen]
+extern "C" {
+    type AbortController;
+    #[wasm_bindgen(constructor, catch)]
+    fn new() -> Result<AbortController, JsValue>;
+    #[wasm_bindgen(method, getter)]
+    fn signal(this: &AbortController) -> JsValue;
+    #[wasm_bindgen(method)]
+    fn abort(this: &AbortController);
+}
+
+fn deadline(options: &RequestInit) -> Result<Timeout, JsValue> {
+    let controller = AbortController::new()?;
+    Reflect::set(options, &"signal".into(), &controller.signal())?;
+    Ok(Timeout::new(8000, move || controller.abort()))
+}
 
 /// What the user came back with.
 pub struct SignIn {
@@ -74,10 +92,17 @@ pub(crate) async fn get_pass(
     options.set_method("POST");
     options.set_redirect(web_sys::RequestRedirect::Error);
     options.set_body(&body);
+    let _deadline = deadline(&options).map_err(failed)?;
     let sent = window().fetch_with_str_and_init(&format!("{accounts}/api/pass"), &options);
     let response: Response = JsFuture::from(sent).await.map_err(failed)?.unchecked_into();
-    if response.status() == 404 {
+    if response.status() == 403 {
+        return Err(PassProblem::Blocked);
+    }
+    if matches!(response.status(), 400..=499) && !matches!(response.status(), 408 | 425 | 429) {
         return Err(PassProblem::SignedOut);
+    }
+    if !response.ok() {
+        return Err(PassProblem::Failed(response.status_text()));
     }
     let answer = JsFuture::from(response.json().map_err(failed)?).await;
     let answer: JsValue = answer.map_err(failed)?;
@@ -116,6 +141,7 @@ pub(crate) async fn ask(accounts: &str, about: &str, request: &[u8]) -> Result<V
     options.set_method("POST");
     options.set_redirect(web_sys::RequestRedirect::Error);
     options.set_body(&beamspeak_core::hex(request).into());
+    let _deadline = deadline(&options).map_err(describe)?;
     let sent = window().fetch_with_str_and_init(&format!("{accounts}/api/{about}"), &options);
     let response: Response = JsFuture::from(sent)
         .await

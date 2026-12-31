@@ -48,8 +48,14 @@ pub struct State {
     pub blocked: BTreeMap<[u8; 32], String>,
     /// Whether the user may invite others to the whole server.
     pub can_invite: bool,
+    /// The server supports creating a channel without changing an existing one.
+    pub can_create_channel: bool,
     /// Whether they may manage who has access.
     pub can_manage: bool,
+    /// The current connection has received its channel list and guest status.
+    pub channels_ready: bool,
+    /// The gateway refused access while showing another server.
+    pub home_denied: bool,
     /// Whether they were only let into some channels.
     pub is_guest: bool,
     /// Whether others on this server can find the user by name.
@@ -128,6 +134,8 @@ pub struct Channel {
     pub can_invite: bool,
     /// Whether the user was let in themselves, and so can give that up.
     pub granted: bool,
+    /// Listed only because this user opened it by name.
+    pub remembered: bool,
 }
 
 /// What an invite to a channel leads to.

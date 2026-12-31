@@ -24,7 +24,7 @@ const ADDING: &str = "You can write to and call each other once both of you acce
                       the options of a message also let you ask its author.";
 const LINK: &str = "Whoever has your link can ask to be your contact. You decide who is.";
 
-const RUNNING: &str = "You still learn of messages and calls, and stay in voice. Start BeamSpeak \
+const RUNNING: &str = "You stay connected, including in voice. Start BeamSpeak \
                        again to show the window.";
 
 /// Whether the user has an account, and so can have contacts.
@@ -261,6 +261,17 @@ impl BeamSpeak {
     }
 
     fn running(&self, cx: &mut Context<Self>) -> Div {
+        let notifications = Checkbox::new("notifications")
+            .label("Show desktop notifications for messages and calls")
+            .checked(self.notifications)
+            .on_click(cx.listener(|this, checked, _, cx| {
+                this.notifications = *checked;
+                if !*checked {
+                    this.calm_all(cx);
+                }
+                this.send(Command::Notifications(*checked));
+                cx.notify();
+            }));
         let keep = Checkbox::new("keep-running")
             .label("Keep running when the window is closed")
             .checked(self.keeps_running)
@@ -275,9 +286,73 @@ impl BeamSpeak {
         plate(cx)
             .p_4()
             .gap_3()
+            .child(notifications)
+            .child(self.microphone_picker(cx))
             .child(keep)
             .child(note)
             .when(self.keeps_running, |it| it.child(h_flex().child(quit)))
+    }
+
+    fn microphone_picker(&self, cx: &mut Context<Self>) -> Div {
+        let name = self
+            .microphone
+            .as_ref()
+            .map_or("System default", |it| it.1.as_str());
+        let choose = Button::new("microphones")
+            .small()
+            .label(if self.microphones.is_some() {
+                "Refresh"
+            } else {
+                "Choose"
+            })
+            .loading(self.finding_microphones)
+            .disabled(self.finding_microphones)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.finding_microphones = true;
+                this.send(Command::ListMicrophones);
+                cx.notify();
+            }));
+        let panel = v_flex().gap_2().child(
+            h_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("Microphone: {name}")),
+                )
+                .child(choose),
+        );
+        let Some(devices) = &self.microphones else {
+            return panel;
+        };
+        let choices = std::iter::once(None).chain(devices.iter().cloned().map(Some));
+        let choices = choices.enumerate().map(|(index, choice)| {
+            let label = choice
+                .as_ref()
+                .map_or_else(|| "System default".into(), |it| it.1.clone());
+            Button::new(("microphone", index))
+                .small()
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.send(Command::Microphone(choice.as_ref().map(|it| it.0.clone())));
+                    this.microphone = choice.clone();
+                    this.microphones = None;
+                    cx.notify();
+                }))
+        });
+        panel
+            .children(choices)
+            .when(devices.is_empty(), |it| {
+                it.child("No microphones found. Check system permissions.")
+            })
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Changes apply immediately in voice and last until you quit."),
+            )
     }
 
     fn visible(&self, state: &State, cx: &mut Context<Self>) -> Div {

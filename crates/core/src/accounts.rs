@@ -31,6 +31,7 @@ impl Grant {
 pub enum PassProblem {
     /// The service does not know this device. The user has to sign in.
     SignedOut,
+    Blocked,
     Failed(String),
 }
 

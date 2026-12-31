@@ -42,7 +42,15 @@ fn set_up(mut commands: Commands, camera: Single<Entity, With<Camera3d>>) {
         .insert((Projection::Perspective(lens), Bloom::NATURAL));
 }
 
-fn zoom(mut wheel: MessageReader<MouseWheel>, mut zoom: ResMut<Zoom>) {
+fn zoom(
+    mut wheel: MessageReader<MouseWheel>,
+    mut zoom: ResMut<Zoom>,
+    panels: Res<crate::panels::Panels>,
+) {
+    if panels.open() {
+        wheel.clear();
+        return;
+    }
     for event in wheel.read() {
         let lines = match event.unit {
             MouseScrollUnit::Line => event.y,

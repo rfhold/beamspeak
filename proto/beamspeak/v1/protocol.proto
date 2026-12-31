@@ -461,6 +461,10 @@ message ChannelList {
   // The open ones that the recipient made, to the server and to channels. Owners
   // find them in MemberList and ChannelAccess instead.
   repeated Invite invites = 4;
+  // Supports owner creation without replacing another channel's access rules.
+  bool can_create = 5;
+  // Displaced by the shortcut limit; the reader still has access.
+  string evicted_shortcut = 6;
 }
 
 message Channel {
@@ -470,6 +474,8 @@ message Channel {
   bool can_invite = 3;
   // Whether they can enter only because they were let in, which they can give up.
   bool granted = 4;
+  // Only listed because this person opened it by name.
+  bool remembered = 5;
 }
 
 // Decides who may enter a channel and invite others, for owners. Whoever was let
@@ -480,6 +486,8 @@ message ChannelSet {
   InvitePolicy inviting = 3;
   // Deletes the channel instead, with everything that it kept.
   bool remove = 4;
+  // Reject existing channels instead of changing their access rules.
+  bool create_only = 5;
 }
 
 // Asks for a ChannelAccess, for owners.

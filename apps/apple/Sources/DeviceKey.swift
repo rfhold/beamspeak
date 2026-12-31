@@ -49,6 +49,7 @@ enum DeviceKey {
                 seed = old + history
             } else {
                 guard try read(folder.appending(path: "identity.alias")) == nil,
+                    try read(folder.appending(path: "identity.key.room")) == nil,
                     try read(folder.appending(path: "identity.server")) == nil
                 else { throw Failure.invalidIdentity }
                 seed = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) } + history

@@ -377,6 +377,7 @@ pub struct Session {
     accounts: String,
     /// From a server that waits for a pass from there.
     challenge: Option<Vec<u8>>,
+    pass_expired: bool,
     /// Who the server takes the user for.
     user: [u8; 32],
     /// The alias that the user chose.
@@ -468,7 +469,10 @@ impl Session {
             accounts: String::new(),
             blocked: BTreeMap::new(),
             can_invite: false,
+            can_create_channel: false,
             can_manage: false,
+            channels_ready: false,
+            home_denied: false,
             is_guest: false,
             discoverable: false,
             channels: Vec::new(),
@@ -516,6 +520,7 @@ impl Session {
             room: Default::default(),
             accounts: String::new(),
             challenge: None,
+            pass_expired: false,
             user: identity.public_key(),
             chosen: String::new(),
             account: String::new(),
@@ -1034,6 +1039,15 @@ impl Session {
         self.opened.take()
     }
 
+    pub(crate) fn cancel_open_direct(&mut self) {
+        self.wanted = None;
+        self.opened = None;
+    }
+
+    pub(crate) fn clear_mention(&mut self, channel: &str) {
+        self.state.mentioned.remove(channel);
+    }
+
     /// Notes that the user sees the latest of a conversation. `tell` lets the
     /// server know.
     pub(crate) fn read_direct(&mut self, scope: &str, tell: bool) {
@@ -1360,9 +1374,30 @@ impl Session {
         needed.then_some(&self.accounts)
     }
 
+    pub(crate) fn take_expired_pass(&mut self) -> Option<String> {
+        std::mem::take(&mut self.pass_expired).then(|| self.accounts.clone())
+    }
+
+    pub(crate) fn needs_pass_from(&self, accounts: &str) -> bool {
+        !accounts.is_empty() && self.accounts == accounts && self.pass.is_empty()
+    }
+
     /// A pass from the service at `accounts`, or why there is none.
     pub(crate) fn got_pass(&mut self, accounts: &str, grant: &Result<Grant, PassProblem>) {
         if self.accounts != accounts {
+            return;
+        }
+        if self.needs_pass_from(accounts)
+            && matches!(grant, Err(PassProblem::SignedOut | PassProblem::Blocked))
+        {
+            self.challenge = None;
+            self.state.status = if matches!(grant, Err(PassProblem::Blocked)) {
+                Status::Refused("this account is blocked".into())
+            } else {
+                Status::SignIn(accounts.into())
+            };
+            self.set_voice(false);
+            self.grant = None;
             return;
         }
         if let Ok(grant) = grant
@@ -1394,13 +1429,18 @@ impl Session {
         };
         self.state.status = match grant {
             Ok(grant) if accounts::is_for(&grant.pass, &self.address) => {
+                self.state.status = Status::Connecting;
                 self.account = clean_alias(&grant.name);
                 self.apply_alias();
                 return self.log_in(&challenge, grant.pass.clone());
             }
             Ok(_) => Status::Refused(format!("{accounts} has no passes for it")),
             Err(PassProblem::SignedOut) => Status::SignIn(accounts.into()),
-            Err(PassProblem::Failed(why)) => Status::Offline(format!("{accounts}: {why}")),
+            Err(PassProblem::Blocked) => Status::Refused("this account is blocked".into()),
+            Err(PassProblem::Failed(why)) => {
+                self.challenge = Some(challenge);
+                Status::Offline(format!("{accounts}: {why}"))
+            }
         };
     }
 
@@ -1446,16 +1486,28 @@ impl Session {
         let Some(preview) = self.state.preview.clone() else {
             return false;
         };
-        self.entering = Some(preview.channel);
         if self.state.is_online() {
-            let code = preview.code;
-            self.send(Body::InviteAccept(pb::InviteAccept { code }));
-            self.managed.insert(self.last_id);
-            self.set_invite(String::new());
+            self.accept_invite_in_place();
+            self.entering = Some(preview.channel);
             return false;
         }
+        self.entering = Some(preview.channel);
         self.accepts = true;
         true
+    }
+
+    pub(crate) fn accept_invite_in_place(&mut self) {
+        if !self.state.is_online() {
+            return;
+        }
+        let Some(preview) = self.state.preview.as_ref() else {
+            return;
+        };
+        let code = preview.code.clone();
+        self.entering = None;
+        self.send(Body::InviteAccept(pb::InviteAccept { code }));
+        self.managed.insert(self.last_id);
+        self.set_invite(String::new());
     }
 
     /// Looks at what an invite to a channel leads to, while online.
@@ -1497,6 +1549,27 @@ impl Session {
         self.manage(Body::InvitePolicySet(pb::InvitePolicySet { policy }));
     }
 
+    /// Lists a channel without changing an existing channel's access rules.
+    pub fn create_channel(&mut self, name: &str, private: bool) {
+        if !self.state.is_online() || !self.state.is_owner || !self.state.can_create_channel {
+            return self.tell("Channel creation is unavailable on this server.");
+        }
+        if self
+            .state
+            .channels
+            .iter()
+            .any(|it| it.name == name && !it.remembered)
+        {
+            return self.tell("That channel already exists.");
+        }
+        self.manage(Body::ChannelSet(pb::ChannelSet {
+            name: name.into(),
+            private,
+            create_only: true,
+            ..Default::default()
+        }));
+    }
+
     /// Makes a channel, or decides who may enter it and invite others.
     pub fn set_channel(&mut self, name: &str, private: bool, inviting: &Inviting) {
         self.manage(Body::ChannelSet(pb::ChannelSet {
@@ -1504,6 +1577,7 @@ impl Session {
             private,
             inviting: Some(write_policy(inviting)),
             remove: false,
+            create_only: false,
         }));
     }
 
@@ -1600,6 +1674,14 @@ impl Session {
         self.state.invite = None;
     }
 
+    /// A position from the last world must never reach another channel.
+    pub(crate) fn set_hearing(&mut self, hearing: Option<Hearing>) {
+        self.hearing = hearing;
+        self.pose = None;
+        self.sent_pose = None;
+        self.on_phone = false;
+    }
+
     /// Cheap enough to call every frame.
     pub fn set_pose(&mut self, pose: Pose) {
         self.pose = Some(pose);
@@ -1622,6 +1704,7 @@ impl Session {
         self.address = address;
         self.state.server = url.into();
         self.state.needs_invite = false;
+        self.state.channels_ready = false;
         self.state.status = Status::Connecting;
         self.send(Body::ClientHello(pb::ClientHello {
             supported_versions: vec![pb::VERSION],
@@ -1638,6 +1721,7 @@ impl Session {
 
     /// Gives up on connecting, if `other` had to.
     pub(crate) fn follow(&mut self, other: &Status) {
+        self.state.home_denied = matches!(other, Status::Refused(_) | Status::SignIn(_));
         if let Status::Refused(_) | Status::SignIn(_) = other {
             self.state.status = other.clone();
         }
@@ -1694,6 +1778,7 @@ impl Session {
         self.challenge = None;
         self.managed.clear();
         if let Status::Refused(_) | Status::SignIn(_) = self.state.status {
+            self.set_voice(false);
             self.files.fail("the server does not let you in");
             self.follow_files();
             // Nobody knows whether they ever come back.
@@ -1725,6 +1810,26 @@ impl Session {
         }
         let channel = &self.state.channel;
         match body {
+            Body::Error(error)
+                if !self.state.is_online()
+                    && matches!(error.code.as_str(), "not_saved" | "internal") =>
+            {
+                self.challenge = None;
+                self.state.status = Status::Offline(error.message);
+            }
+            Body::Error(error) if error.code == "pass_expired" => {
+                if !self.accounts.is_empty() && self.pass.is_empty() {
+                    self.pass_expired = true;
+                }
+            }
+            Body::Error(error)
+                if matches!(
+                    error.code.as_str(),
+                    "removed" | "other_user" | "invalid_pass"
+                ) =>
+            {
+                self.state.status = Status::Refused(error.message);
+            }
             Body::ServerHello(hello) => {
                 self.state.accounts.clone_from(&hello.accounts);
                 if hello.accounts.is_empty() || !self.pass.is_empty() {
@@ -1750,6 +1855,7 @@ impl Session {
                     self.state.user = user;
                 }
                 self.state.is_owner = ready.is_owner;
+                self.state.can_create_channel = false;
                 self.name_everyone();
                 self.wanted = None;
                 self.state.has_directs = !ready.inbox.is_empty();
@@ -1885,9 +1991,13 @@ impl Session {
             }
             Body::Ack(_) if self.managed.remove(&request_id) => {}
             Body::Error(error) if self.managed.remove(&request_id) => self.tell(&error.message),
+            // A presence update sent with a refused subscription can fail too.
+            Body::Error(error)
+                if self.state.is_online()
+                    && self.state.channel.is_empty()
+                    && self.state.tip.is_some()
+                    && matches!(error.code.as_str(), "not_in_scope" | "not_subscribed") => {}
             Body::Error(error) if self.state.is_online() => self.notice(&error.message),
-            // Worth another try, because a new pass may be on its way.
-            Body::Error(error) if error.code == "pass_expired" => {}
             Body::Error(error) => {
                 self.accepts = false;
                 self.state.needs_invite =
@@ -2026,9 +2136,12 @@ impl Session {
             private: it.private,
             can_invite: it.can_invite,
             granted: it.granted,
+            remembered: it.remembered,
         });
         let before = std::mem::replace(&mut self.state.channels, channels.collect());
         self.state.can_invite = list.can_invite;
+        self.state.can_create_channel = list.can_create;
+        self.state.channels_ready = true;
         self.state.is_guest = list.is_guest;
         self.state.made = self.open_invites(list.invites);
         if !self.state.is_owner
@@ -2041,7 +2154,9 @@ impl Session {
         gone.retain(|it| {
             let mut channels = self.state.channels.iter();
             // The server says by itself when they have to leave the one in view.
-            it.name != self.state.channel && channels.all(|known| known.name != it.name)
+            it.name != self.state.channel
+                && !(it.remembered && it.name == list.evicted_shortcut)
+                && channels.all(|known| known.name != it.name)
         });
         for channel in gone {
             self.forget_channel(&channel.name);
@@ -2615,7 +2730,7 @@ impl Session {
     }
 
     /// As [`Self::notice`], also for those who look at no channel.
-    fn tell(&mut self, text: &str) {
+    pub(crate) fn tell(&mut self, text: &str) {
         self.state.tip = Some(printable(text));
         self.tip_until = self.ticks + TIP;
     }
@@ -3506,6 +3621,21 @@ mod tests {
     }
 
     #[test]
+    fn temporary_login_failures_keep_the_reconnect_backoff() {
+        let mut session = Session::new(Identity::from_seed([7; 32]), None);
+        for (code, delay) in [("not_saved", MIN_BACKOFF), ("internal", MIN_BACKOFF * 2)] {
+            session.opened("ws://localhost:8080");
+            let error = pb::Error {
+                code: code.into(),
+                message: "try later".into(),
+            };
+            receive(&mut session, Body::Error(error));
+            assert!(matches!(session.state().status, Status::Offline(_)));
+            assert_eq!(session.closed("closed"), Some(delay));
+        }
+    }
+
+    #[test]
     fn a_refused_login_is_final() {
         let mut session = Session::new(Identity::from_seed([7; 32]), None);
         session.opened("ws://localhost:8080");
@@ -4024,6 +4154,54 @@ mod tests {
     }
 
     #[test]
+    fn creating_a_channel_requires_server_support_and_never_edits_rules() {
+        let mut session = session(None);
+        session.state.is_owner = true;
+        let creates = |session: &mut Session| {
+            sent(session)
+                .into_iter()
+                .filter_map(|body| match body {
+                    Body::ChannelSet(it) => Some(it),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        session.create_channel("side", true);
+        assert!(creates(&mut session).is_empty());
+        let Body::ChannelList(mut known) = list(&["lobby", "side"]) else {
+            unreachable!()
+        };
+        known.can_create = true;
+        known.channels[1].remembered = true;
+        receive(&mut session, Body::ChannelList(known));
+        session.create_channel("lobby", false);
+        assert!(creates(&mut session).is_empty());
+        session.create_channel("side", true);
+        let requests = creates(&mut session);
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].create_only && requests[0].private && !requests[0].remove);
+        assert_eq!(requests[0].name, "side");
+    }
+
+    #[test]
+    fn guest_status_waits_for_each_connections_list_even_when_empty() {
+        let mut session = Session::new(Identity::from_seed([7; 32]), None);
+        login_with(&mut session, 8);
+        assert!(!session.state().channels_ready);
+        session.list_channels(pb::ChannelList {
+            is_guest: true,
+            ..Default::default()
+        });
+        assert!(session.state().channels_ready && session.state().is_guest);
+        session.opened("wss://example.test");
+        assert!(!session.state().channels_ready);
+        session.list_channels(pb::ChannelList::default());
+        assert!(session.state().channels_ready && !session.state().is_guest);
+        session.follow(&Status::SignIn("https://accounts.test".into()));
+        assert!(session.state().home_denied);
+    }
+
+    #[test]
     fn nobody_enters_a_channel_or_voice_by_connecting() {
         let mut session = Session::new(Identity::from_seed([7; 32]), None);
         login_with(&mut session, 8);
@@ -4043,6 +4221,26 @@ mod tests {
         assert!(sent(&mut session).iter().any(left));
         assert!(session.state().is_online());
         assert_eq!(session.state().channel, "");
+    }
+
+    #[test]
+    fn losing_a_shortcut_does_not_erase_the_channel() {
+        let mut session = relayed(None);
+        session.list_channels(pb::ChannelList {
+            channels: vec![pb::Channel {
+                name: "garden".into(),
+                remembered: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        session.state.mentioned.insert("garden".into());
+        session.list_channels(pb::ChannelList {
+            evicted_shortcut: "garden".into(),
+            ..Default::default()
+        });
+        assert!(erased(&mut session).is_empty());
+        assert!(session.state.mentioned.contains("garden"));
     }
 
     #[test]
@@ -4077,10 +4275,18 @@ mod tests {
         let entry = requests.find(|it| matches!(it.body, Some(Body::Subscribe(_))));
         let refused = pb::Error {
             code: "not_allowed".into(),
-            ..Default::default()
+            message: "Invite required".into(),
         };
         let answer = Envelope::new(entry.unwrap().request_id, Body::Error(refused));
         session.received(&answer.encode_to_vec());
+        receive(
+            &mut session,
+            Body::Error(pb::Error {
+                code: "not_in_scope".into(),
+                message: "subscribe to that scope first".into(),
+            }),
+        );
+        assert_eq!(session.state().tip.as_deref(), Some("Invite required"));
         assert!(session.state().channel.is_empty());
         assert_eq!(erased(&mut session), ["attic"]);
     }

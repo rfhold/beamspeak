@@ -67,6 +67,8 @@ For isolated tests `--identity other.key` uses a plain file instead. Keep that
 file private. Use headphones: desktop clients have no echo
 cancellation.
 
+On desktop you can choose a microphone for the current session. If you
+unplug it, select another input or return to the system default.
 If your voice is cut off, or silence is not, measure your microphone with
 `cargo run -p beamspeak-desktop -- --check-mic` and set `--gate` between the
 quiet level and your speaking level.
@@ -79,11 +81,21 @@ the server uses accounts; the browser client does not ask for another then. Wher
 two people in a channel share a name, both are shown with the start of their key.
 
 You connect to one server directly, your home, and to the others in its list
-through it. The desktop client lists the last few homes on its first page. "Make
+through it. The welcome screen lists recent homes. "Make
 this my home" below a server's channels connects to that one directly instead.
 
+When you reopen the app or refresh the page, BeamSpeak tries your last home
+and text channel. It leaves your microphone, camera and screen sharing off.
+Choose **Leave this server** to stop automatic return and see the welcome
+screen again. An invite or an explicit destination takes priority.
+
+Linked devices renew their short-lived passes automatically. A temporary
+outage can interrupt voice and messages. The app retries the connection
+and tries to restore ongoing voice. Check delivery before resending a
+message. If someone signs out this device, sign in again to reconnect.
+
 The first page of every client is yours alone: your contacts, and the servers and
-channels that you can enter. Nobody puts you into a channel, and nobody sees that
+channels that you can enter. Nobody sees that
 you read one. Others see you when you write, when you are in voice, or when you
 walk around in the tower. In a call you see everyone who can hear you, including
 those who are muted.
@@ -108,6 +120,19 @@ members or any member do so. Those people can create and share links, and nothin
 else that owners can do. Their links stop working once they may no longer invite.
 
 ### Channels
+
+Open a channel by name to read it quietly. On a server with persistent
+storage, the last 100 unlisted channels you open return as personal
+shortcuts when you reconnect. Your other devices and agents on that
+account can see them. Reading through an agent does not add a shortcut.
+Other members can still open the same name. A shortcut does not make
+the channel private.
+
+Owners can use **Create channel** to list a name for everyone with access.
+Choose invite-only access to restrict who can enter. If a channel from an
+older version is missing from the list, open it by name first. Creating a
+listing preserves the messages still kept there. It cannot replace an
+existing channel's access rules.
 
 Any member can enter an open channel. Owners can make a channel private: then
 only owners and those who were let in can enter or find it. Each channel has its
@@ -276,9 +301,10 @@ Screens have up to 1920x1080 pixels. One viewer of a full screen takes about
 ## Files
 
 Messages can have up to ten files of up to 25 MB each. Pictures show in the
-conversation. Browsers and phones also play video and sound there. The 3D client
-only shows previews: open or save files in another client. SVG and HTML files are
-never drawn.
+conversation. Browsers and phones also play video and sound there. In the
+desktop and browser towers, press X to attach or save files in chat.
+Audio and video open in the system player on desktop and in the page
+in a browser. SVG and HTML files are never drawn.
 
 Each file is encrypted on the device with a key of its own, which is in the message.
 So in an encrypted conversation the server cannot open files, and in a channel it
@@ -547,7 +573,7 @@ sent to keys that disappeared, including messages already in flight.
 | R, F | Send the lift up or down. Everyone on it comes along |
 | E | Call the lift to your floor |
 | Enter | Say something in a bubble that nearby people see for a few seconds |
-| X | Go to the text view, in browsers |
+| X | Open chat and settings. In a browser, choose Channels → Open text client to leave 3D |
 | V, M, C | Voice, mute, captions |
 | G, B | Share a screen or window, share a camera |
 | T | Arrange, for owners: drag servers and rooms around |
@@ -567,7 +593,18 @@ Whoever is not in voice has a red, crossed out speaker over their head, as they
 hear nobody. A red, crossed out microphone means that they hear you, but have
 muted themselves.
 
-On phones, a thumbstick walks, pushing far beyond it runs, and two fingers zoom.
+On Android, iPhone and iPad, choose **Visit in 3D**. Anyone in the tower
+can see where you walk. Join voice separately to use the microphone.
+Use the thumbstick to walk. Push farther to run. Pinch to zoom.
+Open the panels to read home channels, send messages or manage the
+server while your avatar stays in the tower. A private call on the same
+server turns off nearby voice. Join voice again when you want people
+nearby to hear you. For screen or camera sharing in a call, leave the
+mobile tower first. Switching servers leaves the tower.
+Owners can use **Servers** to swap positions and move rooms closer
+to the lift or farther away. In the desktop tower, preview and accept
+home channel invitations in the panels. Use the text client for other
+server invitations.
 
 The text clients have a "3D" button that leads there. In the desktop client it
 needs `beamspeak-tower`, which the packages include.
@@ -598,10 +635,13 @@ servers".
 
 The native desktop, 3D and phone clients can write down what you say, for whoever would
 hear you. Turn that on while in voice with the button, F4, or `--captions` from the
-start. Everyone, including those in browsers, sees the captions; browsers cannot
-make them.
+start. Everyone, including those in browsers, sees the captions.
 
-On computers, speech is recognized on your machine by one of these, and never on
+Web chat and the browser tower can also make captions with the default microphone if the
+browser supports on-device recognition and has your language installed.
+BeamSpeak never switches to online recognition.
+
+In the native desktop apps, speech is recognized on your machine by one of these, and never on
 the server:
 
 - [Hex](https://github.com/anomalyco/hex), if it is running. Its own dictation goes

@@ -28,7 +28,8 @@
       <summary>Other servers and options</summary>
       <label for="server">Server address or invite link</label>
       <!-- Browsers would take anything else for a path on this site. -->
-      <input id="server" placeholder="wss://host" pattern="\s*(wss?|https)://.+" title="ws://host:port, wss://host or an invite link" autocapitalize="off" spellcheck="false" required>
+      <input id="server" list="recent" placeholder="wss://host" pattern="\s*(wss?|https)://.+" title="ws://host:port, wss://host or an invite link" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+      <datalist id="recent" aria-label="Recent servers"></datalist>
       <label class="choice">
         <input id="direct" type="checkbox" autocomplete="off" aria-describedby="direct-hint">
         Allow direct voice
@@ -39,6 +40,10 @@
     <button id="enter" class="primary" autocomplete="off" disabled>Connect</button>
     <button id="visit" type="button" title="Walk around the server's tower in 3D. Loads about 10 MB.">Visit in 3D</button>
     <p id="problem" role="alert"></p>
+    <div id="recovery" hidden>
+      <p>Check that this browser can use site storage, then try again. Keep this browser profile and its site data. If the device key is lost, sign in with your passkey in another profile. A passkey cannot restore old message keys.</p>
+      <button id="retry" type="button">Try again</button>
+    </div>
     <p class="hint">By connecting you agree to the <a href="https://beamspeak.io/terms.html" target="_blank" rel="noopener">terms</a>, which do not tolerate abuse. <a href="https://beamspeak.io/privacy.html" target="_blank" rel="noopener">Privacy</a></p>
   </form>
 </main>
@@ -61,6 +66,15 @@
         <i class="icon plus"></i>
         <input id="channel" placeholder="Open a channel" aria-label="Open a channel by name" maxlength="64" autocapitalize="off" autocomplete="off">
       </form>
+      <details id="creation" hidden>
+        <summary>Create channel</summary>
+        <form id="create-channel">
+          <input id="created-name" placeholder="Channel name" aria-label="New channel name" maxlength="64" autocapitalize="off" autocomplete="off" required>
+          <label class="choice"><input id="created-private" type="checkbox" checked>Invite only</label>
+          <small>Members see open channels. Existing history stays.</small>
+          <button class="primary">Create channel</button>
+        </form>
+      </details>
       <section id="private" aria-label="Private messages" hidden>
         <h2>Private</h2>
         <ul id="directs"></ul>
@@ -93,6 +107,7 @@
         <button id="voice" title="F2"></button>
         <button id="share" title="Share a screen or window" hidden><i class="icon screen"></i><span>Screen</span></button>
         <button id="camera" title="Share your camera" hidden><i class="icon camera"></i><span>Camera</span></button>
+        <button id="caption-mic" hidden aria-pressed="false" title="Use on-device speech recognition and share the text with everyone who can hear you">Caption my default mic</button>
         <button id="talk-here" title="Moves your voice to this server" hidden>Talk here</button>
       </div>
     </section>
@@ -105,7 +120,7 @@
     <section id="shares" aria-label="Shared in voice" hidden></section>
     <div id="notice" hidden>
       <p id="trouble" role="alert"></p>
-      <button id="sign-in" class="primary">Sign in</button>
+      <button id="sign-in" class="primary" hidden>Sign in</button>
       <form id="redeem" hidden>
         <input id="invite-link" placeholder="Paste your invite link" aria-label="Invite link" autocapitalize="off" autocomplete="off" spellcheck="false">
         <button class="primary">Use invite</button>

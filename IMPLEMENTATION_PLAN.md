@@ -112,8 +112,13 @@ available for local development and the standby tests.
   blocked people from beginning conversations.
 - **What someone has read is kept by the server**, so it is the same on all their
   devices.
-- **In 3D a call does not end voice nearby**: whoever stands next to someone on
-  the phone hears them.
+- **In the desktop and browser towers a call does not end voice nearby**:
+  whoever stands next to someone on the phone hears them. The Android and
+  Apple mobile apps turn off nearby voice for a private call. It stays off
+  until the user joins voice again.
+- **A channel shortcut belongs to the reader.** A server with storage keeps
+  up to 100 names per user. It checks access each time it lists them.
+  Only an owner can add a channel to the list that other members see.
 - **A mention is a copy**, made only for people who could have read the original.
   At send time, the shorter of the inbox and conversation limits applies to
   encrypted copies. Once the copy expires, an empty entry keeps its number
@@ -261,7 +266,9 @@ library directly, so no protocol for positions is needed.
 - **Speech recognition belongs in clients.** Native ones run a
   `native::Recognizer` on a thread of its own, which loses words rather than
   delaying voice. Hex is the default; `speech-model` is a build feature because
-  it needs CMake. Each client transcribes only its own user.
+  it needs CMake. Each client transcribes only its own user. Web chat checks
+  for an installed language and requires `processLocally` on the recognizer.
+  Changing the capture session discards late results.
 - **The 3D page is separate in browsers**, because it is 40 times the download
   of the other, and screen readers cannot see into it.
 
@@ -321,6 +328,12 @@ The normal account router has no route for the review code.
 - **Passkeys link device keys, and devices log in.** So the login, gateways and
   games stay as they were, and only one web page deals with passkeys. A pass
   names the account, which servers then take as the user.
+- **A return address belongs to one device.** The native profile and browser
+  storage keep the last home and text channel separate from recent servers.
+  Leave clears that address. A fresh launch never uses it to start voice,
+  direct connections to peers, a call or a share. An explicit destination
+  takes priority. A network interruption within the same session preserves
+  the user's voice choice.
 - **Native clients leave signing in to the user's browser.** It returns a code to
   a port on 127.0.0.1. The service sends codes nowhere else but to its servers'
   own pages, and each works only for the key that asked. So sending someone a
@@ -484,6 +497,7 @@ On Linux with Rust 1.100, Buf 1.75, PipeWire 1.6 and Firefox 160.
 | What the phone apps show and do: rooms, messages, voice both ways, captions, recent servers | `crates/phone/tests/app.rs` |
 | The iPhone app: Keychain migration, chat, voice, messages above the keyboard, reports, blocks | `apps/apple/scripts/test.sh` |
 | Recorded speech to captions, through the desktop client | `scripts/test-captions.sh` |
+| Browser captions with a simulated local recognizer, including cancellation | `node tests/browser/captions.mjs` |
 | The desktop window: buttons, keys, narrow sizes, hostile Markdown, 10,000 messages | `crates/desktop/tests/window.rs` |
 | Desktop client with sound devices (virtual) | `scripts/test-desktop-client.sh` |
 | Relay: walking, leaving, reconnecting, reused ports | `crates/relay/tests/relay.rs` |

@@ -171,6 +171,11 @@ try {
   await until("the old order", () => floors()[1].right?.name === "Far", 10);
   step("pointing is exact there too, while the picture is enlarged");
   await page.keys("x");
+  await until("tower panels", () => page.eval(`document.getElementById("words").ariaLabel === "Chat and settings"`));
+  // The first row in Channels opens the plain client. Account for canvas scaling.
+  const scale = await page.eval(`innerWidth / document.getElementById("view").clientWidth`);
+  const textClient = [Math.round(2400 - 300 * scale), Math.round(125 * scale)];
+  await page.drag(textClient, textClient);
   await until("text view", () =>
     page.eval(`document.getElementById("status")?.textContent === "Connected"`).catch(() => false));
   assert.equal(await page.eval("location.search"), "");

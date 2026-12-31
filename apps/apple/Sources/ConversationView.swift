@@ -1,3 +1,5 @@
+import AVFAudio
+import Combine
 import SwiftUI
 
 struct ConversationView: View {
@@ -82,7 +84,9 @@ struct ConversationView: View {
             Button("Hang up") { model.phone.leaveVoice() }.tint(.failed)
         } else {
             let ringing = screen.conversations.contains { $0.shown && $0.calling }
-            Button(ringing ? "Join call" : "Call") { model.joinVoice() }.disabled(!screen.online)
+            Button(screen.inTower && screen.voice.on ? "Switch to call" : (ringing ? "Join call" : "Call")) {
+                model.joinVoice()
+            }.disabled(!screen.online)
         }
     }
 }
@@ -117,6 +121,7 @@ private struct TroubleView: View {
 private struct MessagesView: View {
     @Environment(Model.self) private var model
     @State private var matter: Matter?
+    @State private var atEnd = true
 
     var body: some View {
         let screen = model.screen
@@ -131,14 +136,26 @@ private struct MessagesView: View {
                     }
                     // With the iPad keyboard up, a lazy stack can leave the last row blank.
                     rows(model.log.suffix(12))
+                    Color.clear.frame(height: 1)
+                        .onGeometryChange(for: Bool.self) { geometry in
+                            guard let bounds = geometry.bounds(of: .scrollView) else { return true }
+                            return bounds.maxY >= -24
+                        } action: { atEnd = $0 }
                 }
                 .padding(.vertical, 8)
             }
             .defaultScrollAnchor(.bottom)
+            .overlay(alignment: .bottomTrailing) {
+                if !atEnd, let latest = model.log.last?.id {
+                    Button { reader.scrollTo(latest, anchor: .bottom) } label: {
+                        Image(systemName: "arrow.down").frame(width: 44, height: 44).background(.regularMaterial, in: Circle())
+                    }.padding(10).accessibilityLabel("Jump to latest")
+                }
+            }
             .asks(about: $matter)
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: model.log.last?.id) { _, latest in
-                if let latest { reader.scrollTo(latest, anchor: .bottom) }
+                if atEnd, let latest { reader.scrollTo(latest, anchor: .bottom) }
             }
             // The keyboard and the captions take room from it.
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in
@@ -187,7 +204,7 @@ private struct MessageView: View {
                         }
                         .foregroundStyle(Color.failed)
                     } else if !line.text.isEmpty {
-                        Text(line.text)
+                        MessageText(text: line.text)
                     }
                     if !line.files.isEmpty { MessageFiles(files: line.files) }
                 }
@@ -217,7 +234,29 @@ private struct MessageView: View {
     }
 }
 
-private struct CaptionsView: View {
+private struct MessageText: View {
+    @Environment(Model.self) private var model
+    let text: String
+
+    var body: some View {
+        let linked = linkMentions(text: text)
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        let formatted = (try? AttributedString(markdown: linked, options: options)) ?? AttributedString(text)
+        Text(formatted).tint(.system)
+            .environment(\.openURL, OpenURLAction { url in
+                let value = url.absoluteString
+                if value.hasPrefix("mention:"), model.screen.hasDirects {
+                    let name = String(value.dropFirst("mention:".count))
+                    guard !name.isEmpty, openMention(text: "@\(name)") == name else { return .discarded }
+                    model.phone.writeTo(people: name)
+                    return .handled
+                }
+                return isWeb(url: value) && url.host != nil ? .systemAction : .discarded
+            })
+    }
+}
+
+struct CaptionsView: View {
     @Environment(Model.self) private var model
 
     var body: some View {
@@ -236,28 +275,33 @@ private struct CaptionsView: View {
     }
 }
 
-private struct VoiceBar: View {
+struct VoiceBar: View {
     @Environment(Model.self) private var model
 
     var body: some View {
         let screen = model.screen, voice = screen.voice
         // A private conversation has its call button at the top.
-        let canJoin = !screen.place.isPrivate && screen.inConversation
+        let canJoin = !screen.place.isPrivate && (screen.inConversation || screen.inTower)
         if voice.on || canJoin {
             HStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 0) {
                     if voice.on {
-                        Text(voice.connecting ? "Joining \(voice.title)" : voice.title).font(.name).lineLimit(1)
-                            .foregroundStyle(voice.speaking ? Color.you : .system)
+                        Button {
+                            model.openVoice()
+                        } label: {
+                            Text(voice.connecting ? "Joining \(voice.title)" : voice.title).font(.name).lineLimit(1)
+                                .foregroundStyle(voice.speaking ? Color.you : .system)
+                        }.disabled(voice.here || (screen.inTower && voice.call == nil)).accessibilityHint("Return to voice")
                     }
                     Text(voice.summary).font(.small).foregroundStyle(Color.muted).lineLimit(2)
                 }
                 Spacer(minLength: 8)
                 if voice.on {
-                    if !voice.here && canJoin {
+                    if !voice.here && canJoin && !screen.inTower {
                         Button("Talk here") { model.joinVoice() }.padding(.horizontal, 8)
                     }
                     if screen.canShare { ShareButton() }
+                    MicrophonePicker()
                     GlyphButton(
                         .captions, voice.captions ? "Stop showing what you say as text" : "Show what you say as text",
                         voice.captions ? .you : .muted
@@ -267,13 +311,50 @@ private struct VoiceBar: View {
                     }
                     GlyphButton(.hangUp, "Leave voice", .failed) { model.phone.leaveVoice() }
                 } else {
-                    Button("Join voice") { model.joinVoice() }.buttonStyle(MainButton()).disabled(!screen.online)
+                    Button(screen.inTower ? "Join tower voice" : "Join voice") { model.joinVoice() }
+                        .buttonStyle(MainButton()).disabled(!screen.online)
                         .padding(.trailing, 10)
                 }
             }
             .padding(.leading, 16).padding(.trailing, 4).frame(minHeight: 54)
             .overlay(alignment: .top) { Color.edge.frame(height: 1) }
         }
+    }
+}
+
+private struct MicrophonePicker: View {
+    @Environment(Model.self) private var model
+    @State private var inputs: [AVAudioSessionPortDescription] = []
+    @State private var selected: String?
+
+    var body: some View {
+        SwiftUI.Group {
+            if inputs.count > 1 {
+                Menu {
+                    ForEach(inputs, id: \.uid) { input in
+                        Button {
+                            do { try AVAudioSession.sharedInstance().setPreferredInput(input) }
+                            catch { model.notice = error.localizedDescription }
+                            refresh()
+                        } label: {
+                            if input.uid == selected { Label(input.portName, systemImage: "checkmark") }
+                            else { Text(input.portName) }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "headphones").frame(width: 44, height: 44)
+                }.accessibilityLabel("Microphone")
+            } else { Color.clear.frame(width: 0, height: 0) }
+        }
+        .onAppear(perform: refresh)
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
+            .receive(on: RunLoop.main)) { _ in refresh() }
+    }
+
+    private func refresh() {
+        let audio = AVAudioSession.sharedInstance()
+        inputs = audio.availableInputs ?? []
+        selected = audio.currentRoute.inputs.first?.uid
     }
 }
 
@@ -285,8 +366,10 @@ private struct Composer: View {
 
     var body: some View {
         let attached = model.files.attached(place), canAttach = model.screen.canAttach
-        let ready = model.screen.online && attached.allSatisfy { $0.content != nil } && !(text.isEmpty && attached.isEmpty)
+        let excess = excessBytes(text: draft)
+        let ready = excess == 0 && model.screen.online && attached.allSatisfy { $0.content != nil } && !(text.isEmpty && attached.isEmpty)
         VStack(spacing: 0) {
+            if excess > 0 { Text("\(excess) bytes over the message limit").font(.small).foregroundStyle(Color.failed) }
             if !suggested.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack {
@@ -321,12 +404,7 @@ private struct Composer: View {
     private var hint: String { place.isPrivate ? "Message \(place.title)" : "Message #\(place.title)" }
 
     /// A mention that is being typed at the end.
-    private var typed: String? {
-        guard let word = draft.split(omittingEmptySubsequences: false, whereSeparator: \.isWhitespace).last,
-            word.first == "@"
-        else { return nil }
-        return String(word.dropFirst())
-    }
+    private var typed: String? { openMention(text: draft) }
 
     private var suggested: [String] { typed.map { model.phone.suggest(typed: $0) } ?? [] }
 
