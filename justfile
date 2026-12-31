@@ -7,6 +7,7 @@ check:
     cargo clippy -p beamspeak-web -p beamspeak-spatial -p beamspeak-media --target wasm32-unknown-unknown --locked -- -D warnings
     cargo test --workspace --locked
     bash packaging/tests/ci.sh
+    bash packaging/tests/native-rc.sh
     packaging/tests/publish.sh
 
 web:
@@ -18,6 +19,10 @@ package platform:
 
 ci platform:
     bash packaging/ci.sh {{ quote(platform) }}
+
+# Sign and push a native release candidate for every platform.
+native-rc version:
+    bash packaging/native-rc.sh {{ quote(version) }}
 
 # Upload packages to Forgejo: linux, windows, macos or android. `github` puts all that are built there.
 publish platform *mode:

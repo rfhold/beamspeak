@@ -695,6 +695,25 @@ cargo run -p beamspeak-desktop -- wss://voice.example.com
 
 ## Packages and deployment
 
+### Native release candidates
+
+From a clean checkout at the current `origin/main`, choose an unused version
+with a higher build number. For example:
+
+```sh
+just native-rc 0.1.0-rc.10
+```
+
+This signs `v0.1.0-rc.10` and six platform tags, then pushes all seven
+to Forgejo in one transaction. The platform tags start the builds. The
+version tag requests a GitHub prerelease once all seven public packages
+are available. The private install catalog handles iPhone and iPad.
+GitHub's Latest release and the stable download links stay unchanged.
+
+If signing stops, rerun the command at the same commit. It verifies and
+reuses existing local tags. Never move a published tag. After an uncertain
+push, check the remote tags and CI runs before trying again.
+
 ### Unsigned CI builds
 
 The worker runs `just ci PLATFORM` inside the toolchain from `.build.yaml`.
@@ -801,12 +820,13 @@ The [server pipeline](.tekton/beamspeak-server.yaml) publishes one Linux image
 for amd64 and arm64 with the browser client, servers and account service.
 Homelab manages private deployments from `main` in `programs/beamspeak-server`.
 
-The [release pipeline](.tekton/beamspeak-release.yaml) accepts only annotated
-`vX.Y.Z` tags with a trusted signature on a commit in `main` history.
-It verifies both architectures against the commit SHA and user `10001:10001`,
-then adds the version tag to the internal image and reports its digest.
-Homelab verifies the release and copies the image to GHCR under the commit SHA only.
-After backup checks, Homelab deploys the public server by digest through `programs/beamspeak`.
+Push a trusted signed commit to `main` to deploy the servers. Homelab
+checks the private rollout before promoting that same image to production.
+The commit must still be the tip of `main`. No native release is required.
+Homelab copies the verified image to GHCR under the commit SHA and
+checks a backup restore before updating `programs/beamspeak` by digest.
+The server opens existing stores at startup. Channel shortcuts accumulate
+as people open channels, without a separate migration command.
 The BeamSpeak pipeline needs no GHCR or deployment credentials.
 
 The two installations have independent accounts, stores and backups.
